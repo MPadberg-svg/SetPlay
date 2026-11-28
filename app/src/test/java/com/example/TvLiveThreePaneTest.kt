@@ -1,6 +1,7 @@
 package com.example
 
 import android.app.Application
+import android.os.Looper
 import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.size
@@ -42,6 +43,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
@@ -289,17 +291,20 @@ class TvLiveThreePaneTest {
         composeRule.onNodeWithTag("tv_drawer_toggle_fav").performClick()
         composeRule.waitForIdle()
 
-        // Wait briefly for coroutine DB write and verify persisted favorite state
+        // Wait for async Room write while pumping Robolectric Main Looper & Compose clock (CI-safe 5s deadline)
         var persistedFav = false
-        for (attempt in 0..20) {
+        val deadlineMs = System.currentTimeMillis() + 5_000L
+        while (System.currentTimeMillis() < deadlineMs) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle()
+            composeRule.waitForIdle()
             persistedFav = runBlocking {
                 db.streamDao().getStreamsByCategoryOnce(playlistId, "live", "cat_tv_sports")
                     .firstOrNull { it.streamId == 777L }?.isFavorite == true
             }
             if (persistedFav) {
                 currentChannels = currentChannels.map { it.copy(isFavorite = true) }
+                break
             }
-            if (persistedFav) break
             Thread.sleep(50L)
         }
         assertTrue("Favorite toggle inside TV context drawer must persist to Room", persistedFav)

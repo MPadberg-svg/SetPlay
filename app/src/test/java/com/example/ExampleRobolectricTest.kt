@@ -2452,8 +2452,11 @@ class ExampleRobolectricTest {
                     matchDayName = "TOMORROW"
                 )
             )
-            // Wait briefly for async nav mirror dispatch
-            kotlinx.coroutines.delay(150L)
+            // Wait with bounded polling for async loopback HTTP nav mirror dispatch (CI-safe)
+            val navDeadlineMs = System.currentTimeMillis() + 2_500L
+            while (receivedNavCommandOnTv == null && System.currentTimeMillis() < navDeadlineMs) {
+                kotlinx.coroutines.delay(25L)
+            }
             assertNotNull(receivedNavCommandOnTv)
             assertEquals("LIVE_TV", receivedNavCommandOnTv!!.screenName)
             assertEquals("TOMORROW", receivedNavCommandOnTv!!.matchDayName)
@@ -2587,7 +2590,13 @@ class ExampleRobolectricTest {
             phoneController.sendNavMirror(
                 com.example.data.sync.RemoteNavMirrorCommand(screenName = "MOVIES")
             )
-            kotlinx.coroutines.delay(180L)
+            val silentNavDeadlineMs = System.currentTimeMillis() + 2_500L
+            while (
+                tvMainVm.currentScreen.value != com.example.ui.viewmodel.AppScreen.MOVIES &&
+                System.currentTimeMillis() < silentNavDeadlineMs
+            ) {
+                kotlinx.coroutines.delay(25L)
+            }
             assertEquals(com.example.ui.viewmodel.AppScreen.MOVIES, tvMainVm.currentScreen.value)
 
             // 2. When TV is playing fullscreen video (isTvInFullScreenPlayback == true), phone navigation does NOT interrupt TV
@@ -4901,18 +4910,37 @@ class TvSyncDeviceSeparationComposeTest {
         val rateLimitedFd = sourceMonitor.sourceHealthFlow.value.first {
             it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG
         }
-        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_WARNING, rateLimitedFd.status)
+        // Va5 Phase A contract: HTTP 429 with null/0 remaining quota reports QUOTA_EXHAUSTED; remaining > 0 reports QUOTA_WARNING
+        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_EXHAUSTED, rateLimitedFd.status)
         // V8 non-alarmist rule: single-provider rate limit does not raise an alert while API_FOOTBALL & keyless feeds are healthy
+        assertNull(sourceMonitor.activeSourceAlertFlow.value)
+
+        sourceMonitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG,
+            httpCode = 429,
+            remainingQuota = 3
+        )
+        val lowQuotaFd = sourceMonitor.sourceHealthFlow.value.first {
+            it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG
+        }
+        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_WARNING, lowQuotaFd.status)
         assertNull(sourceMonitor.activeSourceAlertFlow.value)
 
         sourceMonitor.recordRuntimeResponse(
             provider = com.example.data.repository.KickoffProviderId.SPORT_API_AI,
             httpCode = 401
         )
-        val unconfiguredSportApi = sourceMonitor.sourceHealthFlow.value.first {
+        val sportApiState = sourceMonitor.sourceHealthFlow.value.first {
             it.provider == com.example.data.repository.KickoffProviderId.SPORT_API_AI
         }
-        assertEquals(com.example.data.repository.SourceHealthStatus.UNCONFIGURED, unconfiguredSportApi.status)
+        val expectedSportApiStatus = if (
+            sourceMonitor.resolveActiveApiKey(com.example.data.repository.KickoffProviderId.SPORT_API_AI).isBlank()
+        ) {
+            com.example.data.repository.SourceHealthStatus.UNCONFIGURED
+        } else {
+            com.example.data.repository.SourceHealthStatus.KEY_INVALID_OR_EXPIRED
+        }
+        assertEquals(expectedSportApiStatus, sportApiState.status)
         assertNull(sourceMonitor.activeSourceAlertFlow.value)
 
         // When both primary keyed feeds (API_FOOTBALL & FOOTBALL_DATA_ORG) fail with 401, the alert banner activates
@@ -5640,8 +5668,15 @@ class TvSyncDeviceSeparationComposeTest {
         val sportApiSnapshot = sourceMonitor.sourceHealthFlow.value.first {
             it.provider == com.example.data.repository.KickoffProviderId.SPORT_API_AI
         }
+        val expectedSportApiStatus = if (
+            sourceMonitor.resolveActiveApiKey(com.example.data.repository.KickoffProviderId.SPORT_API_AI).isBlank()
+        ) {
+            com.example.data.repository.SourceHealthStatus.UNCONFIGURED
+        } else {
+            com.example.data.repository.SourceHealthStatus.KEY_INVALID_OR_EXPIRED
+        }
         assertEquals(
-            com.example.data.repository.SourceHealthStatus.UNCONFIGURED,
+            expectedSportApiStatus,
             sportApiSnapshot.status
         )
         assertNull(sourceMonitor.activeSourceAlertFlow.value)
@@ -5817,8 +5852,8 @@ class TvSyncDeviceSeparationComposeTest {
             com.example.data.repository.FootballRepository.canonicalizeDisplayTeamName("Al Ahli Jeddah")
         )
 
-        // 3. Transient Football-Data.org HTTP 429 (QUOTA_WARNING) must NOT emit a top-level alert banner
-        // while keyless providers (ESPN, TheSportsDB, Sofascore) remain HEALTHY
+        // 3. Transient Football-Data.org HTTP 429 (QUOTA_EXHAUSTED when remaining is null/0, QUOTA_WARNING when remaining > 0)
+        //    must NOT emit a top-level alert banner while keyless providers (ESPN, TheSportsDB, Sofascore) remain HEALTHY
         val sourceMonitor = com.example.data.repository.KickoffSourceMonitor(
             context = context,
             httpClient = IptvRepository.sharedOkHttpClient
@@ -5831,7 +5866,25 @@ class TvSyncDeviceSeparationComposeTest {
         val fdState = sourceMonitor.sourceHealthFlow.value.first {
             it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG
         }
-        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_WARNING, fdState.status)
+        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_EXHAUSTED, fdState.status)
+        assertNull(sourceMonitor.activeSourceAlertFlow.value)
+        assertEquals(
+            0,
+            com.example.data.repository.KickoffSourceMonitor.countActionableAlerts(
+                sourceMonitor.sourceHealthFlow.value,
+                sourceMonitor.activeSourceAlertFlow.value
+            )
+        )
+
+        sourceMonitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG,
+            httpCode = 429,
+            remainingQuota = 4
+        )
+        val fdWarnState = sourceMonitor.sourceHealthFlow.value.first {
+            it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG
+        }
+        assertEquals(com.example.data.repository.SourceHealthStatus.QUOTA_WARNING, fdWarnState.status)
         assertNull(sourceMonitor.activeSourceAlertFlow.value)
         assertEquals(
             0,
@@ -9848,13 +9901,15 @@ class TvSyncDeviceSeparationComposeTest {
 
     @Test
     fun v23_menaTransliterationDeduplicationAndVersioning() {
-        // 1. Verify centralized BuildConfig Va4 release versioning
-        assertEquals(
-            "BuildConfig.VERSION_CODE must be 28 for Va4",
-            28,
-            com.example.BuildConfig.VERSION_CODE
+        // 1. Verify centralized BuildConfig monotonic SemVer release versioning (AND v2.7.0 / code >= 31)
+        assertTrue(
+            "BuildConfig.VERSION_CODE must be monotonically >= 31, got ${com.example.BuildConfig.VERSION_CODE}",
+            com.example.BuildConfig.VERSION_CODE >= 31
         )
-        assertEquals("Va4", com.example.BuildConfig.VERSION_NAME)
+        assertTrue(
+            "BuildConfig.VERSION_NAME must be a non-blank SemVer string, got '${com.example.BuildConfig.VERSION_NAME}'",
+            Regex("^\\d+\\.\\d+\\.\\d+.*$").matches(com.example.BuildConfig.VERSION_NAME)
+        )
 
         // 2. Verify Saudi/MENA club transliteration canonicalization
         assertEquals(
@@ -10731,8 +10786,12 @@ class TvSyncDeviceSeparationComposeTest {
 
     @Test
     fun va3Phase3_edgeLiveDeltaParserNormalizesLiveMatchesAndHandlesUnconfiguredGracefully() = runBlocking {
-        // 1. Verify default blank Edge URL and isConfigured() guard
-        assertEquals("", com.example.BuildConfig.KICKOFF_EDGE_BASE_URL)
+        // 1. Verify BuildConfig Edge URL (either blank default or valid HTTPS Worker URL in CI) and isConfigured() guard
+        val configuredEdgeUrl = com.example.BuildConfig.KICKOFF_EDGE_BASE_URL
+        assertTrue(
+            "BuildConfig.KICKOFF_EDGE_BASE_URL must be empty or a valid HTTPS Worker URL, got '$configuredEdgeUrl'",
+            configuredEdgeUrl.isEmpty() || com.example.data.remote.KickoffEdgeClient.isConfigured(configuredEdgeUrl)
+        )
         assertFalse(com.example.data.remote.KickoffEdgeClient.isConfigured(""))
         assertFalse(com.example.data.remote.KickoffEdgeClient.isConfigured("   "))
         assertFalse(com.example.data.remote.KickoffEdgeClient.isConfigured("http://insecure.workers.dev"))

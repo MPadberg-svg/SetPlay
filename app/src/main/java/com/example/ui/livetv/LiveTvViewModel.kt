@@ -12,6 +12,7 @@ import com.example.data.sync.CatalogTaskOrchestrator
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
 import com.example.data.sync.TaskPriority
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -308,7 +309,7 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun toggleFavorite(streamId: Long, currentFav: Boolean) {
-        viewModelScope.launch {
+        viewModelScope.launch(Dispatchers.IO) {
             repository.toggleFavorite(streamId, !currentFav)
         }
     }
