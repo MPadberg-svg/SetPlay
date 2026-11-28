@@ -16,6 +16,7 @@ import com.example.data.model.KickoffDaySnapshotEntity
 import com.example.data.model.ParentalSettingsEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.model.SyncSectionStateEntity
 import com.example.data.model.TournamentPreferenceEntity
 import com.example.data.model.VodCatalogGroupEntity
@@ -1228,5 +1229,27 @@ interface KickoffDaySnapshotDao {
     @Query("DELETE FROM kickoff_day_snapshots WHERE fetchedAtEpochMs < :cutoffEpochMs")
     suspend fun pruneOlderThan(cutoffEpochMs: Long)
 }
+
+@Dao
+interface SyncDeltaDao {
+    @Query("SELECT * FROM sync_delta_records WHERE recordKey = :recordKey LIMIT 1")
+    suspend fun getByKey(recordKey: String): SyncDeltaRecordEntity?
+
+    @Query("SELECT * FROM sync_delta_records WHERE revision > :sinceRevision ORDER BY revision ASC LIMIT :limit")
+    suspend fun getDeltasSince(sinceRevision: Long, limit: Int = 500): List<SyncDeltaRecordEntity>
+
+    @Query("SELECT MAX(revision) FROM sync_delta_records")
+    suspend fun getMaxRevision(): Long?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(record: SyncDeltaRecordEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(records: List<SyncDeltaRecordEntity>)
+
+    @Query("DELETE FROM sync_delta_records WHERE isDeleted = 1 AND hlcTimestampMs < :cutoffTimestampMs")
+    suspend fun pruneOldTombstones(cutoffTimestampMs: Long): Int
+}
+
 
 

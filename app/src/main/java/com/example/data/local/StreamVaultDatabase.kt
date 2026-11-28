@@ -13,6 +13,7 @@ import com.example.data.model.KickoffDaySnapshotEntity
 import com.example.data.model.ParentalSettingsEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.model.SyncSectionStateEntity
 import com.example.data.model.TournamentPreferenceEntity
 import com.example.data.model.VodCatalogGroupEntity
@@ -34,9 +35,10 @@ import com.example.data.model.VodGroupMemberEntity
         VodGroupMemberEntity::class,
         SyncSectionStateEntity::class,
         VodCollectionEntity::class,
-        KickoffDaySnapshotEntity::class
+        KickoffDaySnapshotEntity::class,
+        SyncDeltaRecordEntity::class
     ],
-    version = 11,
+    version = 12,
     exportSchema = false
 )
 abstract class StreamVaultDatabase : RoomDatabase() {
@@ -50,6 +52,7 @@ abstract class StreamVaultDatabase : RoomDatabase() {
     abstract fun vodGroupDao(): VodCatalogGroupDao
     abstract fun syncSectionStateDao(): SyncSectionStateDao
     abstract fun kickoffDaySnapshotDao(): KickoffDaySnapshotDao
+    abstract fun syncDeltaDao(): SyncDeltaDao
 
     companion object {
         @Volatile
@@ -261,6 +264,32 @@ abstract class StreamVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_11_12: Migration = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `sync_delta_records` (
+                        `recordKey` TEXT NOT NULL,
+                        `domain` TEXT NOT NULL,
+                        `payloadJson` TEXT NOT NULL,
+                        `isDeleted` INTEGER NOT NULL,
+                        `hlcTimestampMs` INTEGER NOT NULL,
+                        `hlcCounter` INTEGER NOT NULL,
+                        `originDeviceId` TEXT NOT NULL,
+                        `revision` INTEGER NOT NULL,
+                        PRIMARY KEY(`recordKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_delta_records_revision` ON `sync_delta_records` (`revision`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_delta_records_domain` ON `sync_delta_records` (`domain`)"
+                )
+            }
+        }
+
         private val walHardeningCallback = object : RoomDatabase.Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -287,7 +316,8 @@ abstract class StreamVaultDatabase : RoomDatabase() {
                         MIGRATION_7_8,
                         MIGRATION_8_9,
                         MIGRATION_9_10,
-                        MIGRATION_10_11
+                        MIGRATION_10_11,
+                        MIGRATION_11_12
                     )
                     .fallbackToDestructiveMigration()
                     .build()

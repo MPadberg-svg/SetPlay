@@ -135,7 +135,12 @@ import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import android.view.KeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
+import com.example.ui.theme.TV_MIN_BODY_SP
+import com.example.ui.theme.TvBackResolution
+import com.example.ui.theme.resolveTvBackAction
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -283,6 +288,27 @@ class MainActivity : ComponentActivity() {
             playerViewModel.pausePlayback()
         }
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        return runCatching {
+            super.onKeyDown(keyCode, event)
+        }.getOrDefault(false)
+    }
+}
+
+/**
+ * Clean Android TV exit policy (ADR-006):
+ * Releases active ExoPlayer IPTV connection and stops LAN Sync transport before finishing the Activity,
+ * leaving Room persistence and WorkManager jobs completely intact.
+ */
+fun executeTvCleanExit(
+    stopPlayer: () -> Unit,
+    shutdownSync: () -> Unit,
+    finishActivity: () -> Unit
+) {
+    runCatching { stopPlayer() }
+    runCatching { shutdownSync() }
+    runCatching { finishActivity() }
 }
 
 @OptIn(UnstableApi::class)
@@ -302,6 +328,10 @@ fun MainAppContent(
     val activeGoalAlert by mainViewModel.activeGoalAlert.collectAsStateWithLifecycle()
     val tvSyncState by mainViewModel.tvSyncState.collectAsStateWithLifecycle()
     val tvSyncErrorMessage by mainViewModel.tvSyncErrorMessage.collectAsStateWithLifecycle()
+    val tvStateSnapshot by mainViewModel.tvSyncManager.tvStateSnapshot.collectAsStateWithLifecycle()
+    val tvSyncLifecycleState by mainViewModel.tvSyncManager.lifecycleState.collectAsStateWithLifecycle()
+    val pairedPhoneDevices by mainViewModel.pairedDevices.collectAsStateWithLifecycle()
+    val activeTvPairingSession by mainViewModel.activePairingSession.collectAsStateWithLifecycle()
 
     val selectedMatchDay by mainViewModel.selectedMatchDay.collectAsStateWithLifecycle()
     val matchesByDay by mainViewModel.matchesByDay.collectAsStateWithLifecycle()
@@ -313,6 +343,10 @@ fun MainAppContent(
     val seriesCategories by vodViewModel.seriesCategories.collectAsStateWithLifecycle()
     val kickoffSourceHealth by mainViewModel.kickoffSourceHealth.collectAsStateWithLifecycle()
     val kickoffSourceAlert by mainViewModel.kickoffSourceAlert.collectAsStateWithLifecycle()
+    val showCountryZoneModal by mainViewModel.showCountryZoneModal.collectAsStateWithLifecycle()
+    val showCustomizeTeamsModal by mainViewModel.showCustomizeTeamsModal.collectAsStateWithLifecycle()
+    val selectedMatchDossier by mainViewModel.selectedMatchDossier.collectAsStateWithLifecycle()
+    val beinChannelMatcherState by mainViewModel.beinChannelMatcherState.collectAsStateWithLifecycle()
     val hasKickoffSourceIssue = remember(kickoffSourceAlert, kickoffSourceHealth) {
         val customKeyBroken = kickoffSourceHealth.any {
             it.isUsingCustomKey && it.status == com.example.data.repository.SourceHealthStatus.KEY_INVALID_OR_EXPIRED
@@ -402,15 +436,9 @@ fun MainAppContent(
         com.example.util.EditionResolver.resolveEdition(context)
     }
 
-    var lastTvBackPressEpochMs by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
-    var showTvExitConfirmBanner by remember { mutableStateOf(false) }
-
-    LaunchedEffect(showTvExitConfirmBanner) {
-        if (showTvExitConfirmBanner) {
-            kotlinx.coroutines.delay(2500L)
-            showTvExitConfirmBanner = false
-        }
-    }
+    var showTvExitDialog by remember { mutableStateOf(false) }
+    var isFocusInTvLeftRail by remember { mutableStateOf(false) }
+    val tvRailFocusRequester = remember { FocusRequester() }
 
     LaunchedEffect(activeEdition) {
         if (activeEdition == com.example.util.SetPlayEdition.TV && tvSyncState.role != SyncRole.TV_HOST) {
@@ -459,9 +487,157 @@ fun MainAppContent(
                 }
             }
         }
+        syncManager.onV2StopAndReleaseCurrent = {
+            if (activeEdition == com.example.util.SetPlayEdition.TV || mainViewModel.tvSyncState.value.role == SyncRole.TV_HOST) {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    playerViewModel.stopAndClosePlayer()
+                    isFullScreenPlayer = false
+                }
+            }
+        }
+        syncManager.onV2StartStream = { playCmd ->
+            if (activeEdition != com.example.util.SetPlayEdition.TV && mainViewModel.tvSyncState.value.role != SyncRole.TV_HOST) {
+                com.example.data.sync.SyncPlaybackErrorCode.TV_BUSY
+            } else {
+                val resolved = mainViewModel.resolveOrBuildStreamForTvCommand(playCmd)
+                if (resolved == null) {
+                    com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
+                } else {
+                    val (stream, playlist) = resolved
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                        isFullScreenPlayer = true
+                        playerViewModel.playStream(stream, playlist)
+                        if (playCmd.preferredSubtitleLang.isNotBlank()) {
+                            playerViewModel.chooseSubtitleLanguageFromPrompt(playCmd.preferredSubtitleLang)
+                        }
+                    }
+                    val err = playerViewModel.uiState.value.error
+                    when {
+                        err.isNullOrBlank() -> com.example.data.sync.SyncPlaybackErrorCode.NONE
+                        err.contains("401") || err.contains("403") || err.contains("reject", ignoreCase = true) ->
+                            com.example.data.sync.SyncPlaybackErrorCode.PROVIDER_REJECTED
+                        err.contains("timeout", ignoreCase = true) ->
+                            com.example.data.sync.SyncPlaybackErrorCode.TIMEOUT
+                        else -> com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
+                    }
+                }
+            }
+        }
+        syncManager.onV2NonPlayCommand = { envelope ->
+            if (activeEdition != com.example.util.SetPlayEdition.TV && mainViewModel.tvSyncState.value.role != SyncRole.TV_HOST) {
+                com.example.data.sync.SyncPlaybackErrorCode.TV_BUSY
+            } else {
+                val payloadObj = runCatching { org.json.JSONObject(envelope.payloadJson) }.getOrNull()
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                    when (envelope.type) {
+                        com.example.data.sync.SyncCommandType.CMD_PAUSE -> playerViewModel.pausePlayback()
+                        com.example.data.sync.SyncCommandType.CMD_RESUME -> {
+                            if (!playerViewModel.uiState.value.isPlaying) {
+                                playerViewModel.togglePlayPause()
+                            }
+                        }
+                        com.example.data.sync.SyncCommandType.CMD_ZAP_NEXT -> playerViewModel.zapChannelOffset(1)
+                        com.example.data.sync.SyncCommandType.CMD_ZAP_PREV -> playerViewModel.zapChannelOffset(-1)
+                        com.example.data.sync.SyncCommandType.CMD_SEEK -> {
+                            val seekSeconds = payloadObj?.optLong("seekSeconds", 0L) ?: 0L
+                            val positionMs = payloadObj?.optLong("positionMs", -1L) ?: -1L
+                            when {
+                                positionMs >= 0L -> playerViewModel.seekToPosition(positionMs)
+                                seekSeconds != 0L -> playerViewModel.seekRelative(seekSeconds)
+                            }
+                        }
+                        com.example.data.sync.SyncCommandType.CMD_SUBTITLE -> {
+                            val rawLang = payloadObj?.optString("lang", "").orEmpty()
+                            val lang = rawLang.takeIf { !it.equals("off", ignoreCase = true) && it.isNotBlank() }
+                            playerViewModel.chooseSubtitleLanguageFromPrompt(lang)
+                        }
+                        com.example.data.sync.SyncCommandType.CMD_NAVIGATE_EXPLICIT -> {
+                            if (payloadObj != null && !isFullScreenPlayer) {
+                                val navCmd = com.example.data.sync.RemoteNavMirrorCommand.fromJson(payloadObj)
+                                syncManager.onNavMirrorReceived?.invoke(navCmd)
+                            }
+                        }
+                        com.example.data.sync.SyncCommandType.CMD_SWITCH_PROFILE -> {
+                            if (payloadObj != null) {
+                                val reqPlaylistId = payloadObj.optLong("playlistId", -1L)
+                                val reqUrl = payloadObj.optString("serverUrl", "").trim()
+                                val reqUser = payloadObj.optString("username", "").trim()
+                                val matched = mainViewModel.allPlaylists.value.firstOrNull {
+                                    (reqUrl.isNotEmpty() && reqUser.isNotEmpty() &&
+                                        it.serverUrl.equals(reqUrl, ignoreCase = true) &&
+                                        it.username.equals(reqUser, ignoreCase = true)) ||
+                                        (reqPlaylistId > 0L && it.id == reqPlaylistId)
+                                }
+                                if (matched != null) {
+                                    mainViewModel.switchPlaylist(matched.id)
+                                }
+                            }
+                        }
+                        else -> Unit
+                    }
+                }
+                com.example.data.sync.SyncPlaybackErrorCode.NONE
+            }
+        }
         onDispose {
             syncManager.tvPlaybackStatusProvider = null
             syncManager.onControlCommandReceived = null
+            syncManager.onV2StopAndReleaseCurrent = null
+            syncManager.onV2StartStream = null
+            syncManager.onV2NonPlayCommand = null
+        }
+    }
+
+    LaunchedEffect(
+        activeEdition,
+        tvSyncState.role,
+        currentScreen,
+        playerUiState.isPlaying,
+        playerUiState.currentStream?.streamId,
+        playerUiState.currentStream?.name,
+        playerUiState.currentStream?.streamType,
+        playerUiState.durationMs,
+        playerUiState.selectedWyzieLanguageCode,
+        playerUiState.lastSelectedSubtitleLanguageCode,
+        playerUiState.error
+    ) {
+        if (activeEdition == com.example.util.SetPlayEdition.TV || tvSyncState.role == SyncRole.TV_HOST) {
+            val activeStream = playerUiState.currentStream
+            if (activeStream != null && mainViewModel.tvSyncManager.playbackSwitchCoordinator.getActiveStream()?.streamId != activeStream.streamId.toString()) {
+                mainViewModel.tvSyncManager.playbackSwitchCoordinator.seedActiveStream(
+                    com.example.data.sync.RemotePlayCommand(
+                        streamId = activeStream.streamId.toString(),
+                        streamName = activeStream.name,
+                        streamType = activeStream.streamType,
+                        categoryId = activeStream.categoryId,
+                        streamIcon = activeStream.streamIcon,
+                        epgChannelId = activeStream.epgChannelId,
+                        containerExtension = activeStream.containerExtension,
+                        resumePositionMs = playerUiState.currentPositionMs
+                    )
+                )
+            }
+            val errMsg = playerUiState.error.orEmpty()
+            val errCode = when {
+                errMsg.isBlank() -> com.example.data.sync.SyncPlaybackErrorCode.NONE
+                errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("reject", ignoreCase = true) ->
+                    com.example.data.sync.SyncPlaybackErrorCode.PROVIDER_REJECTED
+                errMsg.contains("timeout", ignoreCase = true) ->
+                    com.example.data.sync.SyncPlaybackErrorCode.TIMEOUT
+                else -> com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
+            }
+            mainViewModel.tvSyncManager.publishTvStateSnapshot(
+                activeScreen = currentScreen.name,
+                isPlaying = playerUiState.isPlaying,
+                streamId = activeStream?.streamId?.toString().orEmpty(),
+                streamName = activeStream?.name.orEmpty(),
+                streamType = activeStream?.streamType.orEmpty(),
+                positionMs = playerUiState.currentPositionMs,
+                durationMs = playerUiState.durationMs,
+                activeSubtitleLang = (playerUiState.selectedWyzieLanguageCode ?: playerUiState.lastSelectedSubtitleLanguageCode).orEmpty(),
+                lastErrorCode = errCode,
+                lastErrorMessage = errMsg
+            )
         }
     }
 
@@ -509,25 +685,74 @@ fun MainAppContent(
     }
 
     // Handle back press:
-    // 1. If in fullscreen player -> minimize to Floating In-App PiP window so video continues while browsing
-    // 2. If on a secondary screen -> return to Home
-    // 3. On SetPlayEdition.TV when already on Home -> 2-Stage TV Back-Button Exit Guard (requires 2nd Back within 2500ms)
+    // - On SetPlayEdition.TV: deterministic 6-layer TV Back precedence (ADR-006):
+    //   1) Close active overlay/dialog -> 2) Stop TV player cleanly (zero audio leak) ->
+    //   3) Pop subview -> 4) Focus Left Navigation Rail -> 5) Navigate Home -> 6) Show Clean Exit Dialog
+    // - On SetPlayEdition.PHONE: minimize fullscreen player to Floating In-App PiP, or return to Home
     BackHandler(
         enabled = isFullScreenPlayer ||
             currentScreen != AppScreen.HOME ||
             activeEdition == com.example.util.SetPlayEdition.TV
     ) {
-        if (isFullScreenPlayer) {
-            isFullScreenPlayer = false
-        } else if (currentScreen != AppScreen.HOME) {
-            mainViewModel.setScreen(AppScreen.HOME)
-        } else if (activeEdition == com.example.util.SetPlayEdition.TV) {
-            val now = System.currentTimeMillis()
-            if (now - lastTvBackPressEpochMs <= 2500L) {
-                activity?.finish()
-            } else {
-                lastTvBackPressEpochMs = now
-                showTvExitConfirmBanner = true
+        if (activeEdition == com.example.util.SetPlayEdition.TV) {
+            val hasOpenOverlay = showTvExitDialog ||
+                showPinDialog ||
+                showTvSyncSheet ||
+                showNavigationMenuSheet ||
+                beinChannelMatcherState != null ||
+                showCustomizeTeamsModal ||
+                showCountryZoneModal
+            val hasSubView = selectedMatchDossier != null
+            when (
+                resolveTvBackAction(
+                    hasOpenOverlay = hasOpenOverlay,
+                    isFullScreenPlayer = isFullScreenPlayer,
+                    hasSubView = hasSubView,
+                    isFocusInLeftRail = isFocusInTvLeftRail,
+                    isOnHomeScreen = currentScreen == AppScreen.HOME
+                )
+            ) {
+                TvBackResolution.CLOSE_OVERLAY -> {
+                    when {
+                        showTvExitDialog -> showTvExitDialog = false
+                        showPinDialog -> {
+                            showPinDialog = false
+                            pendingStreamToPlay = null
+                            pendingUnlockCallback = null
+                            enteredPin = ""
+                            pinError = null
+                        }
+                        showTvSyncSheet -> showTvSyncSheet = false
+                        showNavigationMenuSheet -> showNavigationMenuSheet = false
+                        beinChannelMatcherState != null -> mainViewModel.dismissBeinChannelMatcher()
+                        showCustomizeTeamsModal -> mainViewModel.closeCustomizeTeamsModal()
+                        showCountryZoneModal -> mainViewModel.closeCountryZoneModal()
+                    }
+                }
+                TvBackResolution.STOP_TV_PLAYER -> {
+                    playerViewModel.stopAndClosePlayer()
+                    isFullScreenPlayer = false
+                }
+                TvBackResolution.POP_SUBVIEW -> {
+                    mainViewModel.closeMatchCenterDossier()
+                }
+                TvBackResolution.FOCUS_LEFT_RAIL -> {
+                    runCatching { tvRailFocusRequester.requestFocus() }
+                }
+                TvBackResolution.NAVIGATE_HOME -> {
+                    mainViewModel.setScreen(AppScreen.HOME)
+                    runCatching { tvRailFocusRequester.requestFocus() }
+                }
+                TvBackResolution.SHOW_EXIT_DIALOG -> {
+                    showTvExitDialog = true
+                }
+                TvBackResolution.SYSTEM_BACK -> Unit
+            }
+        } else {
+            if (isFullScreenPlayer) {
+                isFullScreenPlayer = false
+            } else if (currentScreen != AppScreen.HOME) {
+                mainViewModel.setScreen(AppScreen.HOME)
             }
         }
     }
@@ -575,9 +800,15 @@ fun MainAppContent(
             viewModel = playerViewModel,
             playlist = activePlaylist!!,
             onBack = {
+                if (activeEdition == com.example.util.SetPlayEdition.TV) {
+                    playerViewModel.stopAndClosePlayer()
+                }
                 isFullScreenPlayer = false
             },
             onEnterInAppPip = {
+                if (activeEdition == com.example.util.SetPlayEdition.TV) {
+                    playerViewModel.stopAndClosePlayer()
+                }
                 isFullScreenPlayer = false
             },
             onToggleFavorite = { stream ->
@@ -754,8 +985,14 @@ fun MainAppContent(
                                 shape = RoundedCornerShape(50),
                                 modifier = Modifier
                                     .clickable {
-                                        playerViewModel.returnToHalftimeChannel()
-                                        isFullScreenPlayer = true
+                                        val savedStream = playerUiState.halftimeSavedStream
+                                        if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive && savedStream != null) {
+                                            playerViewModel.dismissHalftimeReturnPrompt()
+                                            requestPlayStream(savedStream)
+                                        } else {
+                                            playerViewModel.returnToHalftimeChannel()
+                                            isFullScreenPlayer = true
+                                        }
                                     }
                                     .testTag("halftime_return_confirm_button")
                             ) {
@@ -779,28 +1016,6 @@ fun MainAppContent(
                                 )
                             }
                         }
-                    }
-                }
-
-                // 2-Stage TV Back-Button Exit Guard Banner
-                if (showTvExitConfirmBanner && activeEdition == com.example.util.SetPlayEdition.TV) {
-                    Surface(
-                        color = Color(0xF50B131E),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(1.2.dp, AmberGold),
-                        shadowElevation = 12.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(bottom = 22.dp)
-                            .testTag("tv_exit_confirm_banner")
-                    ) {
-                        Text(
-                            text = "Press Back again to exit SetPlay TV",
-                            color = PaleGold,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp)
-                        )
                     }
                 }
 
@@ -860,6 +1075,10 @@ fun MainAppContent(
                     hasKickoffSourceIssue = hasKickoffSourceIssue,
                     onOpenKickoffSettings = {
                         mainViewModel.openKickoffSettingsCenter(if (hasKickoffSourceIssue) 3 else 0)
+                    },
+                    activeRailItemFocusRequester = tvRailFocusRequester,
+                    onRailFocusChanged = { hasFocus ->
+                        isFocusInTvLeftRail = hasFocus
                     }
                 )
 
@@ -887,8 +1106,14 @@ fun MainAppContent(
                         isTvSyncActive = tvSyncState.isSyncActive,
                         hasKickoffSourceIssue = hasKickoffSourceIssue,
                         onReturnToHalftimeMatch = {
-                            playerViewModel.returnToHalftimeChannel()
-                            isFullScreenPlayer = true
+                            val savedStream = playerUiState.halftimeSavedStream
+                            if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive && savedStream != null) {
+                                playerViewModel.dismissHalftimeReturnPrompt()
+                                requestPlayStream(savedStream)
+                            } else {
+                                playerViewModel.returnToHalftimeChannel()
+                                isFullScreenPlayer = true
+                            }
                         },
                         onDrawerMenuClick = { showNavigationMenuSheet = true },
                         onTvSyncClick = {
@@ -939,8 +1164,16 @@ fun MainAppContent(
                         if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive) {
                             TvSyncCompanionBar(
                                 syncState = tvSyncState,
+                                tvStateSnapshot = tvStateSnapshot,
+                                lifecycleState = tvSyncLifecycleState,
                                 onTogglePlayPauseOnTv = {
                                     mainViewModel.sendControlToSyncedTv(action = "TOGGLE_PLAY_PAUSE")
+                                },
+                                onStopPlaybackOnTv = {
+                                    mainViewModel.sendControlToSyncedTv(action = "STOP")
+                                },
+                                onRollbackPreviousOnTv = {
+                                    mainViewModel.requestTvRollbackPreviousStream()
                                 },
                                 onZapPrevOnTv = {
                                     mainViewModel.sendControlToSyncedTv(action = "ZAP_PREV")
@@ -1069,15 +1302,25 @@ fun MainAppContent(
     }
 
     if (showTvSyncSheet) {
+        val effectiveQrPayload = if (activeEdition == com.example.util.SetPlayEdition.TV || openTvSyncSheetOnHostTab) {
+            mainViewModel.tvSyncManager.buildQrPairingPayloadV2()
+        } else {
+            mainViewModel.tvSyncManager.buildQrPairingPayload()
+        }
         TvSyncModalSheet(
             syncState = tvSyncState,
-            qrPayload = mainViewModel.tvSyncManager.buildQrPairingPayload(),
+            qrPayload = effectiveQrPayload,
             hasSavedTvHost = mainViewModel.tvSyncManager.hasSavedTvHost(),
             savedTvHostName = mainViewModel.tvSyncManager.getSavedTvHostName(),
             savedTvHostSummary = mainViewModel.tvSyncManager.getSavedTvHostSummary(),
             statusErrorMessage = tvSyncErrorMessage,
             activeEdition = activeEdition,
             defaultToTvHostTab = openTvSyncSheetOnHostTab,
+            tvStateSnapshot = tvStateSnapshot,
+            lifecycleState = tvSyncLifecycleState,
+            activePairingSession = activeTvPairingSession,
+            pairedDevices = pairedPhoneDevices,
+            currentPhoneScreenName = currentScreen.name,
             onStartTvHostMode = { mainViewModel.startTvHostMode() },
             onStartPhoneDiscovery = { mainViewModel.startPhoneSyncDiscovery() },
             onConnectToTv = { ip, port, pin ->
@@ -1100,6 +1343,31 @@ fun MainAppContent(
                         showTvSyncSheet = false
                     }
                 )
+            },
+            onControlTvPlayback = { action, value, seekSeconds ->
+                mainViewModel.sendControlToSyncedTv(action = action, value = value, seekSeconds = seekSeconds)
+            },
+            onStopTvPlayback = {
+                mainViewModel.sendControlToSyncedTv(action = "STOP")
+            },
+            onSendCurrentPageToTv = {
+                mainViewModel.sendCurrentPageToTvExplicitly()
+            },
+            onRollbackPreviousOnTv = {
+                mainViewModel.requestTvRollbackPreviousStream()
+            },
+            onRequestTakeControlLease = {
+                mainViewModel.requestTakeControlLease()
+            },
+            onDisconnectAndForgetTv = {
+                mainViewModel.forgetAndDisconnectTv()
+                showTvSyncSheet = false
+            },
+            onRevokePairedDevice = { deviceId ->
+                mainViewModel.revokePairedPhoneDevice(deviceId)
+            },
+            onRotatePairingSession = {
+                mainViewModel.rotateTvPairingSession()
             },
             onLeaveSyncMode = {
                 mainViewModel.leaveTvSyncMode()
@@ -1223,6 +1491,120 @@ fun MainAppContent(
             containerColor = MetalCharcoal
         )
     }
+
+    // Clean 10-Foot TV Exit Confirmation Dialog (ADR-006)
+    if (showTvExitDialog && activeEdition == com.example.util.SetPlayEdition.TV) {
+        TvExitConfirmationDialog(
+            onCancel = {
+                showTvExitDialog = false
+                runCatching { tvRailFocusRequester.requestFocus() }
+            },
+            onConfirmExit = {
+                showTvExitDialog = false
+                executeTvCleanExit(
+                    stopPlayer = { playerViewModel.stopAndClosePlayer() },
+                    shutdownSync = { mainViewModel.tvSyncManager.shutdown() },
+                    finishActivity = { activity?.finish() }
+                )
+            }
+        )
+    }
+}
+
+/**
+ * Clean D-Pad-focusable 2-button Android TV Exit Confirmation Dialog (ADR-006):
+ * - "Cancel" receives initial focus by default to prevent accidental app exits.
+ * - "Exit SetPlay" cleanly stops playback, shuts down LAN Sync, and finishes the Activity.
+ */
+@Composable
+fun TvExitConfirmationDialog(
+    onCancel: () -> Unit,
+    onConfirmExit: () -> Unit
+) {
+    val cancelFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching { cancelFocusRequester.requestFocus() }
+    }
+
+    AlertDialog(
+        onDismissRequest = onCancel,
+        containerColor = Color(0xF50B131E),
+        titleContentColor = PaleGold,
+        textContentColor = Champagne,
+        modifier = Modifier.testTag("tv_exit_confirm_dialog"),
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Default.Tv,
+                    contentDescription = null,
+                    tint = AmberGold,
+                    modifier = Modifier.size(24.dp)
+                )
+                Spacer(modifier = Modifier.width(10.dp))
+                Text(
+                    text = "Exit SetPlay TV?",
+                    color = PaleGold,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        },
+        text = {
+            Text(
+                text = "Active streams will stop cleanly and your playlists, favorites, and sync pairing will remain saved.",
+                color = Champagne,
+                fontSize = TV_MIN_BODY_SP.sp,
+                lineHeight = 20.sp
+            )
+        },
+        dismissButton = {
+            Surface(
+                color = Color(0xFF1A2538),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, Champagne.copy(alpha = 0.35f)),
+                modifier = Modifier
+                    .focusRequester(cancelFocusRequester)
+                    .tvFocusableAction(
+                        accentColor = AmberGold,
+                        shape = RoundedCornerShape(12.dp),
+                        focusedScale = 1.05f,
+                        onClick = onCancel
+                    )
+                    .testTag("tv_exit_cancel_btn")
+            ) {
+                Text(
+                    text = "Cancel",
+                    color = Color.White,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)
+                )
+            }
+        },
+        confirmButton = {
+            Surface(
+                color = LiveCrimson,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.25f)),
+                modifier = Modifier
+                    .tvFocusableAction(
+                        accentColor = AmberGold,
+                        shape = RoundedCornerShape(12.dp),
+                        focusedScale = 1.05f,
+                        onClick = onConfirmExit
+                    )
+                    .testTag("tv_exit_confirm_btn")
+            ) {
+                Text(
+                    text = "Exit SetPlay",
+                    color = Color.White,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)
+                )
+            }
+        }
+    )
 }
 
 /**
@@ -2227,7 +2609,9 @@ fun TvLeftNavigationRail(
     onOpenTvSyncQr: () -> Unit,
     modifier: Modifier = Modifier,
     hasKickoffSourceIssue: Boolean = false,
-    onOpenKickoffSettings: () -> Unit = {}
+    onOpenKickoffSettings: () -> Unit = {},
+    activeRailItemFocusRequester: FocusRequester = remember { FocusRequester() },
+    onRailFocusChanged: (Boolean) -> Unit = {}
 ) {
     var isRailFocused by remember { mutableStateOf(false) }
 
@@ -2354,7 +2738,6 @@ fun TvLeftNavigationRail(
     val isPhonePaired = tvSyncState.connectedPeerName.isNotBlank()
     val pinDisplay = tvSyncState.pairingPin.ifBlank { "READY" }
     val ipDisplay = tvSyncState.localIpAddress.ifBlank { "LAN Wi-Fi" }
-    val activeRailItemFocusRequester = remember { FocusRequester() }
     val allEntries = primaryEntries + utilityEntries
     val hasMatchingTarget = allEntries.any { it.targetScreen != null && it.targetScreen == currentScreen }
 
@@ -2376,6 +2759,7 @@ fun TvLeftNavigationRail(
             .fillMaxHeight()
             .onFocusChanged { focusState ->
                 isRailFocused = focusState.hasFocus
+                onRailFocusChanged(focusState.hasFocus)
             }
     ) {
         Column(

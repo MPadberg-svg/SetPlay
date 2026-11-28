@@ -10990,6 +10990,581 @@ class TvSyncDeviceSeparationComposeTest {
             db.close()
         }
     }
+
+    @Test
+    fun va5PhaseA_sourceMonitorReportsAccountSuspendedAndIgnoresEspn400SlugNoise() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val monitor = com.example.data.repository.KickoffSourceMonitor(
+            context = context,
+            httpClient = IptvRepository.sharedOkHttpClient
+        )
+        val t0 = 1_796_000_000_000L
+
+        // 1. Verify all expanded operational SourceHealthStatus values exist
+        val allStatuses = com.example.data.repository.SourceHealthStatus.entries.toSet()
+        assertTrue(com.example.data.repository.SourceHealthStatus.HEALTHY in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.QUOTA_EXHAUSTED in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.QUOTA_WARNING in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.ACCOUNT_SUSPENDED in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.KEY_INVALID_OR_EXPIRED in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.TEMPORARY_OUTAGE in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.NETWORK_FAILURE in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.PARSE_ERROR in allStatuses)
+        assertTrue(com.example.data.repository.SourceHealthStatus.UNCONFIGURED in allStatuses)
+
+        // 2. API-Football suspension MUST report ACCOUNT_SUSPENDED (never masked as UNCONFIGURED or 99/100)
+        monitor.resetToDefaultKey(com.example.data.repository.KickoffProviderId.API_FOOTBALL)
+        val suspendedBody = """
+            {
+              "errors": {
+                "access": "Your account is suspended. Please check https://dashboard.api-football.com"
+              }
+            }
+        """.trimIndent()
+        val parsedSuspended = monitor.parseValidationResponse(
+            provider = com.example.data.repository.KickoffProviderId.API_FOOTBALL,
+            httpCode = 200,
+            responseBody = suspendedBody,
+            remainingHeader = "99"
+        )
+        assertFalse(parsedSuspended.isValid)
+        assertEquals(com.example.data.repository.SourceHealthStatus.ACCOUNT_SUSPENDED, parsedSuspended.status)
+        assertEquals("Suspended", parsedSuspended.remainingQuotaLabel)
+        assertTrue(parsedSuspended.message.contains("Account suspended by provider", ignoreCase = true))
+
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.API_FOOTBALL,
+            httpCode = 200,
+            remainingQuota = 99,
+            errorNote = "Account suspended - dashboard.api-football.com",
+            nowMs = t0
+        )
+        val apiState = monitor.sourceHealthFlow.value.first {
+            it.provider == com.example.data.repository.KickoffProviderId.API_FOOTBALL
+        }
+        assertEquals(com.example.data.repository.SourceHealthStatus.ACCOUNT_SUSPENDED, apiState.status)
+        assertEquals("Suspended", apiState.remainingQuotaLabel)
+        assertTrue(apiState.statusDetail.contains("Account suspended by provider", ignoreCase = true))
+        assertEquals(
+            com.example.data.repository.CircuitState.OPEN,
+            monitor.getCircuitState(com.example.data.repository.KickoffProviderId.API_FOOTBALL)
+        )
+
+        // 3. Classify HTTP 429 / remaining==0 as QUOTA_EXHAUSTED, remaining>0 as QUOTA_WARNING, 5xx as TEMPORARY_OUTAGE, 0 as NETWORK_FAILURE, invalid JSON as PARSE_ERROR
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG,
+            httpCode = 429,
+            remainingQuota = 0,
+            nowMs = t0
+        )
+        assertEquals(
+            com.example.data.repository.SourceHealthStatus.QUOTA_EXHAUSTED,
+            monitor.sourceHealthFlow.value.first { it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG }.status
+        )
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG,
+            httpCode = 429,
+            remainingQuota = 4,
+            nowMs = t0 + 1_000L
+        )
+        assertEquals(
+            com.example.data.repository.SourceHealthStatus.QUOTA_WARNING,
+            monitor.sourceHealthFlow.value.first { it.provider == com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG }.status
+        )
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.SCORES_365,
+            httpCode = 503,
+            nowMs = t0
+        )
+        assertEquals(
+            com.example.data.repository.SourceHealthStatus.TEMPORARY_OUTAGE,
+            monitor.sourceHealthFlow.value.first { it.provider == com.example.data.repository.KickoffProviderId.SCORES_365 }.status
+        )
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.SCORES_365,
+            httpCode = 0,
+            nowMs = t0 + 2_000L
+        )
+        assertEquals(
+            com.example.data.repository.SourceHealthStatus.NETWORK_FAILURE,
+            monitor.sourceHealthFlow.value.first { it.provider == com.example.data.repository.KickoffProviderId.SCORES_365 }.status
+        )
+        val parseErr = monitor.parseValidationResponse(
+            provider = com.example.data.repository.KickoffProviderId.FOOTBALL_DATA_ORG,
+            httpCode = 200,
+            responseBody = "<html>502 Bad Gateway</html>"
+        )
+        assertEquals(com.example.data.repository.SourceHealthStatus.PARSE_ERROR, parseErr.status)
+
+        // 4. ESPN Soccer & TheSportsDB HTTP 400/404 from unsupported league slugs MUST be ignored and never degrade HEALTHY
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.ESPN_SOCCER,
+            httpCode = 200,
+            nowMs = t0
+        )
+        repeat(4) { idx ->
+            monitor.recordRuntimeResponse(
+                provider = com.example.data.repository.KickoffProviderId.ESPN_SOCCER,
+                httpCode = if (idx % 2 == 0) 400 else 404,
+                nowMs = t0 + (idx + 1) * 1_000L
+            )
+        }
+        val espnState = monitor.sourceHealthFlow.value.first {
+            it.provider == com.example.data.repository.KickoffProviderId.ESPN_SOCCER
+        }
+        assertEquals(com.example.data.repository.SourceHealthStatus.HEALTHY, espnState.status)
+        assertEquals(
+            com.example.data.repository.CircuitState.CLOSED,
+            monitor.getCircuitState(com.example.data.repository.KickoffProviderId.ESPN_SOCCER)
+        )
+        assertTrue(monitor.isProviderAllowed(com.example.data.repository.KickoffProviderId.ESPN_SOCCER, t0 + 10_000L))
+
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.THESPORTSDB,
+            httpCode = 200,
+            nowMs = t0
+        )
+        monitor.recordRuntimeResponse(
+            provider = com.example.data.repository.KickoffProviderId.THESPORTSDB,
+            httpCode = 404,
+            nowMs = t0 + 1_000L
+        )
+        assertEquals(
+            com.example.data.repository.SourceHealthStatus.HEALTHY,
+            monitor.sourceHealthFlow.value.first { it.provider == com.example.data.repository.KickoffProviderId.THESPORTSDB }.status
+        )
+    }
+
+    @Test
+    fun va5PhaseA_tacticalRoleMapperPlacesCbCdmAndStrikerInExactFormationSlots() {
+        val enricher = com.example.data.repository.MatchCenterEnricher(IptvRepository.sharedOkHttpClient)
+
+        // 1. 4-2-3-1 scrambled input: Schick (ST) must stay at row 4 ST, Maza (CAM) at row 3 CAM,
+        //    Andrich (CDM) at row 2 DM, Quansah (CB) at row 1 CB, Grimaldo (LB) col 0, Frimpong (RB) col 3
+        val leverkusenScrambled = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Ibrahim Maza", 10, "CAM", formationPlace = 9),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Robert Andrich", 8, "CDM", formationPlace = 4),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Jeremie Frimpong", 30, "RB", formationPlace = 2),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Lukas Hradecky", 1, "GK", formationPlace = 1),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Patrik Schick", 14, "ST", formationPlace = 11),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Jarell Quansah", 4, "CB", formationPlace = 6),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Edmond Tapsoba", 12, "CD-L", formationPlace = 5),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Granit Xhaka", 34, "LDM", formationPlace = 7),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Alejandro Grimaldo", 20, "LB", formationPlace = 3),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Martin Terrier", 11, "LW", formationPlace = 8),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Nathan Tella", 19, "RW", formationPlace = 10)
+        )
+        val nodes4231 = enricher.mapFormationToPitchNodesFromEntries(
+            teamKey = "b04",
+            formation = "4-2-3-1",
+            entries = leverkusenScrambled,
+            goalsScored = 2,
+            seed = 7,
+            isPlayedOrLive = true
+        )
+        assertEquals(11, nodes4231.size)
+        val gk4231 = nodes4231.first { it.name == "Lukas Hradecky" }
+        val schick = nodes4231.first { it.name == "Patrik Schick" }
+        val maza = nodes4231.first { it.name == "Ibrahim Maza" }
+        val andrich = nodes4231.first { it.name == "Robert Andrich" }
+        val quansah = nodes4231.first { it.name == "Jarell Quansah" }
+        val grimaldo = nodes4231.first { it.name == "Alejandro Grimaldo" }
+        val frimpong = nodes4231.first { it.name == "Jeremie Frimpong" }
+
+        assertEquals(0, gk4231.rowIndex)
+        assertEquals("GK", gk4231.positionCode)
+        assertEquals("Schick (ST) must be in top forward row 4", 4, schick.rowIndex)
+        assertEquals("ST", schick.positionCode)
+        assertEquals("Maza (CAM) must be in attacking midfield row 3", 3, maza.rowIndex)
+        assertEquals("CAM", maza.positionCode)
+        assertEquals("Andrich (CDM) must be in holding midfield row 2", 2, andrich.rowIndex)
+        assertTrue(andrich.positionCode in setOf("LDM", "RDM"))
+        assertEquals("Quansah (CB) must be in defensive row 1", 1, quansah.rowIndex)
+        assertTrue(quansah.positionCode in setOf("LCB", "RCB"))
+        assertEquals(1, grimaldo.rowIndex)
+        assertEquals("LB", grimaldo.positionCode)
+        assertEquals(0, grimaldo.colIndex)
+        assertEquals(1, frimpong.rowIndex)
+        assertEquals("RB", frimpong.positionCode)
+        assertEquals(3, frimpong.colIndex)
+
+        // 2. 3-4-3 scrambled input: Gatti (CD-R / CB) stays in back-3 row 1; Cambiaso (LWB) maps to row 2 left wingback (LM, col 0)
+        val juveScrambled = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Andrea Cambiaso", 27, "LWB", formationPlace = 2),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Federico Gatti", 4, "CD-R", formationPlace = 6),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Michele Di Gregorio", 29, "G", formationPlace = 1),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Gleison Bremer", 3, "CB", formationPlace = 3),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Pierre Kalulu", 15, "CD-L", formationPlace = 4),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Timothy Weah", 22, "RWB", formationPlace = 5),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Manuel Locatelli", 5, "LCM", formationPlace = 7),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Khephren Thuram", 19, "RCM", formationPlace = 8),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Kenan Yildiz", 10, "LW", formationPlace = 9),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Francisco Conceicao", 7, "RW", formationPlace = 10),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Dusan Vlahovic", 9, "CF", formationPlace = 11)
+        )
+        val nodes343 = enricher.mapFormationToPitchNodesFromEntries(
+            teamKey = "juve",
+            formation = "3-4-3",
+            entries = juveScrambled,
+            goalsScored = 1,
+            seed = 11,
+            isPlayedOrLive = true
+        )
+        val gatti = nodes343.first { it.name == "Federico Gatti" }
+        val cambiaso = nodes343.first { it.name == "Andrea Cambiaso" }
+        val vlahovic = nodes343.first { it.name == "Dusan Vlahovic" }
+        assertEquals("Gatti (CB) must stay in back-3 row 1", 1, gatti.rowIndex)
+        assertEquals("RCB", gatti.positionCode)
+        assertEquals("Cambiaso (LWB) must be in row 2 left wingback slot", 2, cambiaso.rowIndex)
+        assertEquals(0, cambiaso.colIndex)
+        assertEquals("LM", cambiaso.positionCode)
+        assertEquals(3, vlahovic.rowIndex)
+        assertEquals("ST", vlahovic.positionCode)
+
+        // 3. 4-3-3 scrambled input: McKenna (CD-L) stays in back-4 LCB; Misic (CDM) maps to central holding mid row 2 col 1
+        val dinamoScrambled = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Josip Misic", 27, "CDM", formationPlace = 3),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Scott McKenna", 26, "CD-L", formationPlace = 6),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Ivan Nevistic", 33, "GK", formationPlace = 1),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Ronael Pierre-Gabriel", 18, "LB", formationPlace = 2),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Kevin Theophile-Catherine", 28, "RCB", formationPlace = 4),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Stefan Ristovski", 13, "RB", formationPlace = 5),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Martin Baturina", 10, "LCM", formationPlace = 7),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Petar Sucic", 25, "RCM", formationPlace = 8),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Marko Pjaca", 20, "LW", formationPlace = 9),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Bruno Petkovic", 9, "ST", formationPlace = 10),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Dario Spikic", 77, "RW", formationPlace = 11)
+        )
+        val nodes433 = enricher.mapFormationToPitchNodesFromEntries(
+            teamKey = "dinamo",
+            formation = "4-3-3",
+            entries = dinamoScrambled,
+            goalsScored = 1,
+            seed = 19,
+            isPlayedOrLive = true
+        )
+        val mckenna = nodes433.first { it.name == "Scott McKenna" }
+        val misic = nodes433.first { it.name == "Josip Misic" }
+        assertEquals("McKenna (CD-L) must be in row 1 defensive line", 1, mckenna.rowIndex)
+        assertEquals("LCB", mckenna.positionCode)
+        assertEquals(1, mckenna.colIndex)
+        assertEquals("Misic (CDM) must be in row 2 holding midfield", 2, misic.rowIndex)
+        assertEquals("CDM", misic.positionCode)
+        assertEquals(1, misic.colIndex)
+    }
+
+    @Test
+    fun va5PhaseA_photoEnrichmentPrioritizesStartersAndCachesTenPlayerSquad() {
+        val enricher = com.example.data.repository.MatchCenterEnricher(IptvRepository.sharedOkHttpClient)
+
+        // 1. Verify 10-player TheSportsDB free-tier squad is cached (>= 5) and diacritic/initial matching works cleanly
+        val tenPlayerSquad = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Igor Paixão", 14, "FW", "https://www.thesportsdb.com/images/media/player/cutout/paixao.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Francisco Conceição", 7, "FW", "https://www.thesportsdb.com/images/media/player/cutout/conceicao.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Jhon Lucumí", 26, "DF", "https://www.thesportsdb.com/images/media/player/cutout/lucumi.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Pierre-Emile Højbjerg", 23, "MF", "https://www.thesportsdb.com/images/media/player/cutout/hojbjerg.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Loïc Badé", 22, "DF", "https://www.thesportsdb.com/images/media/player/cutout/bade.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Miguel Gutiérrez", 3, "DF", "https://www.thesportsdb.com/images/media/player/cutout/gutierrez.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Lucas Hernández", 21, "DF", "https://www.thesportsdb.com/images/media/player/cutout/lucas_h.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Theo Hernández", 19, "DF", "https://www.thesportsdb.com/images/media/player/cutout/theo_h.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Geronimo Rulli", 1, "GK", "https://www.thesportsdb.com/images/media/player/cutout/rulli.png"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Mason Greenwood", 10, "FW", "https://www.thesportsdb.com/images/media/player/cutout/greenwood.png")
+        )
+        enricher.cacheTeamSquadEntries("Olympique Test FC", tenPlayerSquad)
+        val cachedSquad = enricher.getCachedTeamSquad("Olympique Test FC")
+        assertEquals("10-player free-tier TheSportsDB squad must be cached (>= 5)", 10, cachedSquad.size)
+
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/paixao.png",
+            enricher.resolvePlayerPhotoFromSquad("I. Paixao", cachedSquad)
+        )
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/conceicao.png",
+            enricher.resolvePlayerPhotoFromSquad("F. Conceicao", cachedSquad)
+        )
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/lucumi.png",
+            enricher.resolvePlayerPhotoFromSquad("Lucumi", cachedSquad)
+        )
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/hojbjerg.png",
+            enricher.resolvePlayerPhotoFromSquad("P. Hojbjerg", cachedSquad)
+        )
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/bade.png",
+            enricher.resolvePlayerPhotoFromSquad("L. Bade", cachedSquad)
+        )
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/gutierrez.png",
+            enricher.resolvePlayerPhotoFromSquad("M. Gutierrez", cachedSquad)
+        )
+        // Ambiguous shared surname ("Hernandez") with no first initial must NOT guess wrong brother
+        assertEquals("", enricher.resolvePlayerPhotoFromSquad("Hernandez", cachedSquad))
+        // Disambiguated with first initial MUST resolve exact brother
+        assertEquals(
+            "https://www.thesportsdb.com/images/media/player/cutout/theo_h.png",
+            enricher.resolvePlayerPhotoFromSquad("T. Hernandez", cachedSquad)
+        )
+
+        // 2. Verify Starting XI are enriched strictly BEFORE bench players, with 11-starter / 4-bench budgets and strict priority
+        fun makeNode(id: String, name: String, photoUrl: String = "") = com.example.data.repository.PitchPlayerNode(
+            playerId = id,
+            name = name,
+            shortName = name.substringAfterLast(" "),
+            jerseyNumber = 1,
+            positionCode = "CM",
+            rowIndex = 2,
+            colIndex = 0,
+            colCountInRow = 3,
+            rating = 7.1,
+            photoUrl = photoUrl
+        )
+
+        val homeStarters = listOf(
+            // Starter 0 already has Tier 1 media.api-sports.io -> must be preserved without triggering search
+            makeNode("hs0", "Starter ApiSports Zero", "https://media.api-sports.io/football/players/1001.png"),
+            // Starter 1 has flaky Sofascore URL -> must be upgraded to TheSportsDB cutout when fetched
+            makeNode("hs1", "Starter Sofascore Upgrade", "https://api.sofascore.com/api/v1/player/99999/image")
+        ) + (2..10).map { idx ->
+            makeNode("hs$idx", "Starter Unmatched $idx", "")
+        }
+
+        val homeBench = (0..5).map { idx ->
+            makeNode("hb$idx", "Bench Unmatched $idx", "")
+        }
+
+        val lineupsInput = com.example.data.repository.MatchLineupsData(
+            isConfirmed = true,
+            homeFormation = "4-3-3",
+            awayFormation = "4-3-3",
+            homeCoach = "Coach A",
+            awayCoach = "Coach B",
+            homeStartingXI = homeStarters,
+            awayStartingXI = emptyList(),
+            homeBench = homeBench,
+            awayBench = emptyList(),
+            missingPlayers = emptyList()
+        )
+
+        val fetchOrder = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val enriched = kotlinx.coroutines.runBlocking {
+            enricher.enrichLineupPlayerPhotosRemotely(
+                lineups = lineupsInput,
+                tsdbHomeSquad = emptyList(),
+                tsdbAwaySquad = emptyList(),
+                sportsDbPhotoFetcher = { playerName ->
+                    fetchOrder.add(playerName)
+                    val slug = playerName.lowercase(java.util.Locale.ROOT).replace(" ", "_")
+                    "https://www.thesportsdb.com/images/media/player/cutout/$slug.png"
+                }
+            )
+        }
+
+        // Starter 0 kept media.api-sports.io and was never fetched
+        assertEquals(
+            "https://media.api-sports.io/football/players/1001.png",
+            enriched.homeStartingXI[0].photoUrl
+        )
+        assertFalse(fetchOrder.contains("Starter ApiSports Zero"))
+
+        // Starter 1 upgraded from Sofascore to TheSportsDB cutout
+        assertTrue(enriched.homeStartingXI[1].photoUrl.contains("thesportsdb.com"))
+
+        // All 10 remaining unmatched starters (indexes 1..10) were fetched within the 11-starter budget
+        val starterFetchIndices = fetchOrder.mapIndexedNotNull { idx, name -> if (name.startsWith("Starter ")) idx else null }
+        val benchFetchIndices = fetchOrder.mapIndexedNotNull { idx, name -> if (name.startsWith("Bench ")) idx else null }
+        assertEquals("All 10 unmatched starters must be enriched within 11-starter budget", 10, starterFetchIndices.size)
+        assertEquals("Bench search calls must be capped at 4 per team", 4, benchFetchIndices.size)
+        assertTrue(
+            "Every starter fetch must complete strictly before the first bench fetch",
+            starterFetchIndices.max() < benchFetchIndices.min()
+        )
+    }
+
+    @Test
+    fun va5PhaseB_lineupPitchRendersFramelessNodesWithoutOverlapAcrossPhoneAndTv() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val enricher = com.example.data.repository.MatchCenterEnricher(IptvRepository.sharedOkHttpClient)
+
+        // 1. Verify host-scoped Coil Referer logic (ONLY attaches Referer for sofascore.com hosts)
+        assertTrue(com.example.ui.home.shouldAttachSofascoreReferer("https://api.sofascore.com/api/v1/player/123/image"))
+        assertTrue(com.example.ui.home.shouldAttachSofascoreReferer("https://sofascore.com/static/player.png"))
+        assertFalse(com.example.ui.home.shouldAttachSofascoreReferer("https://www.thesportsdb.com/images/media/player/cutout/paixao.png"))
+        assertFalse(com.example.ui.home.shouldAttachSofascoreReferer("https://a.espncdn.com/i/headshots/soccer/players/full/123.png"))
+        assertFalse(com.example.ui.home.shouldAttachSofascoreReferer("https://media.api-sports.io/football/players/1001.png"))
+        assertFalse(com.example.ui.home.shouldAttachSofascoreReferer("https://imagecache.365scores.com/image/upload/athlete.png"))
+
+        val sofascoreReq = com.example.ui.home.buildPlayerPortraitImageRequest(
+            context = context,
+            photoUrl = "https://api.sofascore.com/api/v1/player/123/image",
+            targetPx = 128
+        )
+        assertNotNull(sofascoreReq)
+        assertEquals("https://www.sofascore.com/", sofascoreReq!!.headers["Referer"])
+        assertTrue(sofascoreReq.headers["User-Agent"].orEmpty().isNotBlank())
+
+        val tsdbReq = com.example.ui.home.buildPlayerPortraitImageRequest(
+            context = context,
+            photoUrl = "https://www.thesportsdb.com/images/media/player/cutout/paixao.png",
+            targetPx = 128
+        )
+        assertNotNull(tsdbReq)
+        assertNull("Non-Sofascore CDN must NOT receive forged Sofascore Referer header", tsdbReq!!.headers["Referer"])
+        assertTrue(tsdbReq.headers["User-Agent"].orEmpty().isNotBlank())
+
+        // 2. Build 4-2-3-1 and 3-4-3 lineups and verify distinct, non-overlapping normalized coordinates within safe pitch bounds
+        val entries4231 = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Lukas Hradecky", 1, "GK"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Alejandro Grimaldo", 20, "LB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Edmond Tapsoba", 12, "LCB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Jarell Quansah", 4, "RCB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Jeremie Frimpong", 30, "RB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Granit Xhaka", 34, "LDM"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Robert Andrich", 8, "RDM"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Martin Terrier", 11, "LW"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Ibrahim Maza", 10, "CAM"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Nathan Tella", 19, "RW"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Patrik Schick", 14, "ST", goals = 2, sofascoreRating = 9.1)
+        )
+        val xi4231 = enricher.mapFormationToPitchNodesFromEntries(
+            teamKey = "b04_va5b",
+            formation = "4-2-3-1",
+            entries = entries4231,
+            goalsScored = 2,
+            seed = 7,
+            isPlayedOrLive = true
+        ).map { node ->
+            if (node.name == "Patrik Schick") node.copy(isMvp = true, rating = 9.1) else node
+        }
+        assertEquals(11, xi4231.size)
+
+        val rowMax4231 = xi4231.maxOf { it.rowIndex }
+        val coords4231 = xi4231.map { com.example.ui.home.computePlayerPitchNormalizedCoords(it, rowMax4231) }
+        for (i in coords4231.indices) {
+            val (x, y) = coords4231[i]
+            assertTrue("x=$x must remain comfortably inside horizontal bounds", x in 0.10f..0.90f)
+            assertTrue("y=$y must remain comfortably inside vertical bounds", y in 0.11f..0.85f)
+            for (j in i + 1 until coords4231.size) {
+                val (x2, y2) = coords4231[j]
+                val dist = kotlin.math.hypot((x - x2).toDouble(), (y - y2).toDouble())
+                assertTrue("4-2-3-1 nodes $i and $j must not overlap (dist=$dist)", dist >= 0.16)
+            }
+        }
+
+        val entries343 = listOf(
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Michele Di Gregorio", 29, "GK"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Pierre Kalulu", 15, "LCB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Gleison Bremer", 3, "CB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Federico Gatti", 4, "RCB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Andrea Cambiaso", 27, "LWB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Manuel Locatelli", 5, "LCM"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Khephren Thuram", 19, "RCM"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Timothy Weah", 22, "RWB"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Kenan Yildiz", 10, "LW", sofascoreRating = 8.7),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Dusan Vlahovic", 9, "ST"),
+            com.example.data.repository.MatchCenterEnricher.RawPlayerEntry("Francisco Conceicao", 7, "RW")
+        )
+        val xi343 = enricher.mapFormationToPitchNodesFromEntries(
+            teamKey = "juve_va5b",
+            formation = "3-4-3",
+            entries = entries343,
+            goalsScored = 1,
+            seed = 11,
+            isPlayedOrLive = true
+        ).map { node ->
+            if (node.name == "Kenan Yildiz") node.copy(isMvp = true, rating = 8.7) else node
+        }
+        val rowMax343 = xi343.maxOf { it.rowIndex }
+        val coords343 = xi343.map { com.example.ui.home.computePlayerPitchNormalizedCoords(it, rowMax343) }
+        for (i in coords343.indices) {
+            val (x, y) = coords343[i]
+            assertTrue("3-4-3 x=$x in bounds", x in 0.10f..0.90f)
+            assertTrue("3-4-3 y=$y in bounds", y in 0.11f..0.85f)
+            for (j in i + 1 until coords343.size) {
+                val (x2, y2) = coords343[j]
+                val dist = kotlin.math.hypot((x - x2).toDouble(), (y - y2).toDouble())
+                assertTrue("3-4-3 nodes $i and $j must not overlap (dist=$dist)", dist >= 0.18)
+            }
+        }
+
+        // 3. Render SingleTeam3DPitchCard in Compose on BOTH SetPlayEdition.PHONE (4-2-3-1) and SetPlayEdition.TV (3-4-3)
+        var tappedPlayerName = ""
+        val editionState = androidx.compose.runtime.mutableStateOf(com.example.util.SetPlayEdition.PHONE)
+        val previousEdition = com.example.util.EditionResolver.runtimeEditionOverride
+        try {
+            com.example.util.EditionResolver.runtimeEditionOverride = com.example.util.SetPlayEdition.PHONE
+            composeTestRule.setContent {
+                val currentEdition = editionState.value
+                com.example.util.EditionResolver.runtimeEditionOverride = currentEdition
+                androidx.compose.material3.MaterialTheme {
+                    if (currentEdition == com.example.util.SetPlayEdition.PHONE) {
+                        com.example.ui.home.SingleTeam3DPitchCard(
+                            teamName = "Bayer Leverkusen",
+                            teamBadge = "",
+                            formation = "4-2-3-1",
+                            coachName = "Xabi Alonso",
+                            avgRating = 7.4,
+                            startingXI = xi4231,
+                            kitPrimaryColor = com.example.ui.theme.KickoffPitchEmerald,
+                            gkColor = com.example.ui.theme.KickoffStadiumForest,
+                            accentColor = com.example.ui.theme.KickoffPitchEmerald,
+                            passingNetColor = com.example.ui.theme.KickoffFloodlightVolt,
+                            isHomeTeam = true,
+                            showPassingNetwork = true,
+                            isPlayedOrLive = true,
+                            selectedPlayer = xi4231.last(),
+                            onSelectPlayer = { tappedPlayerName = it.name }
+                        )
+                    } else {
+                        com.example.ui.home.SingleTeam3DPitchCard(
+                            teamName = "Juventus",
+                            teamBadge = "",
+                            formation = "3-4-3",
+                            coachName = "Thiago Motta",
+                            avgRating = 7.3,
+                            startingXI = xi343,
+                            kitPrimaryColor = com.example.ui.theme.KickoffStadiumForest,
+                            gkColor = com.example.ui.theme.KickoffTurfSurface,
+                            accentColor = com.example.ui.theme.KickoffStadiumForest,
+                            passingNetColor = com.example.ui.theme.KickoffMistSilver,
+                            isHomeTeam = false,
+                            showPassingNetwork = false,
+                            isPlayedOrLive = true,
+                            selectedPlayer = null,
+                            onSelectPlayer = { tappedPlayerName = it.name }
+                        )
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+
+            // Phone 4-2-3-1 assertions: all 11 starter tags, MVP tag, nameplate visibility, and click interaction
+            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("single_team_pitch_card_home")).assertExists()
+            xi4231.forEach { player ->
+                composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("pitch_player_${player.playerId}")).assertExists()
+            }
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("Schick", substring = true)).assertExists()
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("MVP")).assertExists()
+            composeTestRule.onNode(
+                androidx.compose.ui.test.hasTestTag("pitch_player_${xi4231.first { it.name == "Patrik Schick" }.playerId}")
+            ).performClick()
+            assertEquals("Patrik Schick", tappedPlayerName)
+
+            // Switch to Android TV 3-4-3 and verify all 11 starter nodes + MVP badge render cleanly
+            composeTestRule.runOnUiThread {
+                editionState.value = com.example.util.SetPlayEdition.TV
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("single_team_pitch_card_away")).assertExists()
+            xi343.forEach { player ->
+                composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("pitch_player_${player.playerId}")).assertExists()
+            }
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("Yildiz", substring = true)).assertExists()
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("MVP")).assertExists()
+        } finally {
+            com.example.util.EditionResolver.runtimeEditionOverride = previousEdition
+        }
+    }
 }
 
 

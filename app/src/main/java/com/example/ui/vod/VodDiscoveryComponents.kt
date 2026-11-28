@@ -92,6 +92,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -105,6 +106,7 @@ import com.example.data.model.GroupedVodStream
 import com.example.data.model.StreamEntity
 import com.example.data.model.VodCollectionEntity
 import com.example.data.model.VodGroupingNormalizer
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.LiveRed
@@ -120,9 +122,13 @@ import com.example.ui.theme.SeriesIceAqua
 import com.example.ui.theme.SeriesMistTeal
 import com.example.ui.theme.SeriesPineBase
 import com.example.ui.theme.SeriesSeaJade
+import com.example.ui.theme.TV_MIN_BADGE_SP
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.calculateVodPosterMinCellDp
 import com.example.ui.theme.luxuryFocusableCard
 import com.example.ui.theme.tvFocusableControl
+import com.example.util.EditionResolver
+import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
 import java.util.Locale
 
@@ -2412,8 +2418,10 @@ internal fun VodVersionSelectorStrip(
     sectionHighlight: Color,
     onSelectVersion: (StreamEntity) -> Unit,
     modifier: Modifier = Modifier,
-    isTvEdition: Boolean = false
+    isTvEdition: Boolean = false,
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
+    val effectiveTvEdition = isTvEdition || activeEdition == SetPlayEdition.TV
     if (versions.size <= 1) return
 
     var showAllVersionsPicker by remember(versions.size, activeStreamId) { mutableStateOf(false) }
@@ -2583,45 +2591,28 @@ internal fun VodVersionSelectorStrip(
     }
 
     if (showAllVersionsPicker) {
-        if (isTvEdition) {
-            TvVersionSelectorDrawer(
-                totalCount = versions.size,
-                groupedVersions = groupedVersions,
-                activeStreamId = activeStreamId,
-                tagPrefix = tagPrefix,
-                sectionBaseBg = sectionBaseBg,
-                sectionSurface = sectionSurface,
-                sectionPrimaryAccent = sectionPrimaryAccent,
-                sectionHighlight = sectionHighlight,
-                onSelectVersion = { selected ->
-                    showAllVersionsPicker = false
-                    onSelectVersion(selected)
-                },
-                onDismiss = { showAllVersionsPicker = false }
-            )
-        } else {
-            MobileVersionSelectorBottomSheet(
-                totalCount = versions.size,
-                groupedVersions = groupedVersions,
-                activeStreamId = activeStreamId,
-                tagPrefix = tagPrefix,
-                sectionBaseBg = sectionBaseBg,
-                sectionSurface = sectionSurface,
-                sectionPrimaryAccent = sectionPrimaryAccent,
-                sectionHighlight = sectionHighlight,
-                onSelectVersion = { selected ->
-                    showAllVersionsPicker = false
-                    onSelectVersion(selected)
-                },
-                onDismiss = { showAllVersionsPicker = false }
-            )
-        }
+        MobileVersionSelectorBottomSheet(
+            totalCount = versions.size,
+            groupedVersions = groupedVersions,
+            activeStreamId = activeStreamId,
+            tagPrefix = tagPrefix,
+            sectionBaseBg = sectionBaseBg,
+            sectionSurface = sectionSurface,
+            sectionPrimaryAccent = sectionPrimaryAccent,
+            sectionHighlight = sectionHighlight,
+            onSelectVersion = { selected ->
+                showAllVersionsPicker = false
+                onSelectVersion(selected)
+            },
+            onDismiss = { showAllVersionsPicker = false },
+            activeEdition = if (effectiveTvEdition) SetPlayEdition.TV else SetPlayEdition.PHONE
+        )
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun MobileVersionSelectorBottomSheet(
+internal fun MobileVersionSelectorBottomSheet(
     totalCount: Int,
     groupedVersions: List<Pair<String, List<ParsedVersionMetadata>>>,
     activeStreamId: Long,
@@ -2631,23 +2622,20 @@ private fun MobileVersionSelectorBottomSheet(
     sectionPrimaryAccent: Color,
     sectionHighlight: Color,
     onSelectVersion: (StreamEntity) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
+    val isTv = activeEdition == SetPlayEdition.TV
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = sectionBaseBg,
-        contentColor = Color.White,
-        scrimColor = Color.Black.copy(alpha = 0.72f),
-        modifier = Modifier.testTag("${tagPrefix}_mobile_sheet")
-    ) {
+
+    val versionListContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(horizontal = if (isTv) 0.dp else 16.dp, vertical = 4.dp)
         ) {
+            if (!isTv) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2683,6 +2671,7 @@ private fun MobileVersionSelectorBottomSheet(
 
             HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
             Spacer(modifier = Modifier.height(8.dp))
+            }
 
             LazyColumn(
                 modifier = Modifier
@@ -2696,7 +2685,7 @@ private fun MobileVersionSelectorBottomSheet(
                         Text(
                             text = "$languageHeader (${itemsInGroup.size})",
                             color = sectionHighlight,
-                            fontSize = 12.sp,
+                            fontSize = if (isTv) TV_MIN_BODY_SP.sp else 12.sp,
                             fontWeight = FontWeight.ExtraBold,
                             letterSpacing = 0.4.sp,
                             modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
@@ -2704,21 +2693,33 @@ private fun MobileVersionSelectorBottomSheet(
                     }
                     items(itemsInGroup, key = { "sheet_${it.stream.id}_${it.stream.streamId}" }) { meta ->
                         val isSelected = meta.stream.id == activeStreamId
+                        val rowShape = RoundedCornerShape(12.dp)
                         Surface(
                             color = if (isSelected) {
                                 sectionPrimaryAccent.copy(alpha = 0.30f)
                             } else {
                                 sectionSurface.copy(alpha = 0.72f)
                             },
-                            shape = RoundedCornerShape(12.dp),
+                            shape = rowShape,
                             border = BorderStroke(
                                 width = if (isSelected) 1.3.dp else 0.7.dp,
                                 color = if (isSelected) sectionHighlight else Color.White.copy(alpha = 0.12f)
                             ),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .clickable { onSelectVersion(meta.stream) }
+                                .clip(rowShape)
+                                .then(
+                                    if (isTv) {
+                                        Modifier.tvFocusableControl(
+                                            accentColor = sectionHighlight,
+                                            shape = rowShape,
+                                            focusedScale = 1.02f,
+                                            onClick = { onSelectVersion(meta.stream) }
+                                        )
+                                    } else {
+                                        Modifier.clickable { onSelectVersion(meta.stream) }
+                                    }
+                                )
                                 .testTag("${tagPrefix}_sheet_row_${meta.stream.streamId}")
                         ) {
                             Row(
@@ -2744,7 +2745,7 @@ private fun MobileVersionSelectorBottomSheet(
                                             Text(
                                                 text = meta.languageSubBadge,
                                                 color = Color.White,
-                                                fontSize = 10.5.sp,
+                                                fontSize = if (isTv) TV_MIN_BADGE_SP.sp else 10.5.sp,
                                                 fontWeight = FontWeight.Bold,
                                                 modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                                             )
@@ -2761,7 +2762,7 @@ private fun MobileVersionSelectorBottomSheet(
                                                 Text(
                                                     text = meta.qualityPill,
                                                     color = if (meta.qualityPill == "4K") PaleGold else sectionHighlight,
-                                                    fontSize = 9.5.sp,
+                                                    fontSize = if (isTv) TV_MIN_BADGE_SP.sp else 9.5.sp,
                                                     fontWeight = FontWeight.ExtraBold,
                                                     modifier = Modifier.padding(horizontal = 5.5.dp, vertical = 2.dp)
                                                 )
@@ -2775,7 +2776,7 @@ private fun MobileVersionSelectorBottomSheet(
                                                 Text(
                                                     text = meta.containerPill,
                                                     color = Champagne,
-                                                    fontSize = 9.5.sp,
+                                                    fontSize = if (isTv) TV_MIN_BADGE_SP.sp else 9.5.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     modifier = Modifier.padding(horizontal = 5.5.dp, vertical = 2.dp)
                                                 )
@@ -2787,7 +2788,7 @@ private fun MobileVersionSelectorBottomSheet(
                                         Text(
                                             text = meta.categoryName,
                                             color = sectionHighlight.copy(alpha = 0.85f),
-                                            fontSize = 10.5.sp,
+                                            fontSize = if (isTv) TV_MIN_BADGE_SP.sp else 10.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -2797,7 +2798,7 @@ private fun MobileVersionSelectorBottomSheet(
                                     Text(
                                         text = meta.stream.name,
                                         color = Champagne.copy(alpha = 0.78f),
-                                        fontSize = 11.sp,
+                                        fontSize = if (isTv) TV_MIN_BODY_SP.sp else 11.sp,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -2817,6 +2818,35 @@ private fun MobileVersionSelectorBottomSheet(
                     }
                 }
             }
+        }
+    }
+
+    if (isTv) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("${tagPrefix}_tv_drawer")
+        ) {
+            TvRightSideDrawer(
+                visible = true,
+                title = "Select Stream Version",
+                subtitle = "$totalCount available editions",
+                widthDp = 460.dp,
+                onDismiss = onDismiss
+            ) {
+                versionListContent()
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = sectionBaseBg,
+            contentColor = Color.White,
+            scrimColor = Color.Black.copy(alpha = 0.72f),
+            modifier = Modifier.testTag("${tagPrefix}_mobile_sheet")
+        ) {
+            versionListContent()
         }
     }
 }

@@ -80,6 +80,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -90,6 +91,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.model.FavoriteTeamEntity
 import com.example.data.model.TournamentPreferenceEntity
+import com.example.data.remote.KickoffEdgeClient
+import com.example.data.remote.KickoffStaticIndexManager
 import com.example.data.repository.ApiKeyValidationResult
 import com.example.data.repository.BroadcastMacroRegion
 import com.example.data.repository.CompetitionCategory
@@ -102,6 +105,7 @@ import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.SourceHealthStatus
 import com.example.data.repository.UserCountryZone
 import com.example.data.repository.UserZoneRegistry
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.KickoffCanopyElevated
 import com.example.ui.theme.KickoffEmeraldBorder
 import com.example.ui.theme.KickoffFloodlightVolt
@@ -114,9 +118,11 @@ import com.example.ui.theme.KickoffPitchEmerald
 import com.example.ui.theme.KickoffStadiumForest
 import com.example.ui.theme.KickoffTrophyGold
 import com.example.ui.theme.KickoffTurfSurface
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TabularNumeralTextStyle
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.viewmodel.LiveGoalAlertEvent
+import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
 
 /**
@@ -749,7 +755,8 @@ fun UserCountryZoneBottomSheet(
     onSetManualTimeOffset: (Int) -> Unit = {},
     onAdjustManualTimeOffset: (Int) -> Unit = {},
     use24HourFormat: Boolean = true,
-    onPrioritizeCountryLeague: () -> Unit = {}
+    onPrioritizeCountryLeague: () -> Unit = {},
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var selectedMacroRegion by remember { mutableStateOf(BroadcastMacroRegion.ALL) }
@@ -772,67 +779,67 @@ fun UserCountryZoneBottomSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = KickoffPitchBlack,
-        modifier = Modifier.testTag("user_country_zone_bottom_sheet")
-    ) {
+    val isTv = activeEdition == SetPlayEdition.TV
+
+    val sheetContent: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
-                .padding(horizontal = 18.dp, vertical = 6.dp)
+                .padding(horizontal = if (isTv) 0.dp else 18.dp, vertical = 6.dp)
         ) {
-            // 1. Sheet Header Bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(KickoffStadiumForest)
-                            .border(1.dp, KickoffPitchEmerald.copy(alpha = 0.70f), CircleShape)
+            if (!isTv) {
+                // 1. Sheet Header Bar (Phone ModalBottomSheet; TV uses TvRightSideDrawer title bar)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(KickoffStadiumForest)
+                                .border(1.dp, KickoffPitchEmerald.copy(alpha = 0.70f), CircleShape)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Public,
+                                contentDescription = null,
+                                tint = KickoffPitchEmerald,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "The USER's Zone",
+                                color = KickoffFloodlightWhite,
+                                fontSize = 18.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "Sync local IANA timezone, kickoff clocks & TV channels",
+                                color = KickoffMistSilver,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("close_country_zone_sheet_btn")
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Public,
-                            contentDescription = null,
-                            tint = KickoffPitchEmerald,
-                            modifier = Modifier.size(19.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "The USER's Zone",
-                            color = KickoffFloodlightWhite,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            text = "Sync local IANA timezone, kickoff clocks & TV channels",
-                            color = KickoffMistSilver,
-                            fontSize = 11.5.sp
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close",
+                            tint = KickoffFloodlightWhite
                         )
                     }
                 }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.testTag("close_country_zone_sheet_btn")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close",
-                        tint = KickoffFloodlightWhite
-                    )
-                }
-            }
 
-            Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(10.dp))
+            }
 
             // 2. Active Country Zone Live Telemetry Banner + Unified Local Clock Stepper + Auto-Detect Button
             ActiveCountryZoneTelemetryBanner(
@@ -859,7 +866,7 @@ fun UserCountryZoneBottomSheet(
                     Text(
                         text = "Search country or TV network (Morocco, France, UK, Canal+, Sky, beIN)...",
                         color = KickoffMistSilver.copy(alpha = 0.65f),
-                        fontSize = 12.sp
+                        fontSize = if (isTv) TV_MIN_BODY_SP.sp else 12.sp
                     )
                 },
                 leadingIcon = {
@@ -913,13 +920,17 @@ fun UserCountryZoneBottomSheet(
                         ),
                         modifier = Modifier
                             .clip(RoundedCornerShape(50))
-                            .clickable { selectedMacroRegion = region }
+                            .tvFocusableControl(
+                                accentColor = KickoffFloodlightVolt,
+                                shape = RoundedCornerShape(50),
+                                onClick = { selectedMacroRegion = region }
+                            )
                             .testTag("region_filter_${region.name.lowercase()}")
                     ) {
                         Text(
                             text = region.displayTitle,
                             color = if (isSelected) KickoffPitchBlack else KickoffFloodlightWhite,
-                            fontSize = 11.sp,
+                            fontSize = if (isTv) TV_MIN_BODY_SP.sp else 11.sp,
                             fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                         )
@@ -951,6 +962,32 @@ fun UserCountryZoneBottomSheet(
                     )
                 }
             }
+        }
+    }
+
+    if (isTv) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("user_country_zone_bottom_sheet")
+        ) {
+            TvRightSideDrawer(
+                visible = true,
+                title = "KickOff Settings Center",
+                subtitle = "Sync local IANA timezone, kickoff clocks & TV channels",
+                widthDp = 480.dp,
+                onDismiss = onDismiss
+            ) {
+                sheetContent()
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            containerColor = KickoffPitchBlack,
+            modifier = Modifier.testTag("user_country_zone_bottom_sheet")
+        ) {
+            sheetContent()
         }
     }
 }
@@ -3800,8 +3837,15 @@ private fun KickoffSourcesAndKeysTabContent(
         KickoffSourceMonitor.countActionableAlerts(sourceStates)
     }
     val rateLimitedCount = remember(sourceStates) {
-        sourceStates.count { it.status == SourceHealthStatus.QUOTA_WARNING }
+        sourceStates.count {
+            it.status == SourceHealthStatus.QUOTA_WARNING || it.status == SourceHealthStatus.QUOTA_EXHAUSTED
+        }
     }
+    val suspendedCount = remember(sourceStates) {
+        sourceStates.count { it.status == SourceHealthStatus.ACCOUNT_SUSPENDED }
+    }
+    val staticIndexFresh = remember { KickoffStaticIndexManager.isSnapshotFresh() }
+    val edgeProxyConfigured = remember { KickoffEdgeClient.isConfigured() }
 
     Column(
         modifier = Modifier
@@ -3834,8 +3878,10 @@ private fun KickoffSourcesAndKeysTabContent(
                         text = when {
                             actionableAlertCount > 0 ->
                                 "$actionableAlertCount source(s) need attention • Automatic fallback is active"
+                            suspendedCount > 0 ->
+                                "$suspendedCount provider suspended • Enter your own key or rely on active fallbacks"
                             rateLimitedCount > 0 ->
-                                "Automatic fallback active • $rateLimitedCount feed cooling down briefly"
+                                "Automatic fallback active • $rateLimitedCount feed cooling down or out of quota"
                             else ->
                                 "All configured feeds & multi-provider fallbacks are ready"
                         },
@@ -3878,7 +3924,44 @@ private fun KickoffSourcesAndKeysTabContent(
             }
         }
 
-        // 6 Provider Cards List (plain Column to avoid nested LazyColumn scroll traps)
+        // Va2–Va4 Hybrid Tier Read-Only Summary Row (Static Schedule Index + Live Edge Proxy + Offline Room Cache)
+        Surface(
+            color = KickoffGlassWell,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(0.8.dp, KickoffEmeraldBorder.copy(alpha = 0.7f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("kickoff_hybrid_tier_summary_row")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                HybridTierStatusPill(
+                    title = "Static Index",
+                    status = if (staticIndexFresh) "Fresh" else "Standby",
+                    isActive = staticIndexFresh,
+                    modifier = Modifier.weight(1f)
+                )
+                HybridTierStatusPill(
+                    title = "Live Edge Proxy",
+                    status = if (edgeProxyConfigured) "Configured" else "Fallback",
+                    isActive = edgeProxyConfigured,
+                    modifier = Modifier.weight(1f)
+                )
+                HybridTierStatusPill(
+                    title = "Room Cache",
+                    status = "Active",
+                    isActive = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+
+        // Provider Cards List (plain Column to avoid nested LazyColumn scroll traps)
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -3895,6 +3978,46 @@ private fun KickoffSourcesAndKeysTabContent(
 }
 
 @Composable
+private fun HybridTierStatusPill(
+    title: String,
+    status: String,
+    isActive: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = if (isActive) KickoffStadiumForest.copy(alpha = 0.75f) else KickoffTurfSurface,
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(
+            width = 0.7.dp,
+            color = if (isActive) KickoffPitchEmerald.copy(alpha = 0.7f) else KickoffEmeraldBorder.copy(alpha = 0.6f)
+        ),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = title,
+                color = KickoffMistSilver,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = status,
+                color = if (isActive) KickoffFloodlightVolt else KickoffFloodlightWhite,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
 private fun KickoffProviderHealthCard(
     state: KickoffSourceHealthState,
     onValidateAndUpdateApiKey: (KickoffProviderId, String, (ApiKeyValidationResult) -> Unit) -> Unit,
@@ -3904,37 +4027,60 @@ private fun KickoffProviderHealthCard(
     var isValidatingKey by remember(state.provider.id) { mutableStateOf(false) }
     var validationFeedback by remember(state.provider.id) { mutableStateOf<String?>(null) }
     var isEditorExpanded by remember(state.provider.id) {
-        mutableStateOf(state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED)
+        mutableStateOf(
+            state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+                state.status == SourceHealthStatus.ACCOUNT_SUSPENDED
+        )
     }
 
     val badgeColor = when (state.status) {
         SourceHealthStatus.HEALTHY -> KickoffStadiumForest
-        SourceHealthStatus.QUOTA_WARNING -> KickoffTrophyGold.copy(alpha = 0.25f)
+        SourceHealthStatus.QUOTA_WARNING -> KickoffTrophyGold.copy(alpha = 0.24f)
+        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold.copy(alpha = 0.34f)
+        SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffLiveCrimson.copy(alpha = 0.32f)
         SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-        SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson.copy(alpha = 0.25f)
+        SourceHealthStatus.TEMPORARY_OUTAGE,
+        SourceHealthStatus.NETWORK_FAILURE,
+        SourceHealthStatus.PARSE_ERROR,
+        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson.copy(alpha = 0.25f)
         SourceHealthStatus.UNCONFIGURED -> KickoffGlassWell
     }
 
     val badgeBorderColor = when (state.status) {
         SourceHealthStatus.HEALTHY -> KickoffPitchEmerald
-        SourceHealthStatus.QUOTA_WARNING -> KickoffTrophyGold
+        SourceHealthStatus.QUOTA_WARNING,
+        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
+        SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffTrophyGold.copy(alpha = 0.9f)
         SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-        SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
+        SourceHealthStatus.TEMPORARY_OUTAGE,
+        SourceHealthStatus.NETWORK_FAILURE,
+        SourceHealthStatus.PARSE_ERROR,
+        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
         SourceHealthStatus.UNCONFIGURED -> KickoffEmeraldBorder
     }
+
+    val cardBorderColor = when (state.status) {
+        SourceHealthStatus.ACCOUNT_SUSPENDED,
+        SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
+        SourceHealthStatus.TEMPORARY_OUTAGE,
+        SourceHealthStatus.NETWORK_FAILURE,
+        SourceHealthStatus.PARSE_ERROR,
+        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
+        SourceHealthStatus.QUOTA_WARNING,
+        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
+        SourceHealthStatus.HEALTHY,
+        SourceHealthStatus.UNCONFIGURED -> KickoffEmeraldBorder
+    }
+
+    val isHighlightedBorder = state.status != SourceHealthStatus.HEALTHY &&
+        state.status != SourceHealthStatus.UNCONFIGURED
 
     Surface(
         color = KickoffTurfSurface,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
-            width = if (state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED || state.status == SourceHealthStatus.QUOTA_WARNING) 1.1.dp else 0.8.dp,
-            color = if (state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED) {
-                KickoffLiveCrimson
-            } else if (state.status == SourceHealthStatus.QUOTA_WARNING) {
-                KickoffTrophyGold
-            } else {
-                KickoffEmeraldBorder
-            }
+            width = if (isHighlightedBorder) 1.1.dp else 0.8.dp,
+            color = cardBorderColor
         ),
         modifier = Modifier
             .fillMaxWidth()

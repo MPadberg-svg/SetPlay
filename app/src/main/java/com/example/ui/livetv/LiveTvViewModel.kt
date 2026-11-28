@@ -23,8 +23,29 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+
+enum class LiveTvQuickBucket {
+    CATEGORY,
+    FAVORITES,
+    RECENTLY_WATCHED
+}
+
+/**
+ * Pure helper converting a 1-based TV remote numeric entry ("1".."9999") into a valid
+ * 0-based index within [channelList], or `null` if blank, non-numeric, out of range, or empty.
+ */
+fun resolveDirectChannelNumberJump(digits: String, channelList: List<StreamEntity>): Int? {
+    if (channelList.isEmpty()) return null
+    val trimmed = digits.trim()
+    if (trimmed.isEmpty() || !trimmed.all { it.isDigit() }) return null
+    val oneBased = trimmed.toIntOrNull() ?: return null
+    if (oneBased !in 1..9999) return null
+    val zeroBased = oneBased - 1
+    return if (zeroBased in channelList.indices) zeroBased else null
+}
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class LiveTvViewModel(application: Application) : AndroidViewModel(application) {
@@ -37,6 +58,13 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     // Stage 2: Currently selected category (null = Stage 1 Category Directory; non-null = Stage 2 Category Channels)
     private val _selectedCategory = MutableStateFlow<CategoryWithCount?>(null)
     val selectedCategory: StateFlow<CategoryWithCount?> = _selectedCategory.asStateFlow()
+
+    // TV 3-Pane quick bucket & focused channel tracking (ADR-008)
+    private val _activeQuickBucket = MutableStateFlow(LiveTvQuickBucket.CATEGORY)
+    val activeQuickBucket: StateFlow<LiveTvQuickBucket> = _activeQuickBucket.asStateFlow()
+
+    private val _focusedChannelId = MutableStateFlow<Long?>(null)
+    val focusedChannelId: StateFlow<Long?> = _focusedChannelId.asStateFlow()
 
     // Stage 2: In-category channel filter query
     private val _channelFilterQuery = MutableStateFlow("")
@@ -66,34 +94,66 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
         emptyList()
     )
 
-    // Channels StateFlow for the selected category with debounced search and progressive paging
+    // Channels StateFlow for the selected category or TV quick bucket with debounced search and progressive paging
     val channels: StateFlow<List<StreamEntity>> = combine(
         repository.activePlaylist,
         _selectedCategory,
+        _activeQuickBucket,
         _channelFilterQuery.debounce(250L).distinctUntilChanged(),
         _currentLimit
-    ) { playlist, selectedCat, filterQuery, limit ->
+    ) { playlist, selectedCat, quickBucket, filterQuery, limit ->
         ChannelQueryParams(
             playlistId = playlist?.id,
             selectedCategory = selectedCat,
+            quickBucket = quickBucket,
             filterQuery = filterQuery,
             limit = limit
         )
     }.flatMapLatest { params ->
-        if (params.playlistId == null || params.selectedCategory == null) {
+        val playlistId = params.playlistId
+        if (playlistId == null) {
             flowOf(emptyList())
         } else {
-            val categoryFilterId = if (params.selectedCategory.categoryId == ALL_CHANNELS_CATEGORY_ID) {
-                null
-            } else {
-                params.selectedCategory.categoryId
+            val trimmedQuery = params.filterQuery.trim()
+            when (params.quickBucket) {
+                LiveTvQuickBucket.FAVORITES -> {
+                    repository.getFavoriteStreams(playlistId).map { list ->
+                        list.filter { stream ->
+                            stream.streamType.equals("live", ignoreCase = true) &&
+                                stream.isFavorite &&
+                                (trimmedQuery.isEmpty() || stream.name.contains(trimmedQuery, ignoreCase = true))
+                        }.take(params.limit)
+                    }
+                }
+                LiveTvQuickBucket.RECENTLY_WATCHED -> {
+                    repository.getRecentlyWatched(playlistId).map { list ->
+                        list.filter { stream ->
+                            stream.streamType.equals("live", ignoreCase = true) &&
+                                stream.watchHistoryTimestamp > 0L &&
+                                (trimmedQuery.isEmpty() || stream.name.contains(trimmedQuery, ignoreCase = true))
+                        }.sortedByDescending { it.watchHistoryTimestamp }
+                            .take(params.limit)
+                    }
+                }
+                LiveTvQuickBucket.CATEGORY -> {
+                    val selectedCat = params.selectedCategory
+                    if (selectedCat == null) {
+                        flowOf(emptyList())
+                    } else {
+                        val categoryFilterId = if (selectedCat.categoryId == ALL_CHANNELS_CATEGORY_ID) {
+                            null
+                        } else {
+                            selectedCat.categoryId
+                        }
+                        repository.searchLiveChannels(
+                            playlistId = playlistId,
+                            query = trimmedQuery,
+                            categoryId = categoryFilterId,
+                            limit = params.limit
+                        )
+                    }
+                }
             }
-            repository.searchLiveChannels(
-                playlistId = params.playlistId,
-                query = params.filterQuery.trim(),
-                categoryId = categoryFilterId,
-                limit = params.limit
-            )
         }
     }.stateIn(
         viewModelScope,
@@ -105,7 +165,18 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
         _categorySearchQuery.value = query
     }
 
+    fun selectQuickBucket(bucket: LiveTvQuickBucket) {
+        _activeQuickBucket.value = bucket
+        _channelFilterQuery.value = ""
+        _currentLimit.value = pageSize
+    }
+
+    fun updateFocusedChannel(streamId: Long?) {
+        _focusedChannelId.value = streamId
+    }
+
     fun selectCategory(category: CategoryWithCount?) {
+        _activeQuickBucket.value = LiveTvQuickBucket.CATEGORY
         _selectedCategory.value = category
         _channelFilterQuery.value = ""
         _currentLimit.value = pageSize
@@ -245,6 +316,7 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     private data class ChannelQueryParams(
         val playlistId: Long?,
         val selectedCategory: CategoryWithCount?,
+        val quickBucket: LiveTvQuickBucket,
         val filterQuery: String,
         val limit: Int
     )

@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -18,7 +19,188 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
+
+/**
+ * 10-foot Android TV readability floors (ADR-005 / ADR-007).
+ * Body text and labels on TV must remain >= 14sp; compact status badges >= 12sp.
+ */
+const val TV_MIN_BODY_SP: Float = 14f
+const val TV_MIN_BADGE_SP: Float = 12f
+
+/**
+ * Deterministic 6-layer Android TV Back-button precedence outcomes (ADR-006).
+ */
+enum class TvBackResolution {
+    CLOSE_OVERLAY,
+    STOP_TV_PLAYER,
+    POP_SUBVIEW,
+    FOCUS_LEFT_RAIL,
+    NAVIGATE_HOME,
+    SHOW_EXIT_DIALOG,
+    SYSTEM_BACK
+}
+
+/**
+ * Pure, deterministic 6-layer TV Back-button precedence resolver:
+ * 1) Any open modal/drawer/dialog overlay -> CLOSE_OVERLAY
+ * 2) Active fullscreen TV video player -> STOP_TV_PLAYER (stops & releases ExoPlayer cleanly)
+ * 3) Active in-screen detail subview (e.g. Match Center dossier) -> POP_SUBVIEW
+ * 4) Focus currently in main content area (not left rail) -> FOCUS_LEFT_RAIL
+ * 5) Focus already in left rail, but not on Home -> NAVIGATE_HOME
+ * 6) Focus in left rail on Home with no overlays -> SHOW_EXIT_DIALOG
+ */
+fun resolveTvBackAction(
+    hasOpenOverlay: Boolean,
+    isFullScreenPlayer: Boolean,
+    hasSubView: Boolean,
+    isFocusInLeftRail: Boolean,
+    isOnHomeScreen: Boolean
+): TvBackResolution = when {
+    hasOpenOverlay -> TvBackResolution.CLOSE_OVERLAY
+    isFullScreenPlayer -> TvBackResolution.STOP_TV_PLAYER
+    hasSubView -> TvBackResolution.POP_SUBVIEW
+    !isFocusInLeftRail -> TvBackResolution.FOCUS_LEFT_RAIL
+    !isOnHomeScreen -> TvBackResolution.NAVIGATE_HOME
+    else -> TvBackResolution.SHOW_EXIT_DIALOG
+}
+
+/**
+ * 120ms directional hold-scroll coalescer so rapid D-Pad key repeats on Android TV remotes
+ * never outrun Compose layout measurement or detach focus from grids/rows.
+ * Direction changes are always accepted immediately so reversals stay crisp.
+ */
+class TvDpadThrottle(
+    private val minIntervalMs: Long = 120L,
+    private val nowMs: () -> Long = { System.currentTimeMillis() }
+) {
+    private var lastKeyCode: Int = Int.MIN_VALUE
+    private var lastAcceptedAtMs: Long = Long.MIN_VALUE
+
+    fun shouldAccept(keyCode: Int): Boolean {
+        val now = nowMs()
+        if (lastAcceptedAtMs == Long.MIN_VALUE || keyCode != lastKeyCode) {
+            lastKeyCode = keyCode
+            lastAcceptedAtMs = now
+            return true
+        }
+        val elapsed = now - lastAcceptedAtMs
+        if (elapsed >= minIntervalMs) {
+            lastAcceptedAtMs = now
+            return true
+        }
+        return false
+    }
+
+    fun reset() {
+        lastKeyCode = Int.MIN_VALUE
+        lastAcceptedAtMs = Long.MIN_VALUE
+    }
+}
+
+/**
+ * TV-optimized focusable action modifier supporting:
+ * - Touch click + D-Pad Center / Enter / Numpad Enter tap (`onClick`)
+ * - 500ms Long-Press OK (`repeatCount >= 3` or press duration >= 500ms) for TV context menus (`onLongPress`)
+ * - Smooth spring focus scale (`focusedScale = 1.04f`) + 2.dp luminous focus border ring
+ * - Safe passthrough (`false`) for all unhandled OEM remote keys
+ */
+fun Modifier.tvFocusableAction(
+    accentColor: Color = AmberGold,
+    shape: Shape = RoundedCornerShape(14.dp),
+    focusedScale: Float = 1.04f,
+    onClick: () -> Unit,
+    onLongPress: (() -> Unit)? = null
+): Modifier = composed {
+    var isFocused by remember { mutableStateOf(false) }
+    var okPressDownAtMs by remember { mutableLongStateOf(0L) }
+    var longPressConsumed by remember { mutableStateOf(false) }
+
+    val scale by animateFloatAsState(
+        targetValue = if (isFocused) focusedScale else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioLowBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "tv_focus_action_scale"
+    )
+
+    this
+        .onFocusChanged { focusState ->
+            isFocused = focusState.isFocused
+            if (!focusState.isFocused) {
+                okPressDownAtMs = 0L
+                longPressConsumed = false
+            }
+        }
+        .onPreviewKeyEvent { keyEvent ->
+            val isConfirmKey = keyEvent.key == Key.DirectionCenter ||
+                keyEvent.key == Key.Enter ||
+                keyEvent.key == Key.NumPadEnter
+            if (!isConfirmKey) {
+                false
+            } else {
+                when (keyEvent.type) {
+                    KeyEventType.KeyDown -> {
+                        val now = System.currentTimeMillis()
+                        if (okPressDownAtMs == 0L) {
+                            okPressDownAtMs = now
+                            longPressConsumed = false
+                        }
+                        if (onLongPress != null && !longPressConsumed) {
+                            val repeatCount = keyEvent.nativeKeyEvent.repeatCount
+                            val heldDurationMs = now - okPressDownAtMs
+                            if (repeatCount >= 3 || heldDurationMs >= 500L) {
+                                longPressConsumed = true
+                                onLongPress()
+                            }
+                        }
+                        true
+                    }
+                    KeyEventType.KeyUp -> {
+                        val now = System.currentTimeMillis()
+                        val heldDurationMs = if (okPressDownAtMs > 0L) now - okPressDownAtMs else 0L
+                        val wasLongPress = longPressConsumed
+                        okPressDownAtMs = 0L
+                        longPressConsumed = false
+                        if (!wasLongPress) {
+                            if (onLongPress != null && heldDurationMs >= 500L) {
+                                onLongPress()
+                            } else {
+                                onClick()
+                            }
+                        }
+                        true
+                    }
+                    else -> false
+                }
+            }
+        }
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .then(
+            if (isFocused) {
+                Modifier.border(
+                    width = 2.dp,
+                    brush = Brush.linearGradient(
+                        colors = listOf(accentColor, AmberGold, accentColor)
+                    ),
+                    shape = shape
+                )
+            } else {
+                Modifier
+            }
+        )
+        .clickable { onClick() }
+        .focusable()
+}
 
 /**
  * Reusable Phone + Android TV D-Pad Focus & Scale Choreography Modifier:
@@ -159,4 +341,3 @@ fun calculateLiveTvGridColumns(screenWidthDp: Int): Int {
         else -> 1
     }
 }
-

@@ -3,6 +3,8 @@ package com.example.data.repository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -487,10 +489,26 @@ class MatchCenterEnricher(
                 )
             )
         }
-        if (parsed.size >= 11) {
-            teamSquadCache[cleanTeam] = parsed
+        if (parsed.size >= minCachedSquadSize) {
+            cacheTeamSquadEntries(cleanTeam, parsed)
         }
         return parsed
+    }
+
+    private val minCachedSquadSize = 5
+    private val starterPhotoSearchBudget = 11
+    private val benchPhotoSearchBudget = 4
+
+    internal fun cacheTeamSquadEntries(teamName: String, entries: List<RawPlayerEntry>) {
+        val cleanTeam = teamName.trim().lowercase(Locale.ROOT)
+        if (cleanTeam.isBlank() || entries.size < minCachedSquadSize) return
+        teamSquadCache[cleanTeam] = entries
+    }
+
+    internal fun getCachedTeamSquad(teamName: String): List<RawPlayerEntry> {
+        val cleanTeam = teamName.trim().lowercase(Locale.ROOT)
+        if (cleanTeam.isBlank()) return emptyList()
+        return teamSquadCache[cleanTeam].orEmpty()
     }
 
     internal fun normalizePlayerNameForMatch(raw: String): String {
@@ -501,6 +519,8 @@ class MatchCenterEnricher(
             .replace("ł", "l", ignoreCase = true)
             .replace("đ", "d", ignoreCase = true)
             .replace("ß", "ss", ignoreCase = true)
+            .replace("æ", "ae", ignoreCase = true)
+            .replace("œ", "oe", ignoreCase = true)
             .lowercase(Locale.ROOT)
             .replace(Regex("[^a-z0-9\\s-]"), " ")
             .replace(Regex("\\s+"), " ")
@@ -518,6 +538,12 @@ class MatchCenterEnricher(
         }
     }
 
+    private fun extractFirstInitial(normalizedFullName: String): Char? {
+        val parts = normalizedFullName.split(" ").filter { it.isNotBlank() }
+        if (parts.size < 2) return null
+        return parts.first().firstOrNull { it.isLetter() }
+    }
+
     internal fun resolvePlayerPhotoFromSquad(
         playerName: String,
         squad: List<RawPlayerEntry>
@@ -526,25 +552,53 @@ class MatchCenterEnricher(
         val targetNorm = normalizePlayerNameForMatch(playerName)
         if (targetNorm.isBlank()) return ""
         val targetLast = extractNormalizedLastName(targetNorm)
+        val targetInitial = extractFirstInitial(targetNorm)
+        val withPhotos = squad.filter { it.photoUrl.isNotBlank() }
+        if (withPhotos.isEmpty()) return ""
 
-        // 1. Exact normalized full-name match
-        squad.firstOrNull { entry ->
-            entry.photoUrl.isNotBlank() && normalizePlayerNameForMatch(entry.name) == targetNorm
+        // 1. Exact normalized full-name match (diacritic-safe)
+        withPhotos.firstOrNull { entry ->
+            normalizePlayerNameForMatch(entry.name) == targetNorm
         }?.let { matched ->
             cachePlayerPhoto(playerName, matched.photoUrl)
             return matched.photoUrl
         }
 
-        // 2. Full-name substring match or exact last-name token match
-        squad.firstOrNull { entry ->
-            if (entry.photoUrl.isBlank()) return@firstOrNull false
+        // 2. Last-name + first-initial match (e.g. "I. Paixão" -> "Igor Paixao", "P. Højbjerg" -> "Pierre-Emile Hojbjerg")
+        if (targetLast.length >= 3 && targetInitial != null) {
+            val initialMatches = withPhotos.filter { entry ->
+                val entryNorm = normalizePlayerNameForMatch(entry.name)
+                val entryLast = extractNormalizedLastName(entryNorm)
+                val entryInitial = extractFirstInitial(entryNorm) ?: entryNorm.firstOrNull { it.isLetter() }
+                entryLast == targetLast && entryInitial == targetInitial
+            }
+            if (initialMatches.size == 1) {
+                val matched = initialMatches.first()
+                cachePlayerPhoto(playerName, matched.photoUrl)
+                return matched.photoUrl
+            }
+        }
+
+        // 3. Unambiguous unique last-name match within the club squad
+        if (targetLast.length >= 3) {
+            val lastNameMatches = withPhotos.filter { entry ->
+                val entryNorm = normalizePlayerNameForMatch(entry.name)
+                extractNormalizedLastName(entryNorm) == targetLast
+            }
+            if (lastNameMatches.size == 1) {
+                val matched = lastNameMatches.first()
+                cachePlayerPhoto(playerName, matched.photoUrl)
+                return matched.photoUrl
+            }
+        }
+
+        // 4. Unambiguous full-name containment match (e.g. mononyms / short names like "Vitinha", "Paixao")
+        val containmentMatches = withPhotos.filter { entry ->
             val entryNorm = normalizePlayerNameForMatch(entry.name)
-            if (entryNorm.isBlank()) return@firstOrNull false
-            val entryLast = extractNormalizedLastName(entryNorm)
-            entryNorm.contains(targetNorm) ||
-                targetNorm.contains(entryNorm) ||
-                (targetLast.length >= 3 && targetLast == entryLast)
-        }?.let { matched ->
+            entryNorm.isNotBlank() && (entryNorm.contains(targetNorm) || targetNorm.contains(entryNorm))
+        }
+        if (containmentMatches.size == 1) {
+            val matched = containmentMatches.first()
             cachePlayerPhoto(playerName, matched.photoUrl)
             return matched.photoUrl
         }
@@ -591,75 +645,99 @@ class MatchCenterEnricher(
         return ""
     }
 
-    private suspend fun enrichLineupPlayerPhotosRemotely(
+    private fun isReliableNonSofascorePhoto(url: String): Boolean {
+        return url.contains("media.api-sports.io", ignoreCase = true) ||
+            url.contains("thesportsdb.com", ignoreCase = true) ||
+            url.contains("a.espncdn.com", ignoreCase = true) ||
+            url.contains("imagecache.365scores.com", ignoreCase = true)
+    }
+
+    private fun isTopTierCutoutPhoto(url: String): Boolean {
+        return url.contains("media.api-sports.io", ignoreCase = true) ||
+            url.contains("thesportsdb.com", ignoreCase = true)
+    }
+
+    internal suspend fun enrichLineupPlayerPhotosRemotely(
         lineups: MatchLineupsData,
         tsdbHomeSquad: List<RawPlayerEntry> = emptyList(),
-        tsdbAwaySquad: List<RawPlayerEntry> = emptyList()
+        tsdbAwaySquad: List<RawPlayerEntry> = emptyList(),
+        sportsDbPhotoFetcher: (String) -> String = ::fetchPlayerPhotoFromSportsDb
     ): MatchLineupsData = supervisorScope {
-        val homeFallbackCalls = AtomicInteger(0)
-        val awayFallbackCalls = AtomicInteger(0)
+        val homeStarterCalls = AtomicInteger(0)
+        val awayStarterCalls = AtomicInteger(0)
+        val homeBenchCalls = AtomicInteger(0)
+        val awayBenchCalls = AtomicInteger(0)
+        val searchSemaphore = Semaphore(permits = 3)
 
         suspend fun resolveNodePhoto(
             node: PitchPlayerNode,
             teamSquad: List<RawPlayerEntry>,
-            fallbackCounter: AtomicInteger
+            fallbackCounter: AtomicInteger,
+            maxSearchBudget: Int
         ): PitchPlayerNode {
-            // 1. Preserve official Tier 1 (media.api-sports.io), Tier 2 (api.sofascore.com), or Tier 3 (imagecache.365scores.com) cutout URL if already resolved
-            if (node.photoUrl.contains("media.api-sports.io", ignoreCase = true) ||
-                node.photoUrl.contains("imagecache.365scores.com", ignoreCase = true) ||
-                node.photoUrl.contains("thesportsdb.com", ignoreCase = true)
-            ) {
+            // 1. Preserve Tier 1 (media.api-sports.io) or Tier 2 (thesportsdb.com) direct cutouts immediately
+            if (isTopTierCutoutPhoto(node.photoUrl)) {
                 return node
             }
 
-            // 2. Match against single-call team squad cutout (`lookup_all_players.php?id={idTeam}` — Tier 4)
+            // 2. Match against single-call team squad cutout (`lookup_all_players.php?id={idTeam}` — TheSportsDB)
             val squadPhoto = resolvePlayerPhotoFromSquad(node.name, teamSquad)
             if (squadPhoto.isNotBlank()) {
                 return node.copy(photoUrl = squadPhoto)
             }
 
-            // 3. Preserve existing verified Sofascore player cutout URL (Tier 2) if present on node
-            if (node.photoUrl.contains("api.sofascore.com", ignoreCase = true)) {
+            // 3. Preserve Tier 3 (a.espncdn.com) or Tier 4 (imagecache.365scores.com) reliable headshots
+            if (isReliableNonSofascorePhoto(node.photoUrl)) {
                 return node
             }
 
-            // 4. Check cached verified player photo
+            // 4. Check cached reliable non-Sofascore player photo
             val cached = resolveCuratedOrCachedPlayerPhoto(node.name)
-            if (cached.isNotBlank()) {
+            if (cached.isNotBlank() && !cached.contains("api.sofascore.com", ignoreCase = true)) {
                 return node.copy(photoUrl = cached)
             }
 
-            // 5. Limit individual `searchplayers.php` fallback calls to at most 4 unmatched players per team
-            if (fallbackCounter.incrementAndGet() <= 4) {
-                val fetched = fetchPlayerPhotoFromSportsDb(node.name)
+            // 5. Fallback `searchplayers.php` with separate starter (11) vs bench (4) budgets and concurrency throttle
+            if (fallbackCounter.incrementAndGet() <= maxSearchBudget) {
+                val fetched = searchSemaphore.withPermit {
+                    sportsDbPhotoFetcher(node.name)
+                }
                 if (fetched.isNotBlank()) {
                     return node.copy(photoUrl = fetched)
                 }
             }
 
-            // 6. Fallback to verified Sofascore player image if present
-            val finalUrl = node.photoUrl.ifBlank { resolveSofascoreFallbackPlayerPhoto(node.name) }
+            // 6. Last resort: Sofascore cutout URL (often 403-blocked) only if nothing higher-priority resolved
+            val finalUrl = node.photoUrl
+                .ifBlank { cached }
+                .ifBlank { resolveSofascoreFallbackPlayerPhoto(node.name) }
             return if (finalUrl.isNotBlank()) node.copy(photoUrl = finalUrl) else node
         }
 
+        // Prioritize Starting XI completely BEFORE bench players so starters never starve for rate-limit permits
         val homeStartersDeferred = lineups.homeStartingXI.map { node ->
-            async { resolveNodePhoto(node, tsdbHomeSquad, homeFallbackCalls) }
+            async { resolveNodePhoto(node, tsdbHomeSquad, homeStarterCalls, starterPhotoSearchBudget) }
         }
         val awayStartersDeferred = lineups.awayStartingXI.map { node ->
-            async { resolveNodePhoto(node, tsdbAwaySquad, awayFallbackCalls) }
+            async { resolveNodePhoto(node, tsdbAwaySquad, awayStarterCalls, starterPhotoSearchBudget) }
         }
+        val enrichedHomeStarters = homeStartersDeferred.map { it.await() }
+        val enrichedAwayStarters = awayStartersDeferred.map { it.await() }
+
         val homeBenchDeferred = lineups.homeBench.map { node ->
-            async { resolveNodePhoto(node, tsdbHomeSquad, homeFallbackCalls) }
+            async { resolveNodePhoto(node, tsdbHomeSquad, homeBenchCalls, benchPhotoSearchBudget) }
         }
         val awayBenchDeferred = lineups.awayBench.map { node ->
-            async { resolveNodePhoto(node, tsdbAwaySquad, awayFallbackCalls) }
+            async { resolveNodePhoto(node, tsdbAwaySquad, awayBenchCalls, benchPhotoSearchBudget) }
         }
+        val enrichedHomeBench = homeBenchDeferred.map { it.await() }
+        val enrichedAwayBench = awayBenchDeferred.map { it.await() }
 
         lineups.copy(
-            homeStartingXI = homeStartersDeferred.map { it.await() },
-            awayStartingXI = awayStartersDeferred.map { it.await() },
-            homeBench = homeBenchDeferred.map { it.await() },
-            awayBench = awayBenchDeferred.map { it.await() }
+            homeStartingXI = enrichedHomeStarters,
+            awayStartingXI = enrichedAwayStarters,
+            homeBench = enrichedHomeBench,
+            awayBench = enrichedAwayBench
         )
     }
 
@@ -1079,7 +1157,8 @@ class MatchCenterEnricher(
         val passesTotal: Int = 0,
         val touches: Int = 0,
         val duelsWon: Int = 0,
-        val saves: Int = 0
+        val saves: Int = 0,
+        val gridCoord: String = ""
     )
 
     internal fun parseSofascoreSideEntries(sideObj: JSONObject?): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
@@ -1861,6 +1940,503 @@ class MatchCenterEnricher(
         return listOf(1) + validOutfield
     }
 
+    private data class FormationSlotSpec(
+        val slotIndex: Int,
+        val rowIdx: Int,
+        val colIdx: Int,
+        val countInLine: Int,
+        val posCode: String
+    )
+
+    private fun normalizeTacticalRole(rawPos: String): String {
+        val p = rawPos.trim().uppercase(Locale.ROOT)
+            .replace(" ", "")
+            .replace("_", "-")
+        return when (p) {
+            "G", "GK", "GOALKEEPER" -> "GK"
+            "LB", "LFB", "DL", "D-L" -> "LB"
+            "RB", "RFB", "DR", "D-R" -> "RB"
+            "LWB", "WBL" -> "LWB"
+            "RWB", "WBR" -> "RWB"
+            "LCB", "CD-L", "CB-L", "DCL", "D-CL" -> "LCB"
+            "RCB", "CD-R", "CB-R", "DCR", "D-CR" -> "RCB"
+            "CB", "CD", "DC", "SW", "CENTRE-BACK", "CENTER-BACK" -> "CB"
+            "D", "DF", "DEF", "DEFENDER" -> "DF"
+            "LDM", "DM-L", "CDM-L", "DML" -> "LDM"
+            "RDM", "DM-R", "CDM-R", "DMR" -> "RDM"
+            "CDM", "DM", "DMC", "HOLDING" -> "CDM"
+            "LCM", "CM-L", "MCL" -> "LCM"
+            "RCM", "CM-R", "MCR" -> "RCM"
+            "CM", "MC" -> "CM"
+            "LM", "ML", "M-L" -> "LM"
+            "RM", "MR", "M-R" -> "RM"
+            "LAM", "AM-L", "CAM-L", "AML" -> "LAM"
+            "RAM", "AM-R", "CAM-R", "AMR" -> "RAM"
+            "CAM", "AM", "AMC", "SS" -> "CAM"
+            "M", "MF", "MID", "MIDFIELDER" -> "MF"
+            "LW", "LF", "FW-L", "F-L", "W-L", "LEFTWING", "LEFTWINGER" -> "LW"
+            "RW", "RF", "FW-R", "F-R", "W-R", "RIGHTWING", "RIGHTWINGER" -> "RW"
+            "W", "WG", "WINGER" -> "W"
+            "LST", "ST-L", "CF-L", "F-CL" -> "LST"
+            "RST", "ST-R", "CF-R", "F-CR" -> "RST"
+            "ST", "CF", "STRIKER", "CENTER-FORWARD", "CENTRE-FORWARD" -> "ST"
+            "F", "FW", "FWD", "FORWARD", "A", "ATT" -> "FW"
+            else -> p
+        }
+    }
+
+    private fun isSpecificTacticalRole(normalizedRole: String): Boolean {
+        return normalizedRole in setOf(
+            "GK", "LB", "RB", "LWB", "RWB", "LCB", "CB", "RCB",
+            "LDM", "CDM", "RDM", "LCM", "CM", "RCM", "LM", "RM",
+            "LAM", "CAM", "RAM", "LW", "RW", "W", "LST", "ST", "RST"
+        )
+    }
+
+    private fun computeRoleSlotAffinity(
+        rawPos: String,
+        slotPosCode: String,
+        formationPlace: Int
+    ): Int {
+        val role = normalizeTacticalRole(rawPos)
+        if (slotPosCode == "GK") {
+            return when {
+                role == "GK" -> 200
+                formationPlace == 1 -> 150
+                else -> -250
+            }
+        }
+        if (role == "GK") return -250
+        if (role == slotPosCode) return 120
+
+        return when (slotPosCode) {
+            "LCB" -> when (role) {
+                "CB" -> 105
+                "RCB" -> 80
+                "DF" -> 82
+                "LB" -> 35
+                "LWB" -> 18
+                "RB", "RWB" -> 10
+                "CDM", "LDM", "RDM" -> -25
+                "CM", "LCM", "RCM", "LM", "RM", "MF" -> -65
+                else -> -95
+            }
+            "CB" -> when (role) {
+                "LCB", "RCB" -> 100
+                "DF" -> 82
+                "LB", "RB" -> 30
+                "LWB", "RWB" -> 15
+                "CDM", "LDM", "RDM" -> -25
+                "CM", "LCM", "RCM", "LM", "RM", "MF" -> -65
+                else -> -95
+            }
+            "RCB" -> when (role) {
+                "CB" -> 105
+                "LCB" -> 80
+                "DF" -> 82
+                "RB" -> 35
+                "RWB" -> 18
+                "LB", "LWB" -> 10
+                "CDM", "LDM", "RDM" -> -25
+                "CM", "LCM", "RCM", "LM", "RM", "MF" -> -65
+                else -> -95
+            }
+            "LB", "LWB" -> when (role) {
+                "LB", "LWB" -> 115
+                "DF" -> 76
+                "LM" -> 65
+                "LCB" -> 42
+                "CB" -> 30
+                "RB", "RWB" -> 15
+                "LW" -> 15
+                "CDM", "LCM", "CM", "MF" -> -35
+                else -> -85
+            }
+            "RB", "RWB" -> when (role) {
+                "RB", "RWB" -> 115
+                "DF" -> 76
+                "RM" -> 65
+                "RCB" -> 42
+                "CB" -> 30
+                "LB", "LWB" -> 15
+                "RW" -> 15
+                "CDM", "RCM", "CM", "MF" -> -35
+                else -> -85
+            }
+            "LDM" -> when (role) {
+                "CDM" -> 110
+                "RDM" -> 95
+                "LCM" -> 86
+                "CM" -> 80
+                "RCM" -> 72
+                "MF" -> 72
+                "LM", "LAM", "CAM" -> 32
+                "RM", "RAM" -> 20
+                "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
+                else -> -85
+            }
+            "CDM" -> when (role) {
+                "LDM", "RDM" -> 110
+                "CM", "LCM", "RCM" -> 82
+                "MF" -> 74
+                "CAM", "LM", "RM" -> 30
+                "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
+                else -> -85
+            }
+            "RDM" -> when (role) {
+                "CDM" -> 110
+                "LDM" -> 95
+                "RCM" -> 86
+                "CM" -> 80
+                "LCM" -> 72
+                "MF" -> 72
+                "RM", "RAM", "CAM" -> 32
+                "LM", "LAM" -> 20
+                "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
+                else -> -85
+            }
+            "LCM" -> when (role) {
+                "CM" -> 104
+                "LDM" -> 92
+                "CDM" -> 86
+                "RCM" -> 82
+                "RDM" -> 76
+                "MF" -> 76
+                "LAM" -> 70
+                "CAM" -> 64
+                "LM" -> 58
+                "RAM", "RM" -> 35
+                "LW", "W" -> 15
+                "CB", "LCB", "RCB", "LB", "RB", "DF" -> -50
+                else -> -80
+            }
+            "CM" -> when (role) {
+                "LCM", "RCM" -> 105
+                "CDM", "LDM", "RDM" -> 88
+                "MF" -> 78
+                "CAM", "LAM", "RAM" -> 65
+                "LM", "RM" -> 52
+                "CB", "LCB", "RCB", "LB", "RB", "DF" -> -50
+                else -> -80
+            }
+            "RCM" -> when (role) {
+                "CM" -> 104
+                "RDM" -> 92
+                "CDM" -> 86
+                "LCM" -> 82
+                "LDM" -> 76
+                "MF" -> 76
+                "RAM" -> 70
+                "CAM" -> 64
+                "RM" -> 58
+                "LAM", "LM" -> 35
+                "RW", "W" -> 15
+                "CB", "LCB", "RCB", "LB", "RB", "DF" -> -50
+                else -> -80
+            }
+            "LM" -> when (role) {
+                "LWB" -> 112
+                "LB" -> 96
+                "LW" -> 92
+                "LAM" -> 76
+                "W" -> 70
+                "MF" -> 66
+                "LCM" -> 60
+                "CM", "CAM" -> 48
+                "RM", "RWB", "RB", "RW" -> 10
+                "DF" -> 20
+                "CB", "LCB", "RCB" -> -65
+                else -> -65
+            }
+            "RM" -> when (role) {
+                "RWB" -> 112
+                "RB" -> 96
+                "RW" -> 92
+                "RAM" -> 76
+                "W" -> 70
+                "MF" -> 66
+                "RCM" -> 60
+                "CM", "CAM" -> 48
+                "LM", "LWB", "LB", "LW" -> 10
+                "DF" -> 20
+                "CB", "LCB", "RCB" -> -65
+                else -> -65
+            }
+            "LAM" -> when (role) {
+                "CAM" -> 106
+                "LW" -> 96
+                "LM" -> 88
+                "RAM" -> 80
+                "W" -> 76
+                "LCM", "CM" -> 65
+                "MF" -> 62
+                "FW" -> 45
+                "ST", "LST", "RST" -> 15
+                "RW", "RM" -> 30
+                "CDM", "LDM", "RDM" -> -15
+                else -> -85
+            }
+            "CAM", "AM" -> when (role) {
+                "LAM", "RAM" -> 108
+                "CM", "LCM", "RCM" -> 66
+                "MF" -> 62
+                "LW", "RW", "LM", "RM", "W" -> 56
+                "FW" -> 35
+                "ST", "LST", "RST" -> 10
+                "CDM", "LDM", "RDM" -> -15
+                else -> -85
+            }
+            "RAM" -> when (role) {
+                "CAM" -> 106
+                "RW" -> 96
+                "RM" -> 88
+                "LAM" -> 80
+                "W" -> 76
+                "RCM", "CM" -> 65
+                "MF" -> 62
+                "FW" -> 45
+                "ST", "LST", "RST" -> 15
+                "LW", "LM" -> 30
+                "CDM", "LDM", "RDM" -> -15
+                else -> -85
+            }
+            "LW" -> when (role) {
+                "LM" -> 96
+                "LAM" -> 92
+                "W" -> 88
+                "FW" -> 76
+                "LST" -> 62
+                "LWB" -> 55
+                "CAM" -> 52
+                "ST", "RST" -> 36
+                "RW", "RM", "RAM" -> 28
+                "MF", "CM", "LCM" -> 20
+                else -> -80
+            }
+            "RW" -> when (role) {
+                "RM" -> 96
+                "RAM" -> 92
+                "W" -> 88
+                "FW" -> 76
+                "RST" -> 62
+                "RWB" -> 55
+                "CAM" -> 52
+                "ST", "LST" -> 36
+                "LW", "LM", "LAM" -> 28
+                "MF", "CM", "RCM" -> 20
+                else -> -80
+            }
+            "LST" -> when (role) {
+                "ST" -> 112
+                "RST" -> 98
+                "FW" -> 96
+                "LW" -> 64
+                "RW", "W" -> 50
+                "CAM", "LAM" -> 24
+                "RAM", "LM", "RM", "MF", "CM" -> -20
+                "CDM", "LDM", "RDM" -> -65
+                else -> -100
+            }
+            "RST" -> when (role) {
+                "ST" -> 112
+                "LST" -> 98
+                "FW" -> 96
+                "RW" -> 64
+                "LW", "W" -> 50
+                "CAM", "RAM" -> 24
+                "LAM", "LM", "RM", "MF", "CM" -> -20
+                "CDM", "LDM", "RDM" -> -65
+                else -> -100
+            }
+            "ST", "FW" -> when (role) {
+                "ST", "LST", "RST" -> 114
+                "FW" -> 96
+                "LW", "RW", "W" -> 52
+                "CAM", "LAM", "RAM" -> 20
+                "LM", "RM", "CM", "LCM", "RCM", "MF" -> -25
+                "CDM", "LDM", "RDM" -> -65
+                else -> -100
+            }
+            else -> when (role) {
+                "MF" -> 40
+                "DF", "FW" -> 20
+                else -> 0
+            }
+        }
+    }
+
+    private fun assignEntriesToFormationSlots(
+        slots: List<FormationSlotSpec>,
+        entries: List<RawPlayerEntry>,
+        lines: List<Int>
+    ): List<RawPlayerEntry> {
+        if (slots.isEmpty()) return emptyList()
+        val slotCount = slots.size
+        val assigned = arrayOfNulls<RawPlayerEntry>(slotCount)
+        val assignedOrigIdx = IntArray(slotCount) { -1 }
+        val usedEntry = BooleanArray(entries.size) { false }
+
+        // 1. Respect explicit API-Football grid coordinates ("row:col", 1-based) when valid
+        for (eIdx in entries.indices) {
+            val gridRaw = entries[eIdx].gridCoord.trim()
+            if (gridRaw.contains(":")) {
+                val r = gridRaw.substringBefore(":").toIntOrNull()
+                val c = gridRaw.substringAfter(":").toIntOrNull()
+                if (r != null && c != null && r in 1..lines.size) {
+                    val targetRow = r - 1
+                    val targetCol = c - 1
+                    if (targetCol in 0 until lines[targetRow]) {
+                        val slotIdx = slots.indexOfFirst { it.rowIdx == targetRow && it.colIdx == targetCol }
+                        if (slotIdx >= 0 && assigned[slotIdx] == null) {
+                            assigned[slotIdx] = entries[eIdx]
+                            assignedOrigIdx[slotIdx] = eIdx
+                            usedEntry[eIdx] = true
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Always lock the Goalkeeper into slot 0 (row 0, col 0) if unassigned
+        val gkSlotIdx = slots.indexOfFirst { it.rowIdx == 0 && it.colIdx == 0 }
+        if (gkSlotIdx >= 0 && assigned[gkSlotIdx] == null) {
+            var bestGkIdx = -1
+            var bestGkScore = Int.MIN_VALUE
+            for (eIdx in entries.indices) {
+                if (!usedEntry[eIdx]) {
+                    val role = normalizeTacticalRole(entries[eIdx].positionAbbr)
+                    val score = when {
+                        role == "GK" -> 300 - eIdx
+                        entries[eIdx].formationPlace == 1 -> 200 - eIdx
+                        else -> -eIdx
+                    }
+                    if (score > bestGkScore) {
+                        bestGkScore = score
+                        bestGkIdx = eIdx
+                    }
+                }
+            }
+            if (bestGkIdx >= 0) {
+                assigned[gkSlotIdx] = entries[bestGkIdx]
+                assignedOrigIdx[gkSlotIdx] = bestGkIdx
+                usedEntry[bestGkIdx] = true
+            }
+        }
+
+        // 3. Check whether remaining entries carry meaningful role tags (specific or coarse DF/MF/FW)
+        val openSlotIndices = mutableListOf<Int>()
+        for (sIdx in 0 until slotCount) {
+            if (assigned[sIdx] == null) openSlotIndices.add(sIdx)
+        }
+        val freeEntryIndices = mutableListOf<Int>()
+        for (eIdx in entries.indices) {
+            if (!usedEntry[eIdx]) freeEntryIndices.add(eIdx)
+        }
+
+        val hasRoleInfo = freeEntryIndices.any { eIdx ->
+            val norm = normalizeTacticalRole(entries[eIdx].positionAbbr)
+            isSpecificTacticalRole(norm) || norm in setOf("DF", "MF", "FW")
+        }
+
+        if (hasRoleInfo && openSlotIndices.isNotEmpty() && freeEntryIndices.isNotEmpty()) {
+            // Greedy highest-affinity initial match (more specific roles win ties, then formationPlace, then original index)
+            val slotTaken = BooleanArray(slotCount) { assigned[it] != null }
+            val candidates = mutableListOf<Triple<Int, Int, Int>>() // (score, slotIdx, entryIdx)
+            for (sIdx in openSlotIndices) {
+                val slot = slots[sIdx]
+                for (eIdx in freeEntryIndices) {
+                    val entry = entries[eIdx]
+                    val score = computeRoleSlotAffinity(entry.positionAbbr, slot.posCode, entry.formationPlace)
+                    candidates.add(Triple(score, sIdx, eIdx))
+                }
+            }
+            candidates.sortWith(
+                compareByDescending<Triple<Int, Int, Int>> { it.first }
+                    .thenByDescending { isSpecificTacticalRole(normalizeTacticalRole(entries[it.third].positionAbbr)) }
+                    .thenBy { entries[it.third].formationPlace }
+                    .thenBy { it.third }
+                    .thenBy { it.second }
+            )
+            for (cand in candidates) {
+                val sIdx = cand.second
+                val eIdx = cand.third
+                if (!slotTaken[sIdx] && !usedEntry[eIdx]) {
+                    assigned[sIdx] = entries[eIdx]
+                    assignedOrigIdx[sIdx] = eIdx
+                    slotTaken[sIdx] = true
+                    usedEntry[eIdx] = true
+                }
+            }
+
+            // Deterministic pairwise swap refinement to maximize total tactical affinity across all open slots
+            var improved = true
+            var pass = 0
+            while (improved && pass < 24) {
+                improved = false
+                pass++
+                for (i in 0 until openSlotIndices.size) {
+                    val slotA = openSlotIndices[i]
+                    val entryA = assigned[slotA] ?: continue
+                    val scoreAA = computeRoleSlotAffinity(entryA.positionAbbr, slots[slotA].posCode, entryA.formationPlace)
+                    for (j in i + 1 until openSlotIndices.size) {
+                        val slotB = openSlotIndices[j]
+                        val entryB = assigned[slotB] ?: continue
+                        val scoreBB = computeRoleSlotAffinity(entryB.positionAbbr, slots[slotB].posCode, entryB.formationPlace)
+                        val scoreAB = computeRoleSlotAffinity(entryA.positionAbbr, slots[slotB].posCode, entryA.formationPlace)
+                        val scoreBA = computeRoleSlotAffinity(entryB.positionAbbr, slots[slotA].posCode, entryB.formationPlace)
+                        if (scoreAB + scoreBA > scoreAA + scoreBB) {
+                            assigned[slotA] = entryB
+                            assigned[slotB] = entryA
+                            val tmpIdx = assignedOrigIdx[slotA]
+                            assignedOrigIdx[slotA] = assignedOrigIdx[slotB]
+                            assignedOrigIdx[slotB] = tmpIdx
+                            improved = true
+                        }
+                    }
+                }
+            }
+        } else {
+            // Sequential fallback when no tactical position tags exist
+            var cursor = 0
+            for (sIdx in openSlotIndices) {
+                if (cursor < freeEntryIndices.size) {
+                    val eIdx = freeEntryIndices[cursor]
+                    assigned[sIdx] = entries[eIdx]
+                    assignedOrigIdx[sIdx] = eIdx
+                    usedEntry[eIdx] = true
+                    cursor++
+                }
+            }
+        }
+
+        // Fill any remaining unassigned slots safely with remaining entries or positional placeholder
+        var fallbackCursor = 0
+        val result = mutableListOf<RawPlayerEntry>()
+        for (sIdx in 0 until slotCount) {
+            val existing = assigned[sIdx]
+            if (existing != null) {
+                result.add(existing)
+            } else {
+                while (fallbackCursor < entries.size && usedEntry[fallbackCursor]) {
+                    fallbackCursor++
+                }
+                if (fallbackCursor < entries.size) {
+                    usedEntry[fallbackCursor] = true
+                    result.add(entries[fallbackCursor])
+                } else {
+                    result.add(
+                        RawPlayerEntry(
+                            name = slots[sIdx].posCode,
+                            jersey = sIdx + 1,
+                            positionAbbr = slots[sIdx].posCode
+                        )
+                    )
+                }
+            }
+        }
+        return result
+    }
+
     internal fun mapFormationToPitchNodesFromEntries(
         teamKey: String,
         formation: String,
@@ -1913,86 +2489,104 @@ class MatchCenterEnricher(
             }
         }
 
-        val hasExplicitEntryGoals = entries.any { it.goals > 0 }
-        val nodes = mutableListOf<PitchPlayerNode>()
-        var playerCursor = 0
-
-        lines.forEachIndexed { rowIdx, countInLine ->
+        val slots = mutableListOf<FormationSlotSpec>()
+        var slotCounter = 0
+        for (rowIdx in lines.indices) {
+            val countInLine = lines[rowIdx]
             for (colIdx in 0 until countInLine) {
-                val posCode = resolvePositionLabelForCoordinate(rowIdx, colIdx, countInLine)
-                val entry = entries.getOrElse(playerCursor) {
-                    RawPlayerEntry(
-                        name = posCode,
-                        jersey = playerCursor + 1,
-                        positionAbbr = posCode
-                    )
-                }
-
-                val playerGoals = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
-                    0
-                } else {
-                    entry.goals
-                }
-                val playerAssists = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
-                    0
-                } else {
-                    entry.assists
-                }
-                val yellowCard = isPlayedOrLive && entry.yellowCard
-                val subbedOffMin = if (isPlayedOrLive) entry.subbedOffMin else null
-
-                val clampedRating = when {
-                    entry.sofascoreRating != null -> entry.sofascoreRating.coerceIn(6.0, 9.8)
-                    isPlayedOrLive -> (6.8 + ((seed + playerCursor * 7) % 12) * 0.1 + (playerGoals * 0.8) + (playerAssists * 0.4)).coerceIn(6.3, 9.6)
-                    else -> 0.0
-                }
-
-                // 4-Tier Player Cutout Waterfall:
-                // Tier 1 (media.api-sports.io) / Tier 2 (api.sofascore.com) / Tier 3 (imagecache.365scores.com) -> Tier 4 (TheSportsDB Squad Cutout)
-                val hasTier1To3Photo = entry.photoUrl.contains("media.api-sports.io", ignoreCase = true) ||
-                    entry.photoUrl.contains("api.sofascore.com", ignoreCase = true) ||
-                    entry.photoUrl.contains("imagecache.365scores.com", ignoreCase = true)
-                val resolvedPhoto = if (hasTier1To3Photo) {
-                    entry.photoUrl
-                } else {
-                    resolvePlayerPhotoFromSquad(entry.name, teamSquad)
-                        .ifBlank { entry.photoUrl }
-                        .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                        .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
-                }
-
-                nodes.add(
-                    PitchPlayerNode(
-                        playerId = "${teamKey}_$playerCursor",
-                        name = entry.name,
-                        shortName = extractShortPlayerName(entry.name),
-                        jerseyNumber = entry.jersey,
-                        positionCode = posCode,
-                        rowIndex = rowIdx,
-                        colIndex = colIdx,
-                        colCountInRow = countInLine,
-                        rating = Math.round(clampedRating * 10.0) / 10.0,
-                        goals = playerGoals,
-                        assists = playerAssists,
-                        hasYellowCard = yellowCard,
-                        hasRedCard = isPlayedOrLive && entry.redCard,
-                        subbedOffMinute = subbedOffMin,
-                        photoUrl = resolvedPhoto,
-                        isCaptain = entry.isCaptain,
-                        minutesPlayed = entry.minutesPlayed,
-                        shotsTotal = entry.shotsTotal,
-                        shotsOnTarget = entry.shotsOnTarget,
-                        expectedGoals = entry.expectedGoals,
-                        expectedGoalsOnTarget = entry.expectedGoalsOnTarget,
-                        passesAccurate = entry.passesAccurate,
-                        passesTotal = entry.passesTotal,
-                        touches = entry.touches,
-                        duelsWon = entry.duelsWon,
-                        saves = entry.saves
+                slots.add(
+                    FormationSlotSpec(
+                        slotIndex = slotCounter,
+                        rowIdx = rowIdx,
+                        colIdx = colIdx,
+                        countInLine = countInLine,
+                        posCode = resolvePositionLabelForCoordinate(rowIdx, colIdx, countInLine)
                     )
                 )
-                playerCursor++
+                slotCounter++
             }
+        }
+
+        val orderedEntries = assignEntriesToFormationSlots(
+            slots = slots,
+            entries = entries,
+            lines = lines
+        )
+
+        val hasExplicitEntryGoals = entries.any { it.goals > 0 }
+        val nodes = mutableListOf<PitchPlayerNode>()
+
+        for (slotIdx in slots.indices) {
+            val slot = slots[slotIdx]
+            val entry = orderedEntries[slotIdx]
+
+            val playerGoals = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
+                0
+            } else {
+                entry.goals
+            }
+            val playerAssists = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
+                0
+            } else {
+                entry.assists
+            }
+            val yellowCard = isPlayedOrLive && entry.yellowCard
+            val subbedOffMin = if (isPlayedOrLive) entry.subbedOffMin else null
+
+            val clampedRating = when {
+                entry.sofascoreRating != null -> entry.sofascoreRating.coerceIn(6.0, 9.8)
+                isPlayedOrLive -> (6.8 + ((seed + slotIdx * 7) % 12) * 0.1 + (playerGoals * 0.8) + (playerAssists * 0.4)).coerceIn(6.3, 9.6)
+                else -> 0.0
+            }
+
+            // Strict Cutout Priority:
+            // 1. media.api-sports.io -> 2. thesportsdb.com squad cutout -> 3. a.espncdn.com / imagecache.365scores.com -> 4. cached non-sofascore -> 5. api.sofascore.com (last resort)
+            val resolvedPhoto = when {
+                isTopTierCutoutPhoto(entry.photoUrl) -> entry.photoUrl
+                else -> {
+                    val squadCutout = resolvePlayerPhotoFromSquad(entry.name, teamSquad)
+                    val reliableExisting = entry.photoUrl.takeIf { isReliableNonSofascorePhoto(it) }.orEmpty()
+                    val cachedReliable = resolveCuratedOrCachedPlayerPhoto(entry.name)
+                        .takeIf { it.isNotBlank() && !it.contains("api.sofascore.com", ignoreCase = true) }
+                        .orEmpty()
+                    squadCutout
+                        .ifBlank { reliableExisting }
+                        .ifBlank { cachedReliable }
+                        .ifBlank { entry.photoUrl }
+                        .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                }
+            }
+
+            nodes.add(
+                PitchPlayerNode(
+                    playerId = "${teamKey}_$slotIdx",
+                    name = entry.name,
+                    shortName = extractShortPlayerName(entry.name),
+                    jerseyNumber = entry.jersey,
+                    positionCode = slot.posCode,
+                    rowIndex = slot.rowIdx,
+                    colIndex = slot.colIdx,
+                    colCountInRow = slot.countInLine,
+                    rating = Math.round(clampedRating * 10.0) / 10.0,
+                    goals = playerGoals,
+                    assists = playerAssists,
+                    hasYellowCard = yellowCard,
+                    hasRedCard = isPlayedOrLive && entry.redCard,
+                    subbedOffMinute = subbedOffMin,
+                    photoUrl = resolvedPhoto,
+                    isCaptain = entry.isCaptain,
+                    minutesPlayed = entry.minutesPlayed,
+                    shotsTotal = entry.shotsTotal,
+                    shotsOnTarget = entry.shotsOnTarget,
+                    expectedGoals = entry.expectedGoals,
+                    expectedGoalsOnTarget = entry.expectedGoalsOnTarget,
+                    passesAccurate = entry.passesAccurate,
+                    passesTotal = entry.passesTotal,
+                    touches = entry.touches,
+                    duelsWon = entry.duelsWon,
+                    saves = entry.saves
+                )
+            )
         }
         return nodes
     }
@@ -2155,9 +2749,9 @@ class MatchCenterEnricher(
                 val sofascoreCutoutFallback = buildSofascorePlayerPhotoUrl(sofaId)
                     .ifBlank { resolveSofascoreFallbackPlayerPhoto(pName) }
                 val resolvedPhoto = officialApiSportsPhoto
-                    .ifBlank { sofascoreCutoutFallback }
                     .ifBlank { resolvePlayerPhotoFromSquad(pName, squadFallback) }
                     .ifBlank { resolveCuratedOrCachedPlayerPhoto(pName) }
+                    .ifBlank { sofascoreCutoutFallback }
                 if (resolvedPhoto.isNotBlank()) {
                     cachePlayerPhoto(pName, resolvedPhoto)
                 }
@@ -2181,7 +2775,8 @@ class MatchCenterEnricher(
                     passesTotal = tel?.passesTotal ?: 0,
                     touches = tel?.touches ?: 0,
                     duelsWon = tel?.duelsWon ?: 0,
-                    saves = tel?.saves ?: 0
+                    saves = tel?.saves ?: 0,
+                    gridCoord = gridRaw
                 )
             }
 

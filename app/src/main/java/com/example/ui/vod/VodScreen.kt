@@ -102,6 +102,7 @@ import com.example.data.remote.SeriesDetails
 import com.example.data.remote.SeriesEpisode
 import com.example.data.remote.VodMovieDetails
 import com.example.data.repository.EpisodeResumeInfo
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.DarkGraphite
@@ -363,6 +364,7 @@ fun VodScreen(
                 viewModel.openMovieDetails(similarStream, activePlaylist)
             },
             isTvEdition = isTvEdition,
+            activeEdition = if (isTvEdition) SetPlayEdition.TV else SetPlayEdition.PHONE,
             onDismiss = { viewModel.closeMovieDetails() },
             onWatchMovie = {
                 val streamToPlay = selectedMovieStream!!
@@ -1914,8 +1916,10 @@ fun ImaxMovieDossierModalSheet(
     categoryNameById: Map<String, String> = emptyMap(),
     onSwitchVersion: (StreamEntity) -> Unit = {},
     onSelectSimilarMovie: (StreamEntity) -> Unit = {},
-    isTvEdition: Boolean = false
+    isTvEdition: Boolean = false,
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
+    val effectiveTvEdition = isTvEdition || activeEdition == SetPlayEdition.TV
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val rawTitle = movieDetails?.title?.takeIf { it.isNotBlank() } ?: movieStream.name
     val cleanTitle = remember(rawTitle) { VodGroupingNormalizer.extractCleanDisplayTitle(rawTitle) }
@@ -1938,20 +1942,27 @@ fun ImaxMovieDossierModalSheet(
     val plotText = movieDetails?.plot?.trim().orEmpty()
     val posterUrl = movieDetails?.coverUrl?.takeIf { it.isNotBlank() } ?: movieStream.streamIcon
     val backdropUrl = movieDetails?.backdropUrl?.takeIf { it.isNotBlank() } ?: posterUrl
+    val drawerSubtitle = remember(releaseYear, durationText, qualityBadge, containerBadge) {
+        buildList {
+            if (releaseYear.isNotBlank()) add(releaseYear)
+            if (durationText.isNotBlank()) add(durationText)
+            add(qualityBadge)
+            add(containerBadge)
+        }.joinToString(" • ")
+    }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = MoviesSapphireNavy,
-        contentColor = Color.White,
-        scrimColor = Color.Black.copy(alpha = 0.76f),
-        modifier = Modifier.testTag("movie_dossier_sheet")
-    ) {
+    val dossierBody: @Composable () -> Unit = {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .padding(bottom = 28.dp)
+            modifier = if (effectiveTvEdition) {
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 28.dp)
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(bottom = 28.dp)
+            }
         ) {
             // 1. Hero Backdrop + Poster Header
             Box(
@@ -2167,7 +2178,8 @@ fun ImaxMovieDossierModalSheet(
                     sectionPrimaryAccent = MoviesCyanTeal,
                     sectionHighlight = MoviesMintSpring,
                     onSelectVersion = onSwitchVersion,
-                    isTvEdition = isTvEdition
+                    isTvEdition = effectiveTvEdition,
+                    activeEdition = if (effectiveTvEdition) SetPlayEdition.TV else SetPlayEdition.PHONE
                 )
                 Spacer(modifier = Modifier.height(4.dp))
             }
@@ -2358,6 +2370,35 @@ fun ImaxMovieDossierModalSheet(
                     onItemClick = onSelectSimilarMovie
                 )
             }
+        }
+    }
+
+    if (effectiveTvEdition) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("movie_dossier_sheet")
+        ) {
+            TvRightSideDrawer(
+                visible = true,
+                title = cleanTitle,
+                subtitle = drawerSubtitle,
+                widthDp = 480.dp,
+                onDismiss = onDismiss
+            ) {
+                dossierBody()
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = MoviesSapphireNavy,
+            contentColor = Color.White,
+            scrimColor = Color.Black.copy(alpha = 0.76f),
+            modifier = Modifier.testTag("movie_dossier_sheet")
+        ) {
+            dossierBody()
         }
     }
 }

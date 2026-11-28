@@ -93,10 +93,16 @@ enum class CircuitState {
  */
 enum class SourceHealthStatus(val label: String) {
     HEALTHY("Active & Healthy"),
-    QUOTA_WARNING("Quota Low / Rate-Limited"),
+    QUOTA_EXHAUSTED("Quota Exhausted"),
+    QUOTA_WARNING("Rate-Limited / Quota Low"),
+    ACCOUNT_SUSPENDED("Account Suspended"),
     KEY_INVALID_OR_EXPIRED("API Key Invalid or Expired"),
-    UNREACHABLE("Source Unreachable"),
-    UNCONFIGURED("Default / Unconfigured")
+    TEMPORARY_OUTAGE("Temporary Outage"),
+    NETWORK_FAILURE("Network Failure"),
+    PARSE_ERROR("Parse / Schema Error"),
+    UNCONFIGURED("Not Configured"),
+    @Deprecated("Use TEMPORARY_OUTAGE or NETWORK_FAILURE instead")
+    UNREACHABLE("Source Unreachable")
 }
 
 /**
@@ -210,11 +216,18 @@ class KickoffSourceMonitor(
         httpCode: Int,
         remainingQuota: Int?,
         retryAfterSeconds: Long?,
-        nowMs: Long
+        nowMs: Long,
+        isAccountSuspended: Boolean = false
     ) {
         circuitStates.compute(provider) { _, existing ->
             val current = existing ?: ProviderCircuitState()
             when {
+                isAccountSuspended -> {
+                    current.copy(
+                        circuitState = CircuitState.OPEN,
+                        openUntilEpochMs = Long.MAX_VALUE
+                    )
+                }
                 httpCode == 429 || (remainingQuota != null && remainingQuota <= 0) -> {
                     val cooldownMs = if (retryAfterSeconds != null && retryAfterSeconds > 0L) {
                         retryAfterSeconds * 1_000L
@@ -288,16 +301,17 @@ class KickoffSourceMonitor(
             val isFalsePlanError = effectiveStatus == SourceHealthStatus.KEY_INVALID_OR_EXPIRED &&
                 (effectiveDetail.contains("Free plans", ignoreCase = true) ||
                     effectiveDetail.contains("do not have access to this date", ignoreCase = true))
-            val isSuspendedDefaultNotice = !state.isUsingCustomKey &&
-                (effectiveDetail.contains("suspended", ignoreCase = true) ||
-                    effectiveDetail.contains("dashboard.api-football.com", ignoreCase = true))
+            val isAccountSuspendedNotice = effectiveStatus == SourceHealthStatus.ACCOUNT_SUSPENDED ||
+                effectiveDetail.contains("suspended", ignoreCase = true) ||
+                effectiveDetail.contains("dashboard.api-football.com", ignoreCase = true)
             val isKeylessFalseInvalid = !state.provider.requiresApiKey &&
                 effectiveStatus == SourceHealthStatus.KEY_INVALID_OR_EXPIRED
             val isDefaultSportApiFalseError = state.provider == KickoffProviderId.SPORT_API_AI &&
                 !state.isUsingCustomKey &&
+                resolveActiveApiKey(state.provider).isBlank() &&
                 effectiveStatus != SourceHealthStatus.HEALTHY
             val isStaleTransientRateLimit = state.provider == KickoffProviderId.FOOTBALL_DATA_ORG &&
-                effectiveStatus == SourceHealthStatus.QUOTA_WARNING
+                (effectiveStatus == SourceHealthStatus.QUOTA_WARNING || effectiveStatus == SourceHealthStatus.QUOTA_EXHAUSTED)
 
             when {
                 isStaleTransientRateLimit -> {
@@ -322,15 +336,12 @@ class KickoffSourceMonitor(
                         statusDetail = "Active & Healthy • Verified live response"
                     )
                 }
-                isSuspendedDefaultNotice -> {
+                isAccountSuspendedNotice -> {
                     anyHealed = true
-                    prefs.edit()
-                        .remove("persisted_status_${state.provider.id}")
-                        .remove("persisted_detail_${state.provider.id}")
-                        .apply()
                     state.copy(
-                        status = SourceHealthStatus.UNCONFIGURED,
-                        statusDetail = "Built-in free key paused • 5-source automatic fallback active"
+                        status = SourceHealthStatus.ACCOUNT_SUSPENDED,
+                        statusDetail = API_FOOTBALL_SUSPENDED_DETAIL,
+                        remainingQuotaLabel = "Suspended"
                     )
                 }
                 isKeylessFalseInvalid -> {
@@ -451,16 +462,38 @@ class KickoffSourceMonitor(
         retryAfterSeconds: Long? = null,
         nowMs: Long = System.currentTimeMillis()
     ) {
+        // Ignore HTTP 400/404 from keyless multi-slug public endpoints (unsupported league/team slugs)
+        if ((provider == KickoffProviderId.ESPN_SOCCER || provider == KickoffProviderId.THESPORTSDB) &&
+            (httpCode == 400 || httpCode == 404)
+        ) {
+            return
+        }
+
         val now = nowMs
+        val isSuspendedNotice = errorNote != null &&
+            (errorNote.contains("suspended", ignoreCase = true) ||
+                errorNote.contains("dashboard.api-football.com", ignoreCase = true))
+        val isPlanWindowNotice = errorNote != null &&
+            (errorNote.contains("Free plans", ignoreCase = true) ||
+                errorNote.contains("do not have access to this date", ignoreCase = true))
+        val isParseErrorNotice = errorNote != null &&
+            (errorNote.contains("JSONException", ignoreCase = true) ||
+                errorNote.contains("parse error", ignoreCase = true) ||
+                errorNote.contains("malformed", ignoreCase = true) ||
+                errorNote.contains("schema", ignoreCase = true))
+
         updateCircuitBreakerForResponse(
             provider = provider,
             httpCode = httpCode,
             remainingQuota = remainingQuota,
             retryAfterSeconds = retryAfterSeconds,
-            nowMs = now
+            nowMs = now,
+            isAccountSuspended = isSuspendedNotice
         )
+
         val currentEntry = _sourceHealthFlow.value.find { it.provider == provider }
-        val quotaLabel = when {
+        val baseQuotaLabel = when {
+            isSuspendedNotice -> "Suspended"
             remainingQuota != null && provider == KickoffProviderId.API_FOOTBALL ->
                 "$remainingQuota / 100 req today"
             remainingQuota != null ->
@@ -468,62 +501,116 @@ class KickoffSourceMonitor(
             else -> currentEntry?.remainingQuotaLabel ?: defaultQuotaLabel(provider, true)
         }
 
-        val isPlanWindowNotice = errorNote != null &&
-            (errorNote.contains("Free plans", ignoreCase = true) ||
-                errorNote.contains("do not have access to this date", ignoreCase = true))
-        val isSuspendedDefaultNotice = errorNote != null &&
-            !isUsingCustomKey(provider) &&
-            (errorNote.contains("suspended", ignoreCase = true) ||
-                errorNote.contains("dashboard.api-football.com", ignoreCase = true))
-
-        val (newStatus, detail) = when {
-            isSuspendedDefaultNotice -> {
-                prefs.edit()
-                    .remove("persisted_status_${provider.id}")
-                    .remove("persisted_detail_${provider.id}")
-                    .apply()
-                SourceHealthStatus.UNCONFIGURED to "Built-in free key paused • 5-source automatic fallback active"
+        val (newStatus, detail, finalQuotaLabel) = when {
+            isSuspendedNotice -> {
+                Triple(
+                    SourceHealthStatus.ACCOUNT_SUSPENDED,
+                    API_FOOTBALL_SUSPENDED_DETAIL,
+                    "Suspended"
+                )
             }
             isPlanWindowNotice -> {
-                SourceHealthStatus.HEALTHY to "Active & Healthy • Free tier 3-day window"
+                Triple(
+                    SourceHealthStatus.HEALTHY,
+                    "Active & Healthy • Free tier 3-day window",
+                    baseQuotaLabel
+                )
             }
-            !provider.requiresApiKey && (httpCode == 401 || httpCode == 403 || httpCode == 429) -> {
-                SourceHealthStatus.HEALTHY to "Public feed active • Cooldown fallback ready"
+            isParseErrorNotice -> {
+                Triple(
+                    SourceHealthStatus.PARSE_ERROR,
+                    errorNote?.takeIf { it.isNotBlank() }
+                        ?: "${provider.displayName} returned an unexpected or malformed payload.",
+                    baseQuotaLabel
+                )
             }
-            provider == KickoffProviderId.SPORT_API_AI && !isUsingCustomKey(provider) && httpCode !in 200..299 -> {
-                SourceHealthStatus.UNCONFIGURED to "Optional secondary feed • Primary schedule sources active"
+            !provider.requiresApiKey && (httpCode == 401 || httpCode == 403) -> {
+                Triple(
+                    SourceHealthStatus.HEALTHY,
+                    "Public feed active • Cooldown fallback ready",
+                    baseQuotaLabel
+                )
+            }
+            provider == KickoffProviderId.SPORT_API_AI &&
+                !isUsingCustomKey(provider) &&
+                httpCode !in 200..299 &&
+                resolveActiveApiKey(provider).isBlank() -> {
+                Triple(
+                    SourceHealthStatus.UNCONFIGURED,
+                    "Optional secondary feed • Primary schedule sources active",
+                    defaultQuotaLabel(provider, false)
+                )
             }
             httpCode == 401 || httpCode == 403 -> {
-                SourceHealthStatus.KEY_INVALID_OR_EXPIRED to
-                    (errorNote?.takeIf { it.isNotBlank() }
-                        ?: "${provider.displayName} rejected the API key (HTTP $httpCode). Update or reset your key in Sources & Keys.")
+                Triple(
+                    SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
+                    errorNote?.takeIf { it.isNotBlank() }
+                        ?: "${provider.displayName} rejected the API key (HTTP $httpCode). Update or reset your key in Sources & Keys.",
+                    baseQuotaLabel
+                )
             }
             httpCode == 429 || (remainingQuota != null && remainingQuota <= 0) -> {
+                val isWarningOnly = remainingQuota != null && remainingQuota > 0
+                val status = if (isWarningOnly) {
+                    SourceHealthStatus.QUOTA_WARNING
+                } else {
+                    SourceHealthStatus.QUOTA_EXHAUSTED
+                }
                 val defaultCooldownNote = if (provider == KickoffProviderId.FOOTBALL_DATA_ORG) {
                     "Cooling down (10 req/min limit) • Resumes in ~60s while fallback feeds stay active"
                 } else {
-                    "${provider.displayName} reached its rate or daily quota limit ($quotaLabel). Fallback sources are active."
+                    "${provider.displayName} reached its rate or daily quota limit ($baseQuotaLabel). Fallback sources are active."
                 }
-                SourceHealthStatus.QUOTA_WARNING to
-                    (errorNote?.takeIf { it.isNotBlank() } ?: defaultCooldownNote)
+                val quotaText = if (remainingQuota != null) {
+                    baseQuotaLabel
+                } else if (provider == KickoffProviderId.API_FOOTBALL) {
+                    "0 / 100 req today"
+                } else {
+                    "0 remaining (HTTP 429)"
+                }
+                Triple(
+                    status,
+                    errorNote?.takeIf { it.isNotBlank() } ?: defaultCooldownNote,
+                    quotaText
+                )
             }
             httpCode in 200..299 -> {
                 if (remainingQuota != null && remainingQuota in 1..15 && provider == KickoffProviderId.API_FOOTBALL) {
-                    SourceHealthStatus.QUOTA_WARNING to
-                        "Low daily quota ($remainingQuota / 100 remaining) • Reserved for Match Center dossiers"
+                    Triple(
+                        SourceHealthStatus.QUOTA_WARNING,
+                        "Low daily quota ($remainingQuota / 100 remaining) • Reserved for Match Center dossiers",
+                        baseQuotaLabel
+                    )
                 } else {
-                    SourceHealthStatus.HEALTHY to
-                        (errorNote?.takeIf { it.isNotBlank() } ?: "Verified live response (HTTP $httpCode)")
+                    Triple(
+                        SourceHealthStatus.HEALTHY,
+                        errorNote?.takeIf { it.isNotBlank() } ?: "Verified live response (HTTP $httpCode)",
+                        baseQuotaLabel
+                    )
                 }
             }
-            httpCode >= 500 || httpCode <= 0 -> {
-                SourceHealthStatus.UNREACHABLE to
-                    (errorNote?.takeIf { it.isNotBlank() }
-                        ?: "${provider.displayName} is temporarily unreachable. Multi-provider fallback is active.")
+            httpCode in 500..599 -> {
+                Triple(
+                    SourceHealthStatus.TEMPORARY_OUTAGE,
+                    errorNote?.takeIf { it.isNotBlank() }
+                        ?: "${provider.displayName} is experiencing a temporary server outage (HTTP $httpCode). Multi-provider fallback is active.",
+                    baseQuotaLabel
+                )
+            }
+            httpCode <= 0 -> {
+                Triple(
+                    SourceHealthStatus.NETWORK_FAILURE,
+                    errorNote?.takeIf { it.isNotBlank() }
+                        ?: "${provider.displayName} network request failed or timed out. Multi-provider fallback is active.",
+                    baseQuotaLabel
+                )
             }
             else -> {
-                SourceHealthStatus.UNREACHABLE to
-                    (errorNote?.takeIf { it.isNotBlank() } ?: "Unexpected HTTP $httpCode response")
+                Triple(
+                    SourceHealthStatus.TEMPORARY_OUTAGE,
+                    errorNote?.takeIf { it.isNotBlank() } ?: "Unexpected HTTP $httpCode response",
+                    baseQuotaLabel
+                )
             }
         }
 
@@ -531,7 +618,7 @@ class KickoffSourceMonitor(
             provider = provider,
             status = newStatus,
             statusDetail = detail,
-            remainingQuotaLabel = quotaLabel,
+            remainingQuotaLabel = finalQuotaLabel,
             lastCheckedEpochMs = now
         )
         refreshAlertBannerFromCurrentStates()
@@ -647,11 +734,18 @@ class KickoffSourceMonitor(
                     remainingHeader = remainingHeader
                 )
             }
+        } catch (e: org.json.JSONException) {
+            ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.PARSE_ERROR,
+                message = "${provider.displayName} returned malformed JSON: ${e.localizedMessage ?: "Parse error"}"
+            )
         } catch (e: Exception) {
             ApiKeyValidationResult(
                 provider = provider,
                 isValid = false,
-                status = SourceHealthStatus.UNREACHABLE,
+                status = SourceHealthStatus.NETWORK_FAILURE,
                 message = "Could not reach ${provider.endpointSummary}: ${e.localizedMessage ?: "Network timeout"}"
             )
         }
@@ -676,19 +770,15 @@ class KickoffSourceMonitor(
             )
         }
         if (httpCode == 401 || httpCode == 403) {
-            if (!isUsingCustomKey(provider) &&
-                (responseBody.contains("suspended", ignoreCase = true) ||
-                    responseBody.contains("dashboard.api-football.com", ignoreCase = true))
+            if (responseBody.contains("suspended", ignoreCase = true) ||
+                responseBody.contains("dashboard.api-football.com", ignoreCase = true)
             ) {
-                prefs.edit()
-                    .remove("persisted_status_${provider.id}")
-                    .remove("persisted_detail_${provider.id}")
-                    .apply()
                 return ApiKeyValidationResult(
                     provider = provider,
                     isValid = false,
-                    status = SourceHealthStatus.UNCONFIGURED,
-                    message = "Built-in free key paused • 5-source automatic fallback active"
+                    status = SourceHealthStatus.ACCOUNT_SUSPENDED,
+                    message = API_FOOTBALL_SUSPENDED_DETAIL,
+                    remainingQuotaLabel = "Suspended"
                 )
             }
             return ApiKeyValidationResult(
@@ -699,44 +789,76 @@ class KickoffSourceMonitor(
             )
         }
         if (httpCode == 429) {
+            val status = if (remainingInt != null && remainingInt > 0) {
+                SourceHealthStatus.QUOTA_WARNING
+            } else {
+                SourceHealthStatus.QUOTA_EXHAUSTED
+            }
             return ApiKeyValidationResult(
                 provider = provider,
                 isValid = false,
-                status = SourceHealthStatus.QUOTA_WARNING,
+                status = status,
                 message = "${provider.displayName} key is rate-limited or out of quota (HTTP 429).",
-                remainingQuotaLabel = "0 remaining (HTTP 429)"
+                remainingQuotaLabel = if (remainingInt != null) "$remainingInt remaining (HTTP 429)" else "0 remaining (HTTP 429)"
+            )
+        }
+        if (httpCode in 500..599) {
+            return ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.TEMPORARY_OUTAGE,
+                message = "${provider.displayName} returned server outage HTTP $httpCode."
+            )
+        }
+        if (httpCode <= 0) {
+            return ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.NETWORK_FAILURE,
+                message = "${provider.displayName} network request failed."
             )
         }
         if (httpCode !in 200..299) {
             return ApiKeyValidationResult(
                 provider = provider,
                 isValid = false,
-                status = SourceHealthStatus.UNREACHABLE,
+                status = SourceHealthStatus.TEMPORARY_OUTAGE,
                 message = "${provider.displayName} returned HTTP $httpCode."
             )
         }
 
-        val root = runCatching { JSONObject(responseBody) }.getOrNull()
-        if (provider == KickoffProviderId.API_FOOTBALL && root != null) {
+        val trimmedBody = responseBody.trim()
+        if (trimmedBody.isEmpty()) {
+            return ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.PARSE_ERROR,
+                message = "${provider.displayName} returned an empty response payload."
+            )
+        }
+        val root = runCatching { JSONObject(trimmedBody) }.getOrNull()
+            ?: return ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.PARSE_ERROR,
+                message = "${provider.displayName} returned malformed JSON payload."
+            )
+
+        if (provider == KickoffProviderId.API_FOOTBALL) {
             val errorsObj = root.optJSONObject("errors")
             if (errorsObj != null && errorsObj.length() > 0) {
                 val firstError = errorsObj.keys().asSequence().firstOrNull()?.let { k ->
                     errorsObj.optString(k, "")
                 }.orEmpty()
                 val lowerErr = firstError.lowercase(Locale.ROOT)
-                val isSuspendedDefault = !isUsingCustomKey(provider) &&
-                    (lowerErr.contains("suspended") || lowerErr.contains("dashboard.api-football.com"))
                 return when {
-                    isSuspendedDefault -> {
-                        prefs.edit()
-                            .remove("persisted_status_${provider.id}")
-                            .remove("persisted_detail_${provider.id}")
-                            .apply()
+                    lowerErr.contains("suspended") || lowerErr.contains("dashboard.api-football.com") -> {
                         ApiKeyValidationResult(
                             provider = provider,
                             isValid = false,
-                            status = SourceHealthStatus.UNCONFIGURED,
-                            message = "Built-in free key paused • 5-source automatic fallback active"
+                            status = SourceHealthStatus.ACCOUNT_SUSPENDED,
+                            message = API_FOOTBALL_SUSPENDED_DETAIL,
+                            remainingQuotaLabel = "Suspended"
                         )
                     }
                     lowerErr.contains("free plans") || lowerErr.contains("do not have access to this date") -> {
@@ -751,7 +873,7 @@ class KickoffSourceMonitor(
                         ApiKeyValidationResult(
                             provider = provider,
                             isValid = false,
-                            status = SourceHealthStatus.QUOTA_WARNING,
+                            status = SourceHealthStatus.QUOTA_EXHAUSTED,
                             message = firstError.ifBlank { "API-Football daily quota reached." },
                             remainingQuotaLabel = "0 / 100 req today"
                         )
@@ -790,7 +912,7 @@ class KickoffSourceMonitor(
                 return ApiKeyValidationResult(
                     provider = provider,
                     isValid = false,
-                    status = SourceHealthStatus.QUOTA_WARNING,
+                    status = SourceHealthStatus.QUOTA_EXHAUSTED,
                     message = "API-Football key is valid, but 0 / $limitDay daily requests remain today.",
                     remainingQuotaLabel = quotaStr
                 )
@@ -804,21 +926,19 @@ class KickoffSourceMonitor(
             )
         }
 
-        if (root != null) {
-            val errorMsg = root.optString("message", root.optString("error", "")).trim()
-            val errorCode = root.optInt("errorCode", 200)
-            if (errorCode == 401 || errorCode == 403 ||
-                errorMsg.contains("invalid", ignoreCase = true) ||
-                errorMsg.contains("unauthorized", ignoreCase = true) ||
-                errorMsg.contains("token", ignoreCase = true) && errorMsg.contains("error", ignoreCase = true)
-            ) {
-                return ApiKeyValidationResult(
-                    provider = provider,
-                    isValid = false,
-                    status = SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-                    message = errorMsg.ifBlank { "${provider.displayName} rejected the API key." }
-                )
-            }
+        val errorMsg = root.optString("message", root.optString("error", "")).trim()
+        val errorCode = root.optInt("errorCode", 200)
+        if (errorCode == 401 || errorCode == 403 ||
+            errorMsg.contains("invalid", ignoreCase = true) ||
+            errorMsg.contains("unauthorized", ignoreCase = true) ||
+            (errorMsg.contains("token", ignoreCase = true) && errorMsg.contains("error", ignoreCase = true))
+        ) {
+            return ApiKeyValidationResult(
+                provider = provider,
+                isValid = false,
+                status = SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
+                message = errorMsg.ifBlank { "${provider.displayName} rejected the API key." }
+            )
         }
 
         val quotaLabel = when {
@@ -893,6 +1013,7 @@ class KickoffSourceMonitor(
         val probeRequest = when (provider) {
             KickoffProviderId.ESPN_SOCCER -> Request.Builder()
                 .url("https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard")
+                .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
                 .header("Accept", "application/json")
                 .build()
             KickoffProviderId.SOFASCORE_LIVE -> Request.Builder()
@@ -903,6 +1024,7 @@ class KickoffSourceMonitor(
                 .build()
             KickoffProviderId.THESPORTSDB -> Request.Builder()
                 .url("https://www.thesportsdb.com/api/v1/json/3/searchteams.php?t=Arsenal")
+                .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
                 .header("Accept", "application/json")
                 .build()
             KickoffProviderId.SCORES_365 -> Request.Builder()
@@ -928,15 +1050,39 @@ class KickoffSourceMonitor(
         return try {
             httpClient.newCall(probeRequest).execute().use { response ->
                 val code = response.code
-                val status = when {
-                    code in 200..299 -> SourceHealthStatus.HEALTHY
-                    code == 429 -> SourceHealthStatus.QUOTA_WARNING
-                    else -> SourceHealthStatus.UNREACHABLE
-                }
-                val detail = when (status) {
-                    SourceHealthStatus.HEALTHY -> "Public feed online & responding (HTTP $code)"
-                    SourceHealthStatus.QUOTA_WARNING -> "Rate-limited (HTTP 429) • Cooldown window active"
-                    else -> "Endpoint returned HTTP $code"
+                val body = response.body?.string().orEmpty().trim()
+                val (status, detail) = when {
+                    code in 200..299 -> {
+                        val root = runCatching { JSONObject(body) }.getOrNull()
+                        when {
+                            root == null -> {
+                                SourceHealthStatus.PARSE_ERROR to
+                                    "${provider.displayName} returned malformed or empty JSON (HTTP $code)"
+                            }
+                            provider == KickoffProviderId.ESPN_SOCCER &&
+                                !root.has("events") &&
+                                !root.has("leagues") -> {
+                                SourceHealthStatus.PARSE_ERROR to
+                                    "ESPN Soccer payload missing expected events/leagues schema"
+                            }
+                            else -> {
+                                SourceHealthStatus.HEALTHY to
+                                    "Public feed online & responding (HTTP $code)"
+                            }
+                        }
+                    }
+                    code == 429 -> {
+                        SourceHealthStatus.QUOTA_EXHAUSTED to
+                            "Rate-limited (HTTP 429) • Cooldown window active"
+                    }
+                    code in 500..599 -> {
+                        SourceHealthStatus.TEMPORARY_OUTAGE to
+                            "Temporary server outage (HTTP $code)"
+                    }
+                    else -> {
+                        SourceHealthStatus.TEMPORARY_OUTAGE to
+                            "Endpoint returned HTTP $code"
+                    }
                 }
                 KickoffSourceHealthState(
                     provider = provider,
@@ -948,11 +1094,21 @@ class KickoffSourceMonitor(
                     lastCheckedEpochMs = nowEpochMs
                 )
             }
+        } catch (e: org.json.JSONException) {
+            KickoffSourceHealthState(
+                provider = provider,
+                status = SourceHealthStatus.PARSE_ERROR,
+                statusDetail = "Parse error: ${e.localizedMessage ?: "Invalid JSON"}",
+                remainingQuotaLabel = defaultQuotaLabel(provider, true),
+                isUsingCustomKey = false,
+                maskedKeyPreview = "Keyless Public API",
+                lastCheckedEpochMs = nowEpochMs
+            )
         } catch (e: Exception) {
             KickoffSourceHealthState(
                 provider = provider,
-                status = SourceHealthStatus.UNREACHABLE,
-                statusDetail = "Unreachable: ${e.localizedMessage ?: "Network timeout"}",
+                status = SourceHealthStatus.NETWORK_FAILURE,
+                statusDetail = "Network failure: ${e.localizedMessage ?: "Connection timeout"}",
                 remainingQuotaLabel = defaultQuotaLabel(provider, true),
                 isUsingCustomKey = false,
                 maskedKeyPreview = "Keyless Public API",
@@ -1012,7 +1168,9 @@ class KickoffSourceMonitor(
     private fun refreshAlertBannerFromCurrentStates() {
         val states = _sourceHealthFlow.value
         val invalidCustomKeyState = states.firstOrNull {
-            it.isUsingCustomKey && it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED
+            it.isUsingCustomKey &&
+                (it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+                    it.status == SourceHealthStatus.ACCOUNT_SUSPENDED)
         }
         if (invalidCustomKeyState != null) {
             _activeSourceAlertFlow.value =
@@ -1020,10 +1178,17 @@ class KickoffSourceMonitor(
             return
         }
 
-        val apiFootballUnhealthy = states.firstOrNull { it.provider == KickoffProviderId.API_FOOTBALL }?.status in
-            setOf(SourceHealthStatus.KEY_INVALID_OR_EXPIRED, SourceHealthStatus.UNREACHABLE)
-        val footballDataUnhealthy = states.firstOrNull { it.provider == KickoffProviderId.FOOTBALL_DATA_ORG }?.status in
-            setOf(SourceHealthStatus.KEY_INVALID_OR_EXPIRED, SourceHealthStatus.UNREACHABLE)
+        val hardErrorStatuses = setOf(
+            SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
+            SourceHealthStatus.ACCOUNT_SUSPENDED,
+            SourceHealthStatus.TEMPORARY_OUTAGE,
+            SourceHealthStatus.NETWORK_FAILURE,
+            SourceHealthStatus.PARSE_ERROR,
+            @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE
+        )
+
+        val apiFootballUnhealthy = states.firstOrNull { it.provider == KickoffProviderId.API_FOOTBALL }?.status in hardErrorStatuses
+        val footballDataUnhealthy = states.firstOrNull { it.provider == KickoffProviderId.FOOTBALL_DATA_ORG }?.status in hardErrorStatuses
         if (apiFootballUnhealthy && footballDataUnhealthy) {
             val primaryFail = states.firstOrNull {
                 it.provider == KickoffProviderId.API_FOOTBALL || it.provider == KickoffProviderId.FOOTBALL_DATA_ORG
@@ -1036,10 +1201,7 @@ class KickoffSourceMonitor(
 
         val healthyCount = states.count { it.status == SourceHealthStatus.HEALTHY }
         if (healthyCount < 2) {
-            val degradedState = states.firstOrNull {
-                it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
-                    it.status == SourceHealthStatus.UNREACHABLE
-            }
+            val degradedState = states.firstOrNull { it.status in hardErrorStatuses }
             if (degradedState != null) {
                 _activeSourceAlertFlow.value =
                     "${degradedState.provider.displayName}: ${degradedState.statusDetail}"
@@ -1052,6 +1214,8 @@ class KickoffSourceMonitor(
 
     companion object {
         const val PREFS_NAME = "setplay_kickoff_sources_v1"
+        const val API_FOOTBALL_SUSPENDED_DETAIL =
+            "Account suspended by provider — enter your own API-Football key or rely on active fallbacks"
         private const val KEY_PREFIX = "custom_api_key_"
         private const val CIRCUIT_FAILURE_THRESHOLD = 3
         private const val CIRCUIT_BACKOFF_STEP1_MS = 60_000L
@@ -1145,14 +1309,20 @@ class KickoffSourceMonitor(
         ): Int {
             if (states.isEmpty()) return if (!activeAlertMessage.isNullOrBlank()) 1 else 0
             val brokenCustomKeys = states.count {
-                it.isUsingCustomKey && it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED
+                it.isUsingCustomKey &&
+                    (it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+                        it.status == SourceHealthStatus.ACCOUNT_SUSPENDED)
             }
             if (brokenCustomKeys > 0) return brokenCustomKeys
             val healthyCount = states.count { it.status == SourceHealthStatus.HEALTHY }
             if (healthyCount < 2) {
                 val hardDegraded = states.count {
                     it.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
-                        it.status == SourceHealthStatus.UNREACHABLE
+                        it.status == SourceHealthStatus.ACCOUNT_SUSPENDED ||
+                        it.status == SourceHealthStatus.TEMPORARY_OUTAGE ||
+                        it.status == SourceHealthStatus.NETWORK_FAILURE ||
+                        it.status == SourceHealthStatus.PARSE_ERROR ||
+                        it.status == @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE
                 }
                 if (hardDegraded > 0) return hardDegraded
             }

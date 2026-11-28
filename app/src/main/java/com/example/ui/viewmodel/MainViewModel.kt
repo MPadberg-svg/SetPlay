@@ -24,15 +24,25 @@ import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.SyncProgress
 import com.example.data.repository.UserCountryZone
 import com.example.data.repository.UserZoneRegistry
+import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.sync.CatalogTaskOrchestrator
+import com.example.data.sync.EphemeralPairingSession
+import com.example.data.sync.PairedDeviceRecord
 import com.example.data.sync.RemoteControlCommand
 import com.example.data.sync.RemoteNavMirrorCommand
 import com.example.data.sync.RemotePlayCommand
+import com.example.data.sync.SyncCommandType
+import com.example.data.sync.SyncDeltaEngine
+import com.example.data.sync.SyncPlaybackErrorCode
 import com.example.data.sync.SyncRole
+import com.example.data.sync.SyncSessionLifecycleState
+import com.example.data.sync.TransportConnectionState
+import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
 import com.example.data.sync.VaultSyncPayload
 import com.example.ui.home.KickoffUiPreferences
+import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -352,6 +362,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     // Local Wi-Fi Phone ↔ TV QR Companion & Sync Engine
     val tvSyncManager = TvSyncManager(application)
     val tvSyncState: StateFlow<TvSyncSessionState> = tvSyncManager.sessionState
+    val tvStateSnapshot: StateFlow<TvStateSnapshot> = tvSyncManager.tvStateSnapshot
+    val tvSyncLifecycleState: StateFlow<SyncSessionLifecycleState> = tvSyncManager.lifecycleState
+
+    private val _pairedDevices = MutableStateFlow(tvSyncManager.pairingController.getPairedDevices())
+    val pairedDevices: StateFlow<List<PairedDeviceRecord>> = _pairedDevices.asStateFlow()
+
+    private val _activePairingSession = MutableStateFlow(
+        tvSyncManager.pairingController.getActivePairingSession()
+            ?: tvSyncManager.pairingController.startOrRotatePairingSession()
+    )
+    val activePairingSession: StateFlow<EphemeralPairingSession?> = _activePairingSession.asStateFlow()
 
     private val _tvSyncErrorMessage = MutableStateFlow<String?>(null)
     val tvSyncErrorMessage: StateFlow<String?> = _tvSyncErrorMessage.asStateFlow()
@@ -371,6 +392,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tvSyncManager.onVaultPayloadReceived = { incomingVault ->
             applyIncomingVaultPayload(incomingVault)
             buildCurrentVaultSyncPayload()
+        }
+        // T-004: Wire incremental delta sync engine to Room v12 sync_delta_records
+        tvSyncManager.onDeltaSyncRequestReceived = { _, sinceRevision ->
+            SyncDeltaEngine.buildOutgoingPacket(
+                dao = database.syncDeltaDao(),
+                localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
+                sinceRevision = sinceRevision
+            )
+        }
+        tvSyncManager.onDeltaPacketReceived = { incomingPacket ->
+            val mergeResult = SyncDeltaEngine.applyIncomingPacket(
+                dao = database.syncDeltaDao(),
+                packet = incomingPacket
+            )
+            if (mergeResult.mergedRecords.isNotEmpty()) {
+                applyMergedDeltaRecordsLocally(mergeResult.mergedRecords)
+            }
+            runCatching { SyncDeltaEngine.pruneExpiredTombstones(database.syncDeltaDao()) }
+            null
+        }
+        // Trigger incremental delta sync automatically whenever Sync v2 connects or reconnects
+        viewModelScope.launch(Dispatchers.IO) {
+            var previousLifecycle = tvSyncManager.lifecycleState.value
+            tvSyncManager.lifecycleState.collect { nextLifecycle ->
+                val enteredConnected = (nextLifecycle == SyncSessionLifecycleState.CONNECTED ||
+                    nextLifecycle == SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE) &&
+                    previousLifecycle != SyncSessionLifecycleState.CONNECTED &&
+                    previousLifecycle != SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                previousLifecycle = nextLifecycle
+                if (enteredConnected) {
+                    runCatching {
+                        val peerId = tvSyncState.value.connectedPeerName.ifBlank { "default_peer" }
+                        val sinceRev = tvSyncManager.getLastAckedRevisionForPeer(peerId)
+                        val outgoing = SyncDeltaEngine.buildOutgoingPacket(
+                            dao = database.syncDeltaDao(),
+                            localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
+                            sinceRevision = sinceRev
+                        )
+                        tvSyncManager.requestDeltaSyncWithPeer(
+                            peerDeviceId = peerId,
+                            sinceRevisionOverride = sinceRev,
+                            outgoingPacket = outgoing.takeIf { it.entries.isNotEmpty() }
+                        )
+                    }
+                    _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+                }
+            }
         }
         // Auto-Ready on Android TV Boot: automatically start TvSyncManager host server on Android TV devices
         runCatching {
@@ -987,14 +1055,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _selectedTournamentFilter.value = "ALL"
             }
         }
-        if (tvSyncState.value.role == SyncRole.PHONE_CONTROLLER && tvSyncState.value.isSyncActive) {
-            tvSyncManager.sendNavMirror(
-                RemoteNavMirrorCommand(
-                    screenName = _currentScreen.value.name,
-                    matchDayName = dayTab.name
-                )
-            )
-        }
+        // ADR-003: Phone matchday browsing is strictly independent and NEVER auto-mirrors to TV.
         if (existingDayList.isNotEmpty()) {
             val isSelectedFetching = synchronized(dayFetchLock) {
                 inFlightDayFetchJobs[dayTab]?.isActive == true
@@ -1452,14 +1513,224 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setScreen(screen: AppScreen) {
+        // ADR-003: Ordinary phone navigation is strictly independent and NEVER auto-mirrors to TV.
         _currentScreen.value = screen
-        if (tvSyncState.value.role == SyncRole.PHONE_CONTROLLER && tvSyncState.value.isSyncActive) {
-            tvSyncManager.sendNavMirror(
-                RemoteNavMirrorCommand(
-                    screenName = screen.name,
-                    matchDayName = _selectedMatchDay.value.name
+    }
+
+    /**
+     * ADR-003 Explicit Navigation: Sends the phone's current screen/filter/search context to the TV
+     * ONLY when the user explicitly taps "Send Current Page to TV".
+     */
+    fun sendCurrentPageToTvExplicitly(
+        categoryId: String? = _selectedTournamentFilter.value.takeIf { it != "ALL" },
+        searchQuery: String = _teamSearchQuery.value
+    ) {
+        viewModelScope.launch {
+            val payloadObj = JSONObject().apply {
+                put("screenName", _currentScreen.value.name)
+                put("categoryId", categoryId.orEmpty())
+                put("searchQuery", searchQuery)
+                put("matchDayName", _selectedMatchDay.value.name)
+            }
+            val v2Client = tvSyncManager.getV2WebSocketClient()
+            if (v2Client != null && v2Client.connectionState.value == TransportConnectionState.CONNECTED) {
+                val res = tvSyncManager.sendSequencedCommand(
+                    type = SyncCommandType.CMD_NAVIGATE_EXPLICIT,
+                    payloadJson = payloadObj.toString()
                 )
+                val ack = res.getOrNull()
+                if (ack != null && !ack.accepted && ack.reason.isNotBlank()) {
+                    _tvSyncErrorMessage.value = ack.reason
+                }
+            } else if (tvSyncState.value.role == SyncRole.PHONE_CONTROLLER && tvSyncState.value.isSyncActive) {
+                tvSyncManager.sendNavMirror(
+                    RemoteNavMirrorCommand(
+                        screenName = _currentScreen.value.name,
+                        categoryId = categoryId,
+                        searchQuery = searchQuery,
+                        matchDayName = _selectedMatchDay.value.name
+                    )
+                )
+            }
+        }
+    }
+
+    /**
+     * Explicitly asks the TV Host to roll back to its previous stream after a playback error.
+     */
+    fun requestTvRollbackPreviousStream() {
+        viewModelScope.launch {
+            val res = tvSyncManager.sendSequencedCommand(
+                type = SyncCommandType.CMD_ROLLBACK_PREVIOUS,
+                payloadJson = "{}"
             )
+            val ack = res.getOrNull()
+            if (ack != null && !ack.accepted && ack.reason.isNotBlank()) {
+                _tvSyncErrorMessage.value = ack.reason
+            }
+        }
+    }
+
+    /**
+     * Explicitly requests the Single-Phone Active Control Lease when a second paired phone wants control.
+     */
+    fun requestTakeControlLease() {
+        viewModelScope.launch {
+            val res = tvSyncManager.sendSequencedCommand(
+                type = SyncCommandType.CMD_TAKE_CONTROL,
+                payloadJson = "{}"
+            )
+            val ack = res.getOrNull()
+            if (ack != null && ack.accepted) {
+                _tvSyncErrorMessage.value = null
+            } else if (ack != null && ack.reason.isNotBlank()) {
+                _tvSyncErrorMessage.value = ack.reason
+            }
+        }
+    }
+
+    /**
+     * ADR-004 Explicit TV Profile Switch: Normal local playlist switching on the Phone NEVER interrupts
+     * TV playback; this command is sent ONLY after explicit user confirmation to switch the TV's profile.
+     */
+    fun requestTvProfileSwitchExplicitly(playlistId: Long) {
+        viewModelScope.launch {
+            val playlist = allPlaylists.value.firstOrNull { it.id == playlistId }
+                ?: repository.getPlaylistById(playlistId)
+            val payloadObj = JSONObject().apply {
+                put("playlistId", playlistId)
+                if (playlist != null) {
+                    put("playlistName", playlist.name)
+                    put("serverUrl", playlist.serverUrl)
+                    put("username", playlist.username)
+                }
+            }
+            val res = tvSyncManager.sendSequencedCommand(
+                type = SyncCommandType.CMD_SWITCH_PROFILE,
+                payloadJson = payloadObj.toString()
+            )
+            val ack = res.getOrNull()
+            if (ack != null && !ack.accepted && ack.reason.isNotBlank()) {
+                _tvSyncErrorMessage.value = ack.reason
+            }
+        }
+    }
+
+    /**
+     * Revokes local TV pairing trust on this phone and leaves Sync Mode without stopping TV playback.
+     */
+    fun forgetAndDisconnectTv() {
+        _tvSyncErrorMessage.value = null
+        tvSyncManager.pairingController.clearAllDevices()
+        tvSyncManager.clearLastAckedRevisionsByPeer()
+        val app = getApplication<Application>()
+        app.getSharedPreferences("setplay_tv_sync_prefs", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .remove("last_tv_ip")
+            .remove("last_tv_port")
+            .remove("last_tv_pin")
+            .remove("last_tv_name")
+            .apply()
+        tvSyncManager.leaveSyncMode()
+        _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+    }
+
+    fun revokePairedPhoneDevice(deviceId: String) {
+        tvSyncManager.pairingController.revokeDevice(deviceId)
+        _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+    }
+
+    fun refreshPairedDevicesList() {
+        _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+    }
+
+    fun rotateTvPairingSession() {
+        _activePairingSession.value = tvSyncManager.pairingController.startOrRotatePairingSession()
+    }
+
+    /**
+     * Applies winning merged incremental delta records (favorites, resume points, teams, synced preferences)
+     * to local Room/SharedPreferences storage without ever mutating device-local keys (ADR-004).
+     */
+    private suspend fun applyMergedDeltaRecordsLocally(records: List<SyncDeltaRecordEntity>) {
+        val activeId = (activePlaylist.value ?: repository.getActivePlaylistOnce())?.id
+        val app = getApplication<Application>()
+
+        for (record in records) {
+            if (SyncDeltaEngine.isDeviceLocalDeniedKey(record.recordKey)) {
+                continue
+            }
+            val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull()
+            when (record.domain.uppercase(Locale.ROOT)) {
+                SyncDeltaEngine.DOMAIN_FAVORITE -> {
+                    if (activeId != null) {
+                        val keyParts = record.recordKey.split(":")
+                        val providerStreamId = payloadObj?.optLong("streamId", 0L)?.takeIf { it > 0L }
+                            ?: keyParts.lastOrNull()?.toLongOrNull()
+                        if (providerStreamId != null && providerStreamId > 0L) {
+                            val localStream = database.streamDao().getStreamByProviderId(activeId, providerStreamId)
+                            if (localStream != null) {
+                                database.streamDao().toggleFavorite(localStream.id, !record.isDeleted)
+                            }
+                        }
+                    }
+                }
+                SyncDeltaEngine.DOMAIN_RESUME -> {
+                    if (activeId != null && !record.isDeleted && payloadObj != null) {
+                        val posMs = payloadObj.optLong("positionMs", payloadObj.optLong("lastPositionMs", 0L))
+                        val epId = payloadObj.optLong("episodeId", 0L).takeIf { it > 0L }
+                            ?: record.recordKey.substringAfterLast(":").toLongOrNull()
+                        if (epId != null && epId > 0L && posMs >= 0L) {
+                            repository.saveEpisodePositionMs(activeId, epId, posMs)
+                        }
+                    }
+                }
+                SyncDeltaEngine.DOMAIN_TEAM -> {
+                    val teamId = payloadObj?.optString("teamId", "")?.takeIf { it.isNotBlank() }
+                        ?: record.recordKey.substringAfter("team:", "").trim()
+                    if (teamId.isNotEmpty()) {
+                        if (record.isDeleted) {
+                            database.favoriteTeamDao().removeFavoriteTeam(teamId)
+                        } else {
+                            val teamName = payloadObj?.optString("teamName", "").orEmpty().ifBlank { teamId }
+                            database.favoriteTeamDao().insertFavoriteTeam(
+                                FavoriteTeamEntity(
+                                    teamId = teamId,
+                                    teamName = teamName,
+                                    shortName = payloadObj?.optString("shortName", "").orEmpty(),
+                                    badgeUrl = payloadObj?.optString("badgeUrl", "").orEmpty(),
+                                    country = payloadObj?.optString("country", "").orEmpty(),
+                                    primaryLeague = payloadObj?.optString("primaryLeague", "").orEmpty()
+                                )
+                            )
+                        }
+                    }
+                }
+                SyncDeltaEngine.DOMAIN_PREFERENCE -> {
+                    if (!record.isDeleted && payloadObj != null) {
+                        val prefKey = record.recordKey.lowercase(Locale.ROOT)
+                        when {
+                            prefKey == "pref:subtitle_lang" -> {
+                                val lang = payloadObj.optString("value", payloadObj.optString("lang", "")).trim()
+                                if (lang.isNotEmpty()) {
+                                    app.getSharedPreferences(
+                                        com.example.ui.player.PlayerViewModel.SUBTITLE_PREFS_NAME,
+                                        android.content.Context.MODE_PRIVATE
+                                    ).edit()
+                                        .putString(com.example.ui.player.PlayerViewModel.KEY_LAST_SUBTITLE_LANG, lang)
+                                        .apply()
+                                }
+                            }
+                            prefKey == "pref:country_zone" -> {
+                                val zoneCode = payloadObj.optString("value", payloadObj.optString("countryCode", "")).trim()
+                                if (zoneCode.isNotEmpty() && !zoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)) {
+                                    selectCountryZone(zoneCode)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1572,6 +1843,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startTvHostMode() {
         _tvSyncErrorMessage.value = null
         tvSyncManager.startTvHostServer()
+        if (tvSyncManager.pairingController.isPairingSessionExpired() || _activePairingSession.value == null) {
+            _activePairingSession.value = tvSyncManager.pairingController.startOrRotatePairingSession()
+        }
+        _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
     }
 
     fun startPhoneSyncDiscovery() {
@@ -1650,12 +1925,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 resumePositionMs = stream.lastPositionMs,
                 preferredSubtitleLang = preferredSub
             )
-            tvSyncManager.sendPlayOnTv(cmd)
+            val v2Client = tvSyncManager.getV2WebSocketClient()
+            if (v2Client != null && v2Client.connectionState.value == TransportConnectionState.CONNECTED) {
+                tvSyncManager.sendSequencedCommand(
+                    type = SyncCommandType.CMD_PLAY,
+                    payloadJson = cmd.toJson().toString()
+                )
+            } else {
+                tvSyncManager.sendPlayOnTv(cmd)
+            }
         }
     }
 
     fun sendControlToSyncedTv(action: String, value: String = "", seekSeconds: Int = 0) {
-        tvSyncManager.sendControlToTv(action = action, value = value, seekSeconds = seekSeconds)
+        val v2Client = tvSyncManager.getV2WebSocketClient()
+        if (v2Client != null && v2Client.connectionState.value == TransportConnectionState.CONNECTED) {
+            viewModelScope.launch {
+                val normalized = action.trim().uppercase(Locale.ROOT)
+                val (cmdType, payload) = when (normalized) {
+                    "TOGGLE_PLAY_PAUSE" -> {
+                        val isPlaying = tvStateSnapshot.value.isPlaying || tvSyncState.value.tvIsPlaying
+                        (if (isPlaying) SyncCommandType.CMD_PAUSE else SyncCommandType.CMD_RESUME) to "{}"
+                    }
+                    "PAUSE" -> SyncCommandType.CMD_PAUSE to "{}"
+                    "RESUME", "PLAY" -> SyncCommandType.CMD_RESUME to "{}"
+                    "STOP" -> SyncCommandType.CMD_STOP to "{}"
+                    "ZAP_NEXT" -> SyncCommandType.CMD_ZAP_NEXT to "{}"
+                    "ZAP_PREV" -> SyncCommandType.CMD_ZAP_PREV to "{}"
+                    "SEEK_RELATIVE" -> SyncCommandType.CMD_SEEK to JSONObject().put("seekSeconds", seekSeconds).toString()
+                    "SET_SUBTITLE_LANG" -> SyncCommandType.CMD_SUBTITLE to JSONObject().put("lang", value).toString()
+                    else -> null to "{}"
+                }
+                if (cmdType != null) {
+                    tvSyncManager.sendSequencedCommand(type = cmdType, payloadJson = payload)
+                }
+            }
+        } else {
+            tvSyncManager.sendControlToTv(action = action, value = value, seekSeconds = seekSeconds)
+        }
     }
 
     fun refreshTvSyncStatusOnResume() {

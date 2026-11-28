@@ -4,10 +4,12 @@ import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.os.Build
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -21,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -40,6 +43,8 @@ import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.Locale
 import java.util.Random
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
@@ -262,6 +267,8 @@ class TvSyncManager(
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
+    val pairingController: SyncPairingController = SyncPairingController(appContext)
+
     private val _sessionState = MutableStateFlow(
         TvSyncSessionState(
             localIpAddress = "",
@@ -291,6 +298,91 @@ class TvSyncManager(
     private val nsdResolveLock = Any()
     private val pendingNsdResolveQueue = ArrayDeque<NsdServiceInfo>()
     private var isNsdResolveInFlight = false
+
+    // Sync v2 encrypted WebSocket server/client & sequenced command gate
+    private val v2TransportLock = Any()
+    @Volatile
+    private var v2WebSocketServer: LanWebSocketServer? = null
+    @Volatile
+    private var v2WebSocketPort: Int = 0
+    @Volatile
+    private var v2WebSocketClient: LanWebSocketClient? = null
+    private var v2ClientJobs: MutableList<Job> = mutableListOf()
+    private var v2StateHeartbeatJob: Job? = null
+
+    val commandGate: SyncCommandGate = SyncCommandGate()
+
+    private val _lifecycleState = MutableStateFlow(SyncSessionLifecycleState.UNPAIRED)
+    val lifecycleState: StateFlow<SyncSessionLifecycleState> = _lifecycleState.asStateFlow()
+
+    private val _tvStateSnapshot = MutableStateFlow(TvStateSnapshot.empty())
+    val tvStateSnapshot: StateFlow<TvStateSnapshot> = _tvStateSnapshot.asStateFlow()
+
+    private val stateVersionCounter = AtomicLong(0L)
+    private val phoneCommandSeqCounter = AtomicLong(0L)
+    private val pendingAckWaiters = ConcurrentHashMap<String, CompletableDeferred<SyncCommandAck>>()
+
+    private val localDeviceId: String by lazy {
+        val existing = prefs.getString(KEY_LOCAL_DEVICE_ID, "").orEmpty().trim()
+        if (existing.isNotEmpty()) {
+            existing
+        } else {
+            val generated = "setplay-${UUID.randomUUID()}"
+            prefs.edit().putString(KEY_LOCAL_DEVICE_ID, generated).apply()
+            generated
+        }
+    }
+
+    // Sync v2 TV Host callbacks wired by MainActivity
+    var onV2StopAndReleaseCurrent: (suspend () -> Unit)? = null
+    var onV2StartStream: (suspend (RemotePlayCommand) -> SyncPlaybackErrorCode)? = null
+    var onV2NonPlayCommand: (suspend (SyncCommandEnvelope) -> SyncPlaybackErrorCode)? = null
+
+    // Sync v2 incremental delta sync callbacks (T-003)
+    var onDeltaPacketReceived: (suspend (SyncDeltaPacket) -> SyncDeltaPacket?)? = null
+    var onDeltaSyncRequestReceived: (suspend (fromDeviceId: String, sinceRevision: Long) -> SyncDeltaPacket)? = null
+    private val deltaRevisionLock = Any()
+
+    val playbackSwitchCoordinator: TvPlaybackSwitchCoordinator = TvPlaybackSwitchCoordinator(
+        scope = scope,
+        stopAndReleaseCurrent = {
+            onV2StopAndReleaseCurrent?.invoke()
+        },
+        startStream = { cmd ->
+            val handler = onV2StartStream
+            if (handler != null) {
+                handler.invoke(cmd)
+            } else {
+                _incomingPlayCommands.tryEmit(cmd)
+                onPlayCommandReceived?.invoke(cmd)
+                SyncPlaybackErrorCode.NONE
+            }
+        },
+        onStateTransition = { isSwitching, activeStream, rollbackStream, errorCode ->
+            val current = _tvStateSnapshot.value
+            val nextLifecycle = when {
+                isSwitching -> SyncSessionLifecycleState.SWITCHING_MEDIA
+                activeStream != null -> SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                else -> SyncSessionLifecycleState.PLAYBACK_STOPPED
+            }
+            val nextSnapshot = current.copy(
+                stateVersion = stateVersionCounter.incrementAndGet(),
+                lifecycleState = nextLifecycle,
+                isPlaying = !isSwitching && activeStream != null,
+                streamId = activeStream?.streamId ?: if (isSwitching) current.streamId else "",
+                streamName = activeStream?.streamName ?: if (isSwitching) current.streamName else "",
+                streamType = activeStream?.streamType ?: if (isSwitching) current.streamType else "",
+                hasRollbackStream = rollbackStream != null,
+                rollbackStreamName = rollbackStream?.streamName.orEmpty(),
+                lastErrorCode = errorCode,
+                lastErrorMessage = if (errorCode == SyncPlaybackErrorCode.NONE) "" else errorCode.name,
+                timestampMs = System.currentTimeMillis()
+            )
+            _tvStateSnapshot.value = nextSnapshot
+            _lifecycleState.value = nextLifecycle
+            pushTvStateSnapshotToClientsAsync(nextSnapshot)
+        }
+    )
 
     init {
         scope.launch(Dispatchers.IO) {
@@ -1039,6 +1131,7 @@ class TvSyncManager(
         serverJob?.cancel()
         serverJob = null
         stopNsdDiscovery()
+        stopV2WebSocketTransport()
         _sessionState.update { current ->
             TvSyncSessionState(
                 role = SyncRole.STANDALONE,
@@ -1062,6 +1155,7 @@ class TvSyncManager(
     fun shutdown() {
         serverGeneration.incrementAndGet()
         stopNsdDiscovery()
+        stopV2WebSocketTransport()
         serverJob?.cancel()
         serverJob = null
         runCatching { serverSocket?.close() }
@@ -1121,6 +1215,587 @@ class TvSyncManager(
         val ip = s.localIpAddress.ifBlank { detectLocalLanIpv4() }
         val encodedName = URLEncoder.encode(getLocalDeviceName(), "UTF-8")
         return "setplay://sync?ip=$ip&port=${s.serverPort}&pin=${s.pairingPin}&name=$encodedName"
+    }
+
+    /**
+     * Binds the Sync v2 encrypted WebSocket server on TV Host, wiring [SyncCommandGate],
+     * [TvPlaybackSwitchCoordinator], real-time [TvStateSnapshot] pushes, and a 5-second playback heartbeat.
+     */
+    fun bindV2WebSocketEndpoint(
+        sharedKeyProvider: () -> ByteArray,
+        preferredPort: Int = DEFAULT_V2_WS_PORT,
+        bindAddress: String = "0.0.0.0",
+        frameAad: String = LanWebSocketServer.DEFAULT_FRAME_AAD
+    ): Result<Int> = synchronized(v2TransportLock) {
+        stopV2WebSocketTransportLocked()
+        val wsServer = LanWebSocketServer(
+            sharedKeyProvider = sharedKeyProvider,
+            frameAad = frameAad
+        )
+        wsServer.onClientDecryptedFrame = { clientId, plaintextJson ->
+            handleIncomingV2ServerFrame(wsServer, clientId, plaintextJson)
+        }
+        var bound = 0
+        var lastError: Exception? = null
+        val candidatePorts = if (preferredPort == 0) {
+            listOf(0)
+        } else {
+            (preferredPort..(preferredPort + 10)).toList() + 0
+        }
+        for (candidate in candidatePorts) {
+            try {
+                bound = wsServer.start(port = candidate, bindAddress = bindAddress)
+                break
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        if (bound <= 0) {
+            wsServer.disconnect()
+            Result.failure(lastError ?: IllegalStateException("Unable to bind Sync v2 WebSocket endpoint"))
+        } else {
+            v2WebSocketServer = wsServer
+            v2WebSocketPort = bound
+            val nextLifecycle = if (_tvStateSnapshot.value.isPlaying) {
+                SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+            } else {
+                SyncSessionLifecycleState.CONNECTED
+            }
+            _lifecycleState.value = nextLifecycle
+            _tvStateSnapshot.update { it.copy(lifecycleState = nextLifecycle, timestampMs = System.currentTimeMillis()) }
+            startV2TvStateHeartbeatLocked(wsServer)
+            Result.success(bound)
+        }
+    }
+
+    fun getV2WebSocketServer(): LanWebSocketServer? = v2WebSocketServer
+
+    fun getV2WebSocketPort(): Int = v2WebSocketPort
+
+    fun getV2WebSocketClient(): LanWebSocketClient? = v2WebSocketClient
+
+    fun getLocalSyncDeviceId(): String = localDeviceId
+
+    fun getV2WebSocketEndpointUrl(hostIp: String = _sessionState.value.localIpAddress.ifBlank { detectLocalLanIpv4() }): String? {
+        val port = v2WebSocketPort
+        if (port <= 0) return null
+        return "ws://${hostIp.trim()}:$port/ws/sync/v2"
+    }
+
+    /**
+     * Connects the Phone Controller to a TV Host's encrypted Sync v2 WebSocket endpoint.
+     * On initial connect AND on every automatic reconnect, requests a fresh [TvStateSnapshot]
+     * without replaying any stale commands.
+     */
+    fun connectV2WebSocketClient(
+        wsUrl: String,
+        sharedKeyProvider: () -> ByteArray,
+        frameAad: String = LanWebSocketServer.DEFAULT_FRAME_AAD,
+        reconnectInitialDelayMs: Long = 1_000L,
+        maxReconnectAttempts: Int = 8
+    ): LanWebSocketClient = synchronized(v2TransportLock) {
+        stopV2WebSocketClientLocked()
+        val client = LanWebSocketClient(
+            sharedKeyProvider = sharedKeyProvider,
+            frameAad = frameAad,
+            reconnectInitialDelayMs = reconnectInitialDelayMs,
+            maxReconnectAttempts = maxReconnectAttempts
+        )
+        v2WebSocketClient = client
+
+        val stateCollector = scope.launch(Dispatchers.IO) {
+            client.connectionState.collect { connState ->
+                when (connState) {
+                    TransportConnectionState.CONNECTING -> {
+                        _lifecycleState.value = SyncSessionLifecycleState.SYNCING
+                    }
+                    TransportConnectionState.CONNECTED -> {
+                        val activeLifecycle = if (_tvStateSnapshot.value.isPlaying) {
+                            SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                        } else {
+                            SyncSessionLifecycleState.CONNECTED
+                        }
+                        _lifecycleState.value = activeLifecycle
+                        // Automatically pull fresh TV state on connect/reconnect (zero stale command replay)
+                        val reqJson = JSONObject()
+                            .put("kind", SyncProtocolFrameKind.STATE_REQUEST)
+                            .put("deviceId", localDeviceId)
+                            .toString()
+                        client.sendEncryptedFrame(reqJson)
+                    }
+                    TransportConnectionState.RECONNECTING -> {
+                        _lifecycleState.value = SyncSessionLifecycleState.RECONNECTING
+                        failPendingAckWaiters("WebSocket reconnecting")
+                    }
+                    TransportConnectionState.DISCONNECTED -> {
+                        _lifecycleState.value = SyncSessionLifecycleState.DISCONNECTED
+                        failPendingAckWaiters("WebSocket disconnected")
+                    }
+                }
+            }
+        }
+
+        val frameCollector = scope.launch(Dispatchers.IO) {
+            client.incomingFrames.collect { frameJson ->
+                handleIncomingV2ClientFrame(frameJson)
+            }
+        }
+
+        v2ClientJobs.add(stateCollector)
+        v2ClientJobs.add(frameCollector)
+        client.connect(wsUrl)
+        client
+    }
+
+    /**
+     * Phone Controller sequenced command sender:
+     * Assigns a monotonic seq + UUID cmdId and sends an encrypted [SyncCommandEnvelope].
+     * Fails immediately if the WebSocket is not CONNECTED — NEVER queues stale commands for replay.
+     */
+    suspend fun sendSequencedCommand(
+        type: SyncCommandType,
+        payloadJson: String = "{}",
+        ttlMs: Long = SyncCommandEnvelope.DEFAULT_COMMAND_TTL_MS,
+        ackTimeoutMs: Long = 5_000L
+    ): Result<SyncCommandAck> = withContext(Dispatchers.IO) {
+        val client = v2WebSocketClient
+        if (client == null || client.connectionState.value != TransportConnectionState.CONNECTED) {
+            return@withContext Result.failure(
+                IllegalStateException("Sync v2 WebSocket is DISCONNECTED; command rejected without queuing")
+            )
+        }
+
+        val cmdId = UUID.randomUUID().toString()
+        val seq = phoneCommandSeqCounter.incrementAndGet()
+        val envelope = SyncCommandEnvelope(
+            cmdId = cmdId,
+            seq = seq,
+            deviceId = localDeviceId,
+            issuedAtMs = System.currentTimeMillis(),
+            ttlMs = ttlMs,
+            type = type,
+            payloadJson = payloadJson.ifBlank { "{}" }
+        )
+
+        val ackDeferred = CompletableDeferred<SyncCommandAck>()
+        pendingAckWaiters[cmdId] = ackDeferred
+        try {
+            val sendResult = client.sendEncryptedFrame(envelope.toJson().toString())
+            if (sendResult.isFailure) {
+                return@withContext Result.failure(
+                    sendResult.exceptionOrNull() ?: IllegalStateException("Failed to transmit sequenced command")
+                )
+            }
+            val ack = withTimeout(ackTimeoutMs) { ackDeferred.await() }
+            Result.success(ack)
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            pendingAckWaiters.remove(cmdId)
+        }
+    }
+
+    /**
+     * Called by MainActivity on TV Host whenever PlayerUiState playback, stream, or error state changes.
+     * Increments stateVersion and immediately pushes the fresh [TvStateSnapshot] to connected phones.
+     */
+    fun publishTvStateSnapshot(
+        activeScreen: String = _tvStateSnapshot.value.activeScreen,
+        isPlaying: Boolean,
+        streamId: String,
+        streamName: String,
+        streamType: String,
+        positionMs: Long,
+        durationMs: Long,
+        activeSubtitleLang: String,
+        lastErrorCode: SyncPlaybackErrorCode = SyncPlaybackErrorCode.NONE,
+        lastErrorMessage: String = ""
+    ): TvStateSnapshot {
+        val rollback = playbackSwitchCoordinator.getRollbackStream()
+        val current = _tvStateSnapshot.value
+        val nextLifecycle = when {
+            current.lifecycleState == SyncSessionLifecycleState.SWITCHING_MEDIA && !isPlaying && lastErrorCode == SyncPlaybackErrorCode.NONE ->
+                SyncSessionLifecycleState.SWITCHING_MEDIA
+            isPlaying -> SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+            streamId.isBlank() && current.streamId.isNotBlank() -> SyncSessionLifecycleState.PLAYBACK_STOPPED
+            v2WebSocketServer != null -> SyncSessionLifecycleState.CONNECTED
+            else -> current.lifecycleState
+        }
+        val nextVersion = stateVersionCounter.incrementAndGet()
+        val snapshot = TvStateSnapshot(
+            stateVersion = nextVersion,
+            lifecycleState = nextLifecycle,
+            activeScreen = activeScreen.ifBlank { "HOME" },
+            isPlaying = isPlaying,
+            streamId = streamId,
+            streamName = streamName,
+            streamType = streamType,
+            positionMs = positionMs.coerceAtLeast(0L),
+            durationMs = durationMs.coerceAtLeast(0L),
+            activeSubtitleLang = activeSubtitleLang,
+            hasRollbackStream = rollback != null,
+            rollbackStreamName = rollback?.streamName.orEmpty(),
+            lastErrorCode = lastErrorCode,
+            lastErrorMessage = lastErrorMessage,
+            timestampMs = System.currentTimeMillis()
+        )
+        _tvStateSnapshot.value = snapshot
+        _lifecycleState.value = nextLifecycle
+        pushTvStateSnapshotToClientsAsync(snapshot)
+        return snapshot
+    }
+
+    /**
+     * Reads the persisted incremental delta revision watermark for [peerDeviceId] from SharedPreferences.
+     */
+    fun getLastAckedRevisionForPeer(peerDeviceId: String): Long = synchronized(deltaRevisionLock) {
+        val cleanPeer = peerDeviceId.trim().ifEmpty { DEFAULT_DELTA_PEER_ID }
+        val map = loadLastAckedRevisionsLocked()
+        map[cleanPeer] ?: 0L
+    }
+
+    /**
+     * Advances and persists the incremental delta revision watermark for [peerDeviceId] in SharedPreferences.
+     */
+    fun updateLastAckedRevisionForPeer(peerDeviceId: String, revision: Long) = synchronized(deltaRevisionLock) {
+        val cleanPeer = peerDeviceId.trim().ifEmpty { DEFAULT_DELTA_PEER_ID }
+        val safeRev = revision.coerceAtLeast(0L)
+        val map = loadLastAckedRevisionsLocked().toMutableMap()
+        val prev = map[cleanPeer] ?: 0L
+        if (safeRev > prev) {
+            map[cleanPeer] = safeRev
+            persistLastAckedRevisionsLocked(map)
+        }
+    }
+
+    fun clearLastAckedRevisionsByPeer() = synchronized(deltaRevisionLock) {
+        prefs.edit().remove(KEY_LAST_ACKED_REVISIONS_BY_PEER).apply()
+    }
+
+    private fun loadLastAckedRevisionsLocked(): Map<String, Long> {
+        val raw = prefs.getString(KEY_LAST_ACKED_REVISIONS_BY_PEER, "").orEmpty()
+        if (raw.isBlank()) return emptyMap()
+        return runCatching {
+            val obj = JSONObject(raw)
+            val result = mutableMapOf<String, Long>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.optLong(key, 0L)
+                if (key.isNotBlank() && value >= 0L) {
+                    result[key] = value
+                }
+            }
+            result
+        }.getOrDefault(emptyMap())
+    }
+
+    private fun persistLastAckedRevisionsLocked(map: Map<String, Long>) {
+        val obj = JSONObject()
+        for ((k, v) in map) {
+            obj.put(k, v)
+        }
+        prefs.edit().putString(KEY_LAST_ACKED_REVISIONS_BY_PEER, obj.toString()).apply()
+    }
+
+    /**
+     * Initiates an incremental delta sync exchange (`DELTA_SYNC_REQ` and optional `DELTA_SYNC_BATCH`)
+     * over the active Sync v2 encrypted WebSocket transport, transmitting ONLY revisions strictly
+     * greater than `lastAckedRevisionByPeer[peerDeviceId]`.
+     */
+    suspend fun requestDeltaSyncWithPeer(
+        peerDeviceId: String = DEFAULT_DELTA_PEER_ID,
+        sinceRevisionOverride: Long? = null,
+        outgoingPacket: SyncDeltaPacket? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val cleanPeer = peerDeviceId.trim().ifEmpty { DEFAULT_DELTA_PEER_ID }
+        val sinceRevision = (sinceRevisionOverride ?: getLastAckedRevisionForPeer(cleanPeer)).coerceAtLeast(0L)
+        val reqFrame = JSONObject()
+            .put("kind", SyncDeltaPacket.FRAME_KIND_REQ)
+            .put("fromDeviceId", localDeviceId)
+            .put("sinceRevision", sinceRevision)
+            .toString()
+
+        val client = v2WebSocketClient
+        val server = v2WebSocketServer
+        val sendResult = when {
+            client != null && client.connectionState.value == TransportConnectionState.CONNECTED -> {
+                val reqRes = client.sendEncryptedFrame(reqFrame)
+                if (reqRes.isSuccess && outgoingPacket != null) {
+                    client.sendEncryptedFrame(outgoingPacket.toJson().toString())
+                } else {
+                    reqRes
+                }
+            }
+            server != null && server.connectedClientCount > 0 -> {
+                val reqRes = server.sendEncryptedFrame(reqFrame)
+                if (reqRes.isSuccess && outgoingPacket != null) {
+                    server.sendEncryptedFrame(outgoingPacket.toJson().toString())
+                } else {
+                    reqRes
+                }
+            }
+            else -> Result.failure(IllegalStateException("No active Sync v2 WebSocket transport for delta sync"))
+        }
+        sendResult
+    }
+
+    private suspend fun handleIncomingV2ServerFrame(
+        wsServer: LanWebSocketServer,
+        clientId: String,
+        plaintextJson: String
+    ) {
+        val obj = runCatching { JSONObject(plaintextJson) }.getOrNull() ?: return
+        when (obj.optString("kind", "")) {
+            SyncProtocolFrameKind.STATE_REQUEST -> {
+                val latest = buildLiveTvSnapshotForPush()
+                wsServer.sendEncryptedFrameToClient(clientId, latest.toJson().toString())
+            }
+
+            SyncDeltaPacket.FRAME_KIND_REQ -> {
+                val fromDeviceId = obj.optString("fromDeviceId", "").trim()
+                val sinceRev = obj.optLong("sinceRevision", 0L).coerceAtLeast(0L)
+                val packet = onDeltaSyncRequestReceived?.invoke(fromDeviceId, sinceRev)
+                    ?: SyncDeltaPacket(
+                        fromDeviceId = localDeviceId,
+                        sinceRevision = sinceRev,
+                        latestRevision = sinceRev,
+                        entries = emptyList()
+                    )
+                wsServer.sendEncryptedFrameToClient(clientId, packet.toJson().toString())
+            }
+
+            SyncDeltaPacket.FRAME_KIND_BATCH -> {
+                val packet = SyncDeltaPacket.fromJson(obj) ?: return
+                val replyPacket = onDeltaPacketReceived?.invoke(packet)
+                updateLastAckedRevisionForPeer(packet.fromDeviceId, packet.latestRevision)
+                if (replyPacket != null) {
+                    wsServer.sendEncryptedFrameToClient(clientId, replyPacket.toJson().toString())
+                }
+            }
+
+            SyncProtocolFrameKind.COMMAND -> {
+                val envelope = SyncCommandEnvelope.fromJson(obj) ?: return
+                val gateAck = commandGate.validate(envelope, stateVersionCounter.get())
+                if (!gateAck.accepted) {
+                    wsServer.sendEncryptedFrameToClient(clientId, gateAck.toJson().toString())
+                    return
+                }
+
+                // Acknowledge acceptance immediately, then execute command & push updated TvStateSnapshot
+                val acceptedAck = gateAck.copy(stateVersion = stateVersionCounter.get())
+                wsServer.sendEncryptedFrameToClient(clientId, acceptedAck.toJson().toString())
+
+                when (envelope.type) {
+                    SyncCommandType.CMD_TAKE_CONTROL -> {
+                        pairingController.grantControlLease(envelope.deviceId)
+                        val snap = buildLiveTvSnapshotForPush(
+                            overrideLifecycle = if (_tvStateSnapshot.value.isPlaying) {
+                                SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                            } else {
+                                SyncSessionLifecycleState.REMOTE_CONTROL
+                            }
+                        )
+                        _tvStateSnapshot.value = snap
+                        _lifecycleState.value = snap.lifecycleState
+                        wsServer.sendEncryptedFrame(snap.toJson().toString())
+                    }
+
+                    SyncCommandType.CMD_PLAY -> {
+                        val payloadObj = runCatching { JSONObject(envelope.payloadJson) }.getOrNull()
+                        if (payloadObj != null) {
+                            val playCmd = RemotePlayCommand.fromJson(payloadObj)
+                            scope.launch(Dispatchers.IO) {
+                                playbackSwitchCoordinator.switchToStream(playCmd)
+                            }
+                        }
+                    }
+
+                    SyncCommandType.CMD_STOP -> {
+                        scope.launch(Dispatchers.IO) {
+                            playbackSwitchCoordinator.stopPlayback()
+                        }
+                    }
+
+                    SyncCommandType.CMD_ROLLBACK_PREVIOUS -> {
+                        scope.launch(Dispatchers.IO) {
+                            playbackSwitchCoordinator.rollbackToPrevious()
+                        }
+                    }
+
+                    else -> {
+                        val errorCode = onV2NonPlayCommand?.invoke(envelope) ?: SyncPlaybackErrorCode.NONE
+                        val snap = buildLiveTvSnapshotForPush(
+                            errorCode = errorCode,
+                            errorMessage = if (errorCode == SyncPlaybackErrorCode.NONE) "" else errorCode.name
+                        )
+                        _tvStateSnapshot.value = snap
+                        wsServer.sendEncryptedFrame(snap.toJson().toString())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleIncomingV2ClientFrame(plaintextJson: String) {
+        val obj = runCatching { JSONObject(plaintextJson) }.getOrNull() ?: return
+        when (obj.optString("kind", "")) {
+            SyncProtocolFrameKind.ACK -> {
+                val ack = SyncCommandAck.fromJson(obj) ?: return
+                pendingAckWaiters.remove(ack.cmdId)?.complete(ack)
+            }
+
+            SyncDeltaPacket.FRAME_KIND_REQ -> {
+                val fromDeviceId = obj.optString("fromDeviceId", "").trim()
+                val sinceRev = obj.optLong("sinceRevision", 0L).coerceAtLeast(0L)
+                val client = v2WebSocketClient ?: return
+                scope.launch(Dispatchers.IO) {
+                    val packet = onDeltaSyncRequestReceived?.invoke(fromDeviceId, sinceRev)
+                        ?: SyncDeltaPacket(
+                            fromDeviceId = localDeviceId,
+                            sinceRevision = sinceRev,
+                            latestRevision = sinceRev,
+                            entries = emptyList()
+                        )
+                    client.sendEncryptedFrame(packet.toJson().toString())
+                }
+            }
+
+            SyncDeltaPacket.FRAME_KIND_BATCH -> {
+                val packet = SyncDeltaPacket.fromJson(obj) ?: return
+                val client = v2WebSocketClient
+                scope.launch(Dispatchers.IO) {
+                    val replyPacket = onDeltaPacketReceived?.invoke(packet)
+                    updateLastAckedRevisionForPeer(packet.fromDeviceId, packet.latestRevision)
+                    if (replyPacket != null && client != null && client.connectionState.value == TransportConnectionState.CONNECTED) {
+                        client.sendEncryptedFrame(replyPacket.toJson().toString())
+                    }
+                }
+            }
+
+            SyncProtocolFrameKind.STATE_SNAPSHOT -> {
+                val snapshot = TvStateSnapshot.fromJson(obj) ?: return
+                val currentVersion = _tvStateSnapshot.value.stateVersion
+                if (snapshot.stateVersion >= currentVersion || snapshot.stateVersion == 0L) {
+                    _tvStateSnapshot.value = snapshot
+                    _lifecycleState.value = snapshot.lifecycleState
+                    _sessionState.update { current ->
+                        current.copy(
+                            tvNowPlayingTitle = snapshot.streamName,
+                            tvNowPlayingStreamId = snapshot.streamId,
+                            tvNowPlayingType = snapshot.streamType,
+                            tvNowPlayingPositionMs = snapshot.positionMs,
+                            tvIsPlaying = snapshot.isPlaying,
+                            tvActiveSubtitleLang = snapshot.activeSubtitleLang
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun buildLiveTvSnapshotForPush(
+        overrideLifecycle: SyncSessionLifecycleState? = null,
+        errorCode: SyncPlaybackErrorCode = SyncPlaybackErrorCode.NONE,
+        errorMessage: String = ""
+    ): TvStateSnapshot {
+        val current = _tvStateSnapshot.value
+        val liveStatus = tvPlaybackStatusProvider?.invoke()
+        val rollback = playbackSwitchCoordinator.getRollbackStream()
+        val isPlayingNow = liveStatus?.tvIsPlaying ?: current.isPlaying
+        val nextLifecycle = overrideLifecycle ?: when {
+            isPlayingNow -> SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+            else -> current.lifecycleState
+        }
+        return current.copy(
+            stateVersion = stateVersionCounter.incrementAndGet(),
+            lifecycleState = nextLifecycle,
+            isPlaying = isPlayingNow,
+            streamId = liveStatus?.tvNowPlayingStreamId ?: current.streamId,
+            streamName = liveStatus?.tvNowPlayingTitle ?: current.streamName,
+            streamType = liveStatus?.tvNowPlayingType ?: current.streamType,
+            positionMs = liveStatus?.tvNowPlayingPositionMs ?: current.positionMs,
+            activeSubtitleLang = liveStatus?.tvActiveSubtitleLang ?: current.activeSubtitleLang,
+            hasRollbackStream = rollback != null,
+            rollbackStreamName = rollback?.streamName.orEmpty(),
+            lastErrorCode = errorCode,
+            lastErrorMessage = errorMessage,
+            timestampMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun pushTvStateSnapshotToClientsAsync(snapshot: TvStateSnapshot) {
+        val wsServer = v2WebSocketServer ?: return
+        if (wsServer.connectedClientCount <= 0) return
+        scope.launch(Dispatchers.IO) {
+            wsServer.sendEncryptedFrame(snapshot.toJson().toString())
+        }
+    }
+
+    private fun startV2TvStateHeartbeatLocked(wsServer: LanWebSocketServer) {
+        v2StateHeartbeatJob?.cancel()
+        v2StateHeartbeatJob = scope.launch(Dispatchers.IO) {
+            while (isActive && v2WebSocketServer === wsServer) {
+                delay(V2_TV_HEARTBEAT_INTERVAL_MS)
+                val snap = _tvStateSnapshot.value
+                if (snap.isPlaying && wsServer.connectedClientCount > 0) {
+                    val refreshed = buildLiveTvSnapshotForPush(overrideLifecycle = SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE)
+                    _tvStateSnapshot.value = refreshed
+                    wsServer.sendEncryptedFrame(refreshed.toJson().toString())
+                }
+            }
+        }
+    }
+
+    private fun failPendingAckWaiters(reason: String) {
+        val error = IllegalStateException(reason)
+        val keys = pendingAckWaiters.keys.toList()
+        for (key in keys) {
+            pendingAckWaiters.remove(key)?.completeExceptionally(error)
+        }
+    }
+
+    fun stopV2WebSocketTransport() = synchronized(v2TransportLock) {
+        stopV2WebSocketTransportLocked()
+    }
+
+    private fun stopV2WebSocketClientLocked() {
+        for (job in v2ClientJobs) {
+            job.cancel()
+        }
+        v2ClientJobs.clear()
+        runCatching { v2WebSocketClient?.disconnect() }
+        v2WebSocketClient = null
+        failPendingAckWaiters("Sync v2 client disconnected")
+    }
+
+    private fun stopV2WebSocketTransportLocked() {
+        v2StateHeartbeatJob?.cancel()
+        v2StateHeartbeatJob = null
+        stopV2WebSocketClientLocked()
+        runCatching { v2WebSocketServer?.disconnect() }
+        v2WebSocketServer = null
+        v2WebSocketPort = 0
+        _lifecycleState.value = SyncSessionLifecycleState.DISCONNECTED
+    }
+
+    fun buildQrPairingPayloadV2(
+        hostIp: String = _sessionState.value.localIpAddress.ifBlank { detectLocalLanIpv4() },
+        port: Int = v2WebSocketPort.takeIf { it > 0 } ?: _sessionState.value.serverPort,
+        tvName: String = getLocalDeviceName()
+    ): String {
+        val session = pairingController.getActivePairingSession()
+            ?: pairingController.startOrRotatePairingSession()
+        return SyncPairingController.buildPairingUriV2(
+            PairingQrPayloadV2(
+                ip = hostIp,
+                port = port,
+                code = session.code,
+                publicKeyBase64 = session.publicKeyBase64,
+                fingerprint = session.fingerprint,
+                tvName = tvName
+            )
+        )
     }
 
     fun startNsdDiscovery() {
@@ -1265,10 +1940,15 @@ class TvSyncManager(
 
     companion object {
         const val DEFAULT_PORT = 8765
+        const val DEFAULT_V2_WS_PORT = 8766
+        const val V2_TV_HEARTBEAT_INTERVAL_MS = 5_000L
         const val NSD_SERVICE_TYPE = "_setplay._tcp."
         internal const val MAX_HTTP_BODY_BYTES = 256 * 1024
         private const val MAX_CONCURRENT_HTTP_CLIENTS = 8
         private const val PREFS_NAME = "setplay_tv_sync_prefs"
+        private const val KEY_LOCAL_DEVICE_ID = "sync_v2_local_device_id"
+        private const val KEY_LAST_ACKED_REVISIONS_BY_PEER = "sync_v2_last_acked_revisions_by_peer"
+        private const val DEFAULT_DELTA_PEER_ID = "default_peer"
         private const val KEY_PERSISTENT_TV_PIN = "persistent_tv_host_pin"
         private const val KEY_LAST_TV_IP = "last_tv_ip"
         private const val KEY_LAST_TV_PORT = "last_tv_port"

@@ -49,9 +49,12 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -67,11 +70,15 @@ import com.example.ui.theme.LiveRed
 import com.example.ui.theme.MetalCharcoal
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.PaleGold
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.tvFocusableControl
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.EditionResolver
 import com.example.util.SecurityManager
+import com.example.util.SetPlayEdition
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.json.JSONArray
@@ -85,6 +92,7 @@ fun ParentalControlsScreen(
     val parentalSettings by viewModel.repository.parentalSettings.collectAsStateWithLifecycle(null)
     val isSessionUnlocked by viewModel.isParentalUnlockedThisSession.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val isTvEdition = EditionResolver.resolveEdition(LocalContext.current) == SetPlayEdition.TV
 
     val isGateLocked = parentalSettings?.isEnabled == true && !isSessionUnlocked
 
@@ -417,28 +425,40 @@ fun ParentalControlsScreen(
                     Text(
                         "Enter your 4-digit Parental PIN to unlock settings and manage locked categories (Default: 0000):",
                         color = Champagne,
-                        fontSize = 13.sp
+                        fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 13.sp
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) pinInput = it },
-                        placeholder = { Text("4 Digits", color = Champagne.copy(alpha = 0.6f)) },
-                        singleLine = true,
-                        isError = pinError != null,
-                        supportingText = pinError?.let { { Text(it, color = LiveRed) } },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AmberGold,
-                            unfocusedBorderColor = Champagne.copy(alpha = 0.4f),
-                            focusedContainerColor = DarkGraphite,
-                            unfocusedContainerColor = DarkGraphite,
-                            focusedTextColor = PaleGold,
-                            unfocusedTextColor = PaleGold
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pin_input_field")
-                    )
+                    if (isTvEdition) {
+                        TvNumericPinPad(
+                            pin = pinInput,
+                            onPinChange = { updated ->
+                                pinInput = updated
+                                pinError = null
+                            },
+                            errorMessage = pinError,
+                            accentColor = AmberGold
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) pinInput = it },
+                            placeholder = { Text("4 Digits", color = Champagne.copy(alpha = 0.6f)) },
+                            singleLine = true,
+                            isError = pinError != null,
+                            supportingText = pinError?.let { { Text(it, color = LiveRed) } },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AmberGold,
+                                unfocusedBorderColor = Champagne.copy(alpha = 0.4f),
+                                focusedContainerColor = DarkGraphite,
+                                unfocusedContainerColor = DarkGraphite,
+                                focusedTextColor = PaleGold,
+                                unfocusedTextColor = PaleGold
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pin_input_field")
+                        )
+                    }
                 }
             },
             confirmButton = {
@@ -495,20 +515,28 @@ fun ParentalControlsScreen(
             onDismissRequest = { showChangePinDialog = false },
             title = { Text("Set New 4-Digit PIN", color = TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
-                OutlinedTextField(
-                    value = newPin,
-                    onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) newPin = it },
-                    placeholder = { Text("4 Digits (e.g. 1234)") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = NeonCyan,
-                        unfocusedBorderColor = Color(0xFF26324A),
-                        focusedContainerColor = CinemaSurfaceElevated,
-                        unfocusedContainerColor = CinemaSurfaceElevated,
-                        focusedTextColor = TextPrimary,
-                        unfocusedTextColor = TextPrimary
+                if (isTvEdition) {
+                    TvNumericPinPad(
+                        pin = newPin,
+                        onPinChange = { newPin = it },
+                        accentColor = NeonCyan
                     )
-                )
+                } else {
+                    OutlinedTextField(
+                        value = newPin,
+                        onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) newPin = it },
+                        placeholder = { Text("4 Digits (e.g. 1234)") },
+                        singleLine = true,
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = NeonCyan,
+                            unfocusedBorderColor = Color(0xFF26324A),
+                            focusedContainerColor = CinemaSurfaceElevated,
+                            unfocusedContainerColor = CinemaSurfaceElevated,
+                            focusedTextColor = TextPrimary,
+                            unfocusedTextColor = TextPrimary
+                        )
+                    )
+                }
             },
             confirmButton = {
                 Button(
@@ -532,5 +560,156 @@ fun ParentalControlsScreen(
             },
             containerColor = CinemaSurface
         )
+    }
+}
+
+/**
+ * Reusable D-Pad-native 3x4 Numeric PIN Keypad for Android TV (ADR-008).
+ * Lets TV users enter 4-digit parental PINs with 4 D-pad clicks without opening the full IME keyboard.
+ */
+@Composable
+fun TvNumericPinPad(
+    pin: String,
+    onPinChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    maxLength: Int = 4,
+    errorMessage: String? = null,
+    accentColor: Color = AmberGold,
+    onPinComplete: ((String) -> Unit)? = null
+) {
+    val rows = remember {
+        listOf(
+            listOf("1", "2", "3"),
+            listOf("4", "5", "6"),
+            listOf("7", "8", "9"),
+            listOf("CLEAR", "0", "BACK")
+        )
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("tv_numeric_pin_pad"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 4-Slot PIN Indicator Dots
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .padding(vertical = 4.dp)
+                .testTag("tv_pin_indicator_row")
+        ) {
+            repeat(maxLength) { idx ->
+                val filled = idx < pin.length
+                Surface(
+                    color = if (filled) accentColor.copy(alpha = 0.22f) else DarkGraphite,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        width = if (filled) 1.5.dp else 1.dp,
+                        color = when {
+                            errorMessage != null -> LiveRed
+                            filled -> accentColor
+                            else -> Champagne.copy(alpha = 0.35f)
+                        }
+                    ),
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Text(
+                            text = if (filled) "●" else "•",
+                            color = if (filled) accentColor else TextMuted.copy(alpha = 0.45f),
+                            fontSize = if (filled) 20.sp else 16.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+            }
+        }
+
+        if (!errorMessage.isNullOrBlank()) {
+            Text(
+                text = errorMessage,
+                color = LiveRed,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = FontWeight.SemiBold,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.testTag("tv_pin_error_text")
+            )
+        }
+
+        // 3x4 D-Pad Keypad Grid
+        rows.forEach { rowKeys ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowKeys.forEach { key ->
+                    val isClear = key == "CLEAR"
+                    val isBack = key == "BACK"
+                    val displayLabel = when {
+                        isClear -> "Clear"
+                        isBack -> "⌫"
+                        else -> key
+                    }
+                    val tagSuffix = when {
+                        isClear -> "clear"
+                        isBack -> "backspace"
+                        else -> key
+                    }
+                    val keyShape = RoundedCornerShape(10.dp)
+
+                    Surface(
+                        color = if (isClear || isBack) CinemaSurfaceElevated else DarkGraphite,
+                        shape = keyShape,
+                        border = BorderStroke(1.dp, Champagne.copy(alpha = 0.22f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .clip(keyShape)
+                            .tvFocusableControl(
+                                accentColor = accentColor,
+                                shape = keyShape,
+                                focusedScale = 1.05f,
+                                onClick = {
+                                    when {
+                                        isClear -> onPinChange("")
+                                        isBack -> {
+                                            if (pin.isNotEmpty()) {
+                                                onPinChange(pin.dropLast(1))
+                                            }
+                                        }
+                                        else -> {
+                                            if (pin.length < maxLength) {
+                                                val updated = pin + key
+                                                onPinChange(updated)
+                                                if (updated.length == maxLength) {
+                                                    onPinComplete?.invoke(updated)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                            .testTag("tv_pin_key_$tagSuffix")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Text(
+                                text = displayLabel,
+                                color = if (isClear || isBack) Champagne else PaleGold,
+                                fontSize = if (isClear) TV_MIN_BODY_SP.sp else 18.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

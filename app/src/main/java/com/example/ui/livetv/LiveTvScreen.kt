@@ -1,6 +1,10 @@
 package com.example.ui.livetv
 
+import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -10,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -30,6 +36,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -54,6 +61,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -63,18 +71,29 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -88,6 +107,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.vod.formatSyncStatsSubtitle
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CatchupGreen
@@ -95,16 +115,24 @@ import com.example.ui.theme.Champagne
 import com.example.ui.theme.DarkGraphite
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.PaleGold
+import com.example.ui.theme.TV_MIN_BADGE_SP
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TvBroadcastScarlet
 import com.example.ui.theme.TvCrimsonRose
 import com.example.ui.theme.TvDeepMaroon
+import com.example.ui.theme.TvDpadThrottle
 import com.example.ui.theme.TvMidnightSlate
 import com.example.ui.theme.TvPlumMagenta
 import com.example.ui.theme.TvTwilightIndigo
 import com.example.ui.theme.calculateLiveTvGridColumns
 import com.example.ui.theme.luxuryFocusableCard
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusablePill
+import com.example.util.EditionResolver
+import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @Composable
 fun LiveTvScreen(
@@ -113,7 +141,8 @@ fun LiveTvScreen(
     onChannelClick: (StreamEntity) -> Unit,
     isParentalUnlocked: Boolean = false,
     onRequestUnlockCategory: ((CategoryWithCount, () -> Unit) -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
     if (activePlaylist == null) {
         Box(
@@ -154,6 +183,8 @@ fun LiveTvScreen(
 
     val categories by viewModel.categories.collectAsStateWithLifecycle()
     val selectedCategory by viewModel.selectedCategory.collectAsStateWithLifecycle()
+    val activeQuickBucket by viewModel.activeQuickBucket.collectAsStateWithLifecycle()
+    val focusedChannelId by viewModel.focusedChannelId.collectAsStateWithLifecycle()
     val categorySearchQuery by viewModel.categorySearchQuery.collectAsStateWithLifecycle()
     val channelFilterQuery by viewModel.channelFilterQuery.collectAsStateWithLifecycle()
     val channels by viewModel.channels.collectAsStateWithLifecycle()
@@ -161,7 +192,27 @@ fun LiveTvScreen(
     val isRefreshing by viewModel.isRefreshing.collectAsStateWithLifecycle()
     val liveSyncTelemetry by viewModel.liveSyncTelemetry.collectAsStateWithLifecycle()
 
-    // Intercept system back button when viewing a category's channels to return to the Category Directory
+    if (activeEdition == SetPlayEdition.TV) {
+        TvLiveThreePaneLayout(
+            viewModel = viewModel,
+            activePlaylist = activePlaylist,
+            categories = categories,
+            selectedCategory = selectedCategory,
+            activeQuickBucket = activeQuickBucket,
+            focusedChannelId = focusedChannelId,
+            channels = channels,
+            currentLimit = currentLimit,
+            isRefreshing = isRefreshing,
+            liveSyncTelemetry = liveSyncTelemetry,
+            isParentalUnlocked = isParentalUnlocked,
+            onRequestUnlockCategory = onRequestUnlockCategory,
+            onChannelClick = onChannelClick,
+            modifier = modifier
+        )
+        return
+    }
+
+    // Intercept system back button when viewing a category's channels to return to the Category Directory (Phone edition)
     BackHandler(enabled = selectedCategory != null) {
         viewModel.selectCategory(null)
     }
@@ -1371,3 +1422,1128 @@ private fun LiveSignalPulseDot(
     )
 }
 
+/**
+ * 10-Foot Android TV 3-Pane Split Live TV Layout (ADR-005 / ADR-006 / ADR-008):
+ * - Pane 1 (Left, 240dp): Pinned Favorites & Recently Watched + All Channels + IPTV Categories
+ * - Pane 2 (Center, weight 1f): Virtualized Channel EPG List with OK watch & Hold-OK context drawer
+ * - Pane 3 (Right, 300dp): Live Channel Info Preview with logo, StreamMetadataParser badges & remote hints
+ * - Hardware remote shortcuts: 0-9 numeric direct channel jump (1.6s HUD) & CH+/CH- stepping
+ */
+@Composable
+fun TvLiveThreePaneLayout(
+    viewModel: LiveTvViewModel,
+    activePlaylist: PlaylistEntity,
+    categories: List<CategoryWithCount>,
+    selectedCategory: CategoryWithCount?,
+    activeQuickBucket: LiveTvQuickBucket,
+    focusedChannelId: Long?,
+    channels: List<StreamEntity>,
+    currentLimit: Int,
+    isRefreshing: Boolean,
+    liveSyncTelemetry: SyncTelemetry,
+    isParentalUnlocked: Boolean,
+    onRequestUnlockCategory: ((CategoryWithCount, () -> Unit) -> Unit)?,
+    onChannelClick: (StreamEntity) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val channelListState = rememberLazyListState()
+    val categoryListState = rememberLazyListState()
+    val channelRowFocusRequesters = remember { mutableMapOf<Long, FocusRequester>() }
+    val channelStepThrottle = remember { TvDpadThrottle(minIntervalMs = 120L) }
+
+    var numericJumpDigits by remember { mutableStateOf("") }
+    var contextDrawerChannelId by remember { mutableStateOf<Long?>(null) }
+    var contextDrawerFallbackChannel by remember { mutableStateOf<StreamEntity?>(null) }
+
+    val allChannelsCategory = remember(activePlaylist.channelCount) {
+        CategoryWithCount(
+            categoryId = LiveTvViewModel.ALL_CHANNELS_CATEGORY_ID,
+            categoryName = "All Live Channels",
+            type = "LIVE",
+            isLocked = false,
+            streamCount = activePlaylist.channelCount
+        )
+    }
+
+    // Ensure TV users land directly on live channels instead of an empty Pane 2
+    LaunchedEffect(activePlaylist.id, categories, selectedCategory, activeQuickBucket) {
+        if (activeQuickBucket == LiveTvQuickBucket.CATEGORY && selectedCategory == null) {
+            val firstUnlocked = categories.firstOrNull { !it.isLocked || isParentalUnlocked }
+            if (firstUnlocked != null) {
+                viewModel.selectCategory(firstUnlocked)
+            } else {
+                viewModel.selectCategory(allChannelsCategory)
+            }
+        }
+    }
+
+    // Auto-clear numeric channel jump HUD pill after 1.6s of inactivity
+    LaunchedEffect(numericJumpDigits) {
+        if (numericJumpDigits.isNotEmpty()) {
+            delay(1_600L)
+            numericJumpDigits = ""
+        }
+    }
+
+    // Keep Pane 3 live preview synchronized whenever channel list changes
+    LaunchedEffect(channels, focusedChannelId) {
+        if (channels.isNotEmpty() && channels.none { it.streamId == focusedChannelId }) {
+            viewModel.updateFocusedChannel(channels.first().streamId)
+        }
+    }
+
+    val shouldLoadMore by remember(channels.size, currentLimit) {
+        derivedStateOf {
+            val lastVisible = channelListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            channels.size >= currentLimit && lastVisible >= (channels.size - 24).coerceAtLeast(0)
+        }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) {
+            viewModel.loadNextPage()
+        }
+    }
+
+    val focusedChannel = remember(channels, focusedChannelId) {
+        channels.firstOrNull { it.streamId == focusedChannelId } ?: channels.firstOrNull()
+    }
+
+    val activeDrawerChannel = remember(contextDrawerChannelId, channels, contextDrawerFallbackChannel) {
+        val targetId = contextDrawerChannelId
+        if (targetId == null) {
+            null
+        } else {
+            channels.firstOrNull { it.streamId == targetId } ?: contextDrawerFallbackChannel
+        }
+    }
+
+    val activeCategoryLabel = remember(activeQuickBucket, selectedCategory) {
+        when (activeQuickBucket) {
+            LiveTvQuickBucket.FAVORITES -> "Favorites"
+            LiveTvQuickBucket.RECENTLY_WATCHED -> "Recently Watched"
+            LiveTvQuickBucket.CATEGORY -> {
+                val cat = selectedCategory
+                if (cat == null || cat.categoryId == LiveTvViewModel.ALL_CHANNELS_CATEGORY_ID) {
+                    "All Live Channels"
+                } else {
+                    StreamMetadataParser.cleanDisplayTitle(cat.categoryName)
+                }
+            }
+        }
+    }
+
+    fun jumpFocusToChannelIndex(targetIndex: Int) {
+        if (targetIndex !in channels.indices) return
+        val targetChannel = channels[targetIndex]
+        viewModel.updateFocusedChannel(targetChannel.streamId)
+        scope.launch {
+            channelListState.animateScrollToItem(targetIndex)
+            runCatching {
+                channelRowFocusRequesters[targetChannel.streamId]?.requestFocus()
+            }
+        }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        TvMidnightSlate,
+                        TvTwilightIndigo.copy(alpha = 0.78f),
+                        Color(0xFF0A0F1A)
+                    )
+                )
+            )
+            .onPreviewKeyEvent { keyEvent ->
+                if (activeDrawerChannel != null || keyEvent.type != KeyEventType.KeyDown) {
+                    false
+                } else {
+                    val nativeCode = keyEvent.nativeKeyEvent.keyCode
+                    val digitChar = extractTvRemoteDigitChar(nativeCode)
+                    when {
+                        digitChar != null -> {
+                            val nextDigits = (numericJumpDigits + digitChar).take(4)
+                            numericJumpDigits = nextDigits
+                            val targetIdx = resolveDirectChannelNumberJump(nextDigits, channels)
+                            if (targetIdx != null) {
+                                jumpFocusToChannelIndex(targetIdx)
+                            }
+                            true
+                        }
+                        nativeCode == KeyEvent.KEYCODE_CHANNEL_UP -> {
+                            if (channels.isNotEmpty() && channelStepThrottle.shouldAccept(nativeCode)) {
+                                val currentIdx = channels.indexOfFirst { it.streamId == focusedChannel?.streamId }
+                                    .coerceAtLeast(0)
+                                val prevIdx = (currentIdx - 1).coerceAtLeast(0)
+                                jumpFocusToChannelIndex(prevIdx)
+                            }
+                            true
+                        }
+                        nativeCode == KeyEvent.KEYCODE_CHANNEL_DOWN -> {
+                            if (channels.isNotEmpty() && channelStepThrottle.shouldAccept(nativeCode)) {
+                                val currentIdx = channels.indexOfFirst { it.streamId == focusedChannel?.streamId }
+                                    .coerceAtLeast(0)
+                                val nextIdx = (currentIdx + 1).coerceAtMost(channels.lastIndex)
+                                jumpFocusToChannelIndex(nextIdx)
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+            }
+            .testTag("tv_live_three_pane")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("live_tv_screen")
+        ) {
+            // =========================================================================
+            // PANE 1 (LEFT, 240.dp): PINNED BUCKETS + IPTV CATEGORIES
+            // =========================================================================
+            Column(
+                modifier = Modifier
+                    .width(240.dp)
+                    .fillMaxHeight()
+                    .background(Color(0xE80B1220))
+                    .padding(horizontal = 12.dp, vertical = 14.dp)
+                    .focusGroup()
+                    .testTag("tv_live_pane_categories")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                ) {
+                    LiveSignalPulseDot(color = TvBroadcastScarlet, size = 8.dp)
+                    Text(
+                        text = "LIVE BOUQUETS",
+                        color = PaleGold,
+                        fontSize = TV_MIN_BODY_SP.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                LazyColumn(
+                    state = categoryListState,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .testTag("live_categories_directory")
+                ) {
+                    // Pinned Quick Buckets
+                    item(key = "__tv_bucket_favorites__") {
+                        TvLiveCategoryRailItem(
+                            label = "Favorites",
+                            countLabel = null,
+                            isActive = activeQuickBucket == LiveTvQuickBucket.FAVORITES,
+                            isLocked = false,
+                            leadingIcon = Icons.Default.Star,
+                            accentTint = AmberGold,
+                            onFocused = {
+                                if (activeQuickBucket != LiveTvQuickBucket.FAVORITES) {
+                                    viewModel.selectQuickBucket(LiveTvQuickBucket.FAVORITES)
+                                }
+                            },
+                            onClick = {
+                                viewModel.selectQuickBucket(LiveTvQuickBucket.FAVORITES)
+                            },
+                            modifier = Modifier.testTag("tv_live_bucket_favorites")
+                        )
+                    }
+
+                    item(key = "__tv_bucket_recent__") {
+                        TvLiveCategoryRailItem(
+                            label = "Recently Watched",
+                            countLabel = null,
+                            isActive = activeQuickBucket == LiveTvQuickBucket.RECENTLY_WATCHED,
+                            isLocked = false,
+                            leadingIcon = Icons.Default.History,
+                            accentTint = CatchupGreen,
+                            onFocused = {
+                                if (activeQuickBucket != LiveTvQuickBucket.RECENTLY_WATCHED) {
+                                    viewModel.selectQuickBucket(LiveTvQuickBucket.RECENTLY_WATCHED)
+                                }
+                            },
+                            onClick = {
+                                viewModel.selectQuickBucket(LiveTvQuickBucket.RECENTLY_WATCHED)
+                            },
+                            modifier = Modifier.testTag("tv_live_bucket_recent")
+                        )
+                    }
+
+                    item(key = "__tv_bucket_all__") {
+                        val isAllActive = activeQuickBucket == LiveTvQuickBucket.CATEGORY &&
+                            selectedCategory?.categoryId == LiveTvViewModel.ALL_CHANNELS_CATEGORY_ID
+                        TvLiveCategoryRailItem(
+                            label = "All Channels",
+                            countLabel = if (activePlaylist.channelCount > 0) "%,d".format(activePlaylist.channelCount) else null,
+                            isActive = isAllActive,
+                            isLocked = false,
+                            leadingIcon = Icons.Default.LiveTv,
+                            accentTint = TvCrimsonRose,
+                            onFocused = {
+                                if (!isAllActive) {
+                                    viewModel.selectCategory(allChannelsCategory)
+                                }
+                            },
+                            onClick = {
+                                viewModel.selectCategory(allChannelsCategory)
+                            },
+                            modifier = Modifier.testTag("tv_live_bucket_all")
+                        )
+                    }
+
+                    item(key = "__tv_bucket_divider__") {
+                        HorizontalDivider(
+                            color = Color.White.copy(alpha = 0.12f),
+                            modifier = Modifier.padding(vertical = 6.dp)
+                        )
+                    }
+
+                    items(categories, key = { it.categoryId }) { category ->
+                        val isSelectedCat = activeQuickBucket == LiveTvQuickBucket.CATEGORY &&
+                            selectedCategory?.categoryId == category.categoryId
+                        val cleanCatTitle = remember(category.categoryName) {
+                            StreamMetadataParser.cleanDisplayTitle(category.categoryName)
+                        }
+                        TvLiveCategoryRailItem(
+                            label = cleanCatTitle,
+                            countLabel = if (category.streamCount > 0) "%,d".format(category.streamCount) else null,
+                            isActive = isSelectedCat,
+                            isLocked = category.isLocked && !isParentalUnlocked,
+                            leadingIcon = Icons.Default.Sensors,
+                            accentTint = TvBroadcastScarlet,
+                            onFocused = {
+                                if (!category.isLocked || isParentalUnlocked) {
+                                    if (!isSelectedCat) {
+                                        viewModel.selectCategory(category)
+                                    }
+                                }
+                            },
+                            onClick = {
+                                if (category.isLocked && !isParentalUnlocked) {
+                                    onRequestUnlockCategory?.invoke(category) {
+                                        viewModel.selectCategory(category)
+                                    }
+                                } else {
+                                    viewModel.selectCategory(category)
+                                }
+                            },
+                            modifier = Modifier.testTag("category_card_${category.categoryId}")
+                        )
+                    }
+                }
+            }
+
+            VerticalDivider(color = Color.White.copy(alpha = 0.10f))
+
+            // =========================================================================
+            // PANE 2 (CENTER, weight 1f): VIRTUALIZED CHANNEL EPG LIST
+            // =========================================================================
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .focusGroup()
+                    .testTag("tv_live_pane_channels")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = activeCategoryLabel,
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "%,d channels loaded".format(channels.size),
+                            color = Champagne.copy(alpha = 0.80f),
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+
+                    Surface(
+                        color = TvBroadcastScarlet.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, TvCrimsonRose.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                focusedScale = 1.04f,
+                                onClick = { viewModel.refreshLiveTv(activePlaylist) }
+                            )
+                            .testTag("section_refresh_button")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        ) {
+                            if (isRefreshing) {
+                                CircularProgressIndicator(
+                                    color = AmberGold,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Refresh Live TV",
+                                    tint = PaleGold,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            Text(
+                                text = if (isRefreshing) "Syncing…" else "Refresh",
+                                color = Color.White,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                LiveTvSyncStatusBanner(
+                    telemetry = liveSyncTelemetry,
+                    onRefresh = { viewModel.refreshLiveTv(activePlaylist, force = true) },
+                    onDismissPendingUpdate = { viewModel.dismissPendingUpdate(activePlaylist) }
+                )
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                if (channels.isEmpty()) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .padding(24.dp)
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.LiveTv,
+                                contentDescription = null,
+                                tint = TvCrimsonRose,
+                                modifier = Modifier.size(54.dp)
+                            )
+                            Text(
+                                text = when (activeQuickBucket) {
+                                    LiveTvQuickBucket.FAVORITES -> "No Favorite Live Channels Yet"
+                                    LiveTvQuickBucket.RECENTLY_WATCHED -> "No Recently Watched Channels Yet"
+                                    LiveTvQuickBucket.CATEGORY -> "No Channels Found in $activeCategoryLabel"
+                                },
+                                color = PaleGold,
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Select another bouquet on the left or show all live channels.",
+                                color = Champagne.copy(alpha = 0.85f),
+                                fontSize = TV_MIN_BODY_SP.sp
+                            )
+                            Surface(
+                                color = TvBroadcastScarlet,
+                                shape = RoundedCornerShape(14.dp),
+                                border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.65f)),
+                                modifier = Modifier
+                                    .tvFocusableAction(
+                                        accentColor = AmberGold,
+                                        shape = RoundedCornerShape(14.dp),
+                                        focusedScale = 1.05f,
+                                        onClick = {
+                                            viewModel.selectCategory(allChannelsCategory)
+                                            viewModel.refreshLiveTv(activePlaylist)
+                                        }
+                                    )
+                                    .testTag("tv_live_empty_refresh_cta")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "Refresh or Show All",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Refresh / Show All",
+                                        color = Color.White,
+                                        fontSize = TV_MIN_BODY_SP.sp,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    LazyColumn(
+                        state = channelListState,
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        contentPadding = PaddingValues(bottom = 20.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("live_channels_list")
+                    ) {
+                        itemsIndexed(
+                            items = channels,
+                            key = { _, channel -> channel.streamId }
+                        ) { index, channel ->
+                            val rowRequester = channelRowFocusRequesters.getOrPut(channel.streamId) {
+                                FocusRequester()
+                            }
+                            TvLiveChannelListRow(
+                                channelNumber = index + 1,
+                                channel = channel,
+                                isSelected = focusedChannel?.streamId == channel.streamId,
+                                focusRequester = rowRequester,
+                                onFocused = {
+                                    viewModel.updateFocusedChannel(channel.streamId)
+                                },
+                                onClick = {
+                                    viewModel.updateFocusedChannel(channel.streamId)
+                                    onChannelClick(channel)
+                                },
+                                onLongPress = {
+                                    viewModel.updateFocusedChannel(channel.streamId)
+                                    contextDrawerFallbackChannel = channel
+                                    contextDrawerChannelId = channel.streamId
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+
+            VerticalDivider(color = Color.White.copy(alpha = 0.10f))
+
+            // =========================================================================
+            // PANE 3 (RIGHT, 300.dp): LIVE CHANNEL INFO PREVIEW
+            // =========================================================================
+            TvLiveChannelInfoPreviewPane(
+                channel = focusedChannel,
+                channelNumber = focusedChannel?.let { fc ->
+                    val idx = channels.indexOfFirst { it.streamId == fc.streamId }
+                    if (idx >= 0) idx + 1 else null
+                },
+                activeCategoryLabel = activeCategoryLabel,
+                modifier = Modifier
+                    .width(300.dp)
+                    .fillMaxHeight()
+                    .testTag("tv_live_pane_preview")
+            )
+        }
+
+        // Direct 0-9 Numeric Channel Jump Floating HUD Pill (auto-clears after 1.6s)
+        AnimatedVisibility(
+            visible = numericJumpDigits.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 20.dp, end = 24.dp)
+        ) {
+            Surface(
+                color = Color(0xF50B131E),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.8.dp, AmberGold),
+                shadowElevation = 18.dp,
+                modifier = Modifier.testTag("tv_channel_number_hud")
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LiveTv,
+                        contentDescription = null,
+                        tint = AmberGold,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "CH $numericJumpDigits",
+                        color = PaleGold,
+                        fontSize = 22.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 1.sp
+                    )
+                }
+            }
+        }
+
+        // Long-Press OK Context Drawer (TvRightSideDrawer from T-006)
+        TvRightSideDrawer(
+            visible = activeDrawerChannel != null,
+            title = activeDrawerChannel?.let { StreamMetadataParser.cleanDisplayTitle(it.name) }
+                ?: "Channel Options",
+            subtitle = activeCategoryLabel,
+            onDismiss = {
+                val restoreId = contextDrawerChannelId
+                contextDrawerChannelId = null
+                contextDrawerFallbackChannel = null
+                if (restoreId != null) {
+                    runCatching { channelRowFocusRequesters[restoreId]?.requestFocus() }
+                }
+            }
+        ) {
+            val targetChannel = activeDrawerChannel
+            if (targetChannel != null) {
+                TvDrawerActionRow(
+                    icon = Icons.Default.PlayArrow,
+                    label = "Watch Now",
+                    accentColor = TvBroadcastScarlet,
+                    onClick = {
+                        contextDrawerChannelId = null
+                        contextDrawerFallbackChannel = null
+                        onChannelClick(targetChannel)
+                    },
+                    modifier = Modifier.testTag("tv_drawer_watch_now")
+                )
+
+                TvDrawerActionRow(
+                    icon = if (targetChannel.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
+                    label = if (targetChannel.isFavorite) "Remove Favorite" else "Add to Favorites",
+                    accentColor = AmberGold,
+                    onClick = {
+                        val toggled = targetChannel.copy(isFavorite = !targetChannel.isFavorite)
+                        contextDrawerFallbackChannel = toggled
+                        viewModel.toggleFavorite(targetChannel.id, targetChannel.isFavorite)
+                    },
+                    modifier = Modifier.testTag("tv_drawer_toggle_fav")
+                )
+
+                TvDrawerActionRow(
+                    icon = Icons.Default.Refresh,
+                    label = "Refresh Live TV",
+                    accentColor = CatchupGreen,
+                    onClick = {
+                        viewModel.refreshLiveTv(activePlaylist)
+                        val restoreId = contextDrawerChannelId
+                        contextDrawerChannelId = null
+                        contextDrawerFallbackChannel = null
+                        if (restoreId != null) {
+                            runCatching { channelRowFocusRequesters[restoreId]?.requestFocus() }
+                        }
+                    },
+                    modifier = Modifier.testTag("tv_drawer_refresh_live")
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvLiveCategoryRailItem(
+    label: String,
+    countLabel: String?,
+    isActive: Boolean,
+    isLocked: Boolean,
+    leadingIcon: androidx.compose.ui.graphics.vector.ImageVector,
+    accentTint: Color,
+    onFocused: () -> Unit,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = if (isActive) TvBroadcastScarlet.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.04f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            width = if (isActive) 1.5.dp else 0.8.dp,
+            color = if (isActive) AmberGold.copy(alpha = 0.78f) else Color.White.copy(alpha = 0.08f)
+        ),
+        modifier = modifier
+            .fillMaxWidth()
+            .onFocusChanged { focusState ->
+                if (focusState.isFocused) {
+                    onFocused()
+                }
+            }
+            .tvFocusableAction(
+                accentColor = AmberGold,
+                shape = RoundedCornerShape(12.dp),
+                focusedScale = 1.03f,
+                onClick = onClick
+            )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 12.dp)
+        ) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = if (isActive) AmberGold else accentTint,
+                modifier = Modifier.size(18.dp)
+            )
+            Text(
+                text = label,
+                color = if (isActive) Color.White else Champagne,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = if (isActive) FontWeight.ExtraBold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            if (isLocked) {
+                Icon(
+                    imageVector = Icons.Default.Lock,
+                    contentDescription = "Locked Category",
+                    tint = LiveRed,
+                    modifier = Modifier.size(15.dp)
+                )
+            } else if (!countLabel.isNullOrBlank()) {
+                Text(
+                    text = countLabel,
+                    color = PaleGold.copy(alpha = 0.85f),
+                    fontSize = TV_MIN_BADGE_SP.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvLiveChannelListRow(
+    channelNumber: Int,
+    channel: StreamEntity,
+    isSelected: Boolean,
+    focusRequester: FocusRequester,
+    onFocused: () -> Unit,
+    onClick: () -> Unit,
+    onLongPress: () -> Unit
+) {
+    val cleanTitle = remember(channel.name) { StreamMetadataParser.cleanDisplayTitle(channel.name) }
+    val qualityBadge = remember(channel.name) { StreamMetadataParser.extractQualityBadge(channel.name) }
+    val regionBadge = remember(channel.name) { StreamMetadataParser.extractRegionOrLangBadge(channel.name) }
+
+    Surface(
+        color = if (isSelected) TvTwilightIndigo else Color(0xCC11192A),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            width = if (isSelected) 1.5.dp else 0.8.dp,
+            color = if (isSelected) TvBroadcastScarlet.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.08f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .focusRequester(focusRequester)
+            .onFocusChanged { focusState ->
+                if (focusState.isFocused) {
+                    onFocused()
+                }
+            }
+            .tvFocusableAction(
+                accentColor = AmberGold,
+                shape = RoundedCornerShape(14.dp),
+                focusedScale = 1.02f,
+                onClick = onClick,
+                onLongPress = onLongPress
+            )
+            .testTag("tv_channel_row_${channel.streamId}")
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            // 1-Based Channel Number
+            Text(
+                text = String.format(java.util.Locale.US, "%03d", channelNumber),
+                color = if (isSelected) AmberGold else Champagne.copy(alpha = 0.70f),
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = FontWeight.ExtraBold,
+                modifier = Modifier.width(38.dp)
+            )
+
+            // Compact Channel Logo
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF0A0D18))
+                    .border(0.8.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(10.dp))
+            ) {
+                if (channel.streamIcon.isNotBlank()) {
+                    AsyncImage(
+                        model = channel.streamIcon,
+                        contentDescription = cleanTitle,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(4.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Default.Tv,
+                        contentDescription = null,
+                        tint = TvCrimsonRose,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+
+            // Channel Title & Authentic Metadata Badges (>= 14sp title, >= 12sp badges)
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = cleanTitle,
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (regionBadge != null) {
+                        Text(
+                            text = regionBadge,
+                            color = TvCrimsonRose,
+                            fontSize = TV_MIN_BADGE_SP.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    if (qualityBadge != null) {
+                        Text(
+                            text = qualityBadge,
+                            color = if (qualityBadge == "4K UHD") AmberGold else PaleGold,
+                            fontSize = TV_MIN_BADGE_SP.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    if (channel.tvArchive == 1) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.History,
+                                contentDescription = "Archive Catchup Available",
+                                tint = CatchupGreen,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (channel.tvArchiveDuration > 0) "${channel.tvArchiveDuration}d Catchup" else "Catchup",
+                                color = CatchupGreen,
+                                fontSize = TV_MIN_BADGE_SP.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (channel.isFavorite) {
+                Icon(
+                    imageVector = Icons.Default.Star,
+                    contentDescription = "Favorite Channel",
+                    tint = AmberGold,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvLiveChannelInfoPreviewPane(
+    channel: StreamEntity?,
+    channelNumber: Int?,
+    activeCategoryLabel: String,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        verticalArrangement = Arrangement.SpaceBetween,
+        modifier = modifier
+            .background(Color(0xEB0A111D))
+            .padding(horizontal = 20.dp, vertical = 18.dp)
+    ) {
+        if (channel == null) {
+            Column(
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Tv,
+                    contentDescription = null,
+                    tint = TvCrimsonRose.copy(alpha = 0.7f),
+                    modifier = Modifier.size(48.dp)
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Text(
+                    text = "Select a Channel",
+                    color = PaleGold,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Focus any live channel to preview broadcast quality and catchup metadata.",
+                    color = Champagne.copy(alpha = 0.80f),
+                    fontSize = TV_MIN_BODY_SP.sp
+                )
+            }
+        } else {
+            val cleanTitle = remember(channel.name) { StreamMetadataParser.cleanDisplayTitle(channel.name) }
+            val qualityBadge = remember(channel.name) { StreamMetadataParser.extractQualityBadge(channel.name) }
+            val regionBadge = remember(channel.name) { StreamMetadataParser.extractRegionOrLangBadge(channel.name) }
+            val codecBadge = remember(channel.name) { extractAuthenticCodecBadge(channel.name) }
+
+            Column(
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                // Hero Logo Box
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(124.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    TvBroadcastScarlet.copy(alpha = 0.22f),
+                                    Color(0xFF0A0D18)
+                                )
+                            )
+                        )
+                        .border(1.dp, AmberGold.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                ) {
+                    if (channel.streamIcon.isNotBlank()) {
+                        AsyncImage(
+                            model = channel.streamIcon,
+                            contentDescription = cleanTitle,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(14.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.Tv,
+                            contentDescription = null,
+                            tint = TvCrimsonRose,
+                            modifier = Modifier.size(48.dp)
+                        )
+                    }
+                }
+
+                if (channelNumber != null) {
+                    Text(
+                        text = "CHANNEL #$channelNumber",
+                        color = AmberGold,
+                        fontSize = TV_MIN_BADGE_SP.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = 0.8.sp
+                    )
+                }
+
+                Text(
+                    text = cleanTitle,
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                Text(
+                    text = activeCategoryLabel,
+                    color = Champagne.copy(alpha = 0.85f),
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+
+                // Authentic Metadata Badges Row (>= 12sp)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (qualityBadge != null) {
+                        TvPreviewMetaBadge(
+                            text = qualityBadge,
+                            tint = if (qualityBadge == "4K UHD") AmberGold else PaleGold
+                        )
+                    }
+                    if (codecBadge != null) {
+                        TvPreviewMetaBadge(
+                            text = codecBadge,
+                            tint = Champagne
+                        )
+                    }
+                    if (regionBadge != null) {
+                        TvPreviewMetaBadge(
+                            text = regionBadge,
+                            tint = TvCrimsonRose
+                        )
+                    }
+                }
+
+                // Archive & Favorite Badges
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (channel.tvArchive == 1) {
+                        TvPreviewMetaBadge(
+                            text = if (channel.tvArchiveDuration > 0) "${channel.tvArchiveDuration}d Archive" else "Archive",
+                            tint = CatchupGreen
+                        )
+                    }
+                    if (channel.isFavorite) {
+                        TvPreviewMetaBadge(
+                            text = "★ Favorite",
+                            tint = AmberGold
+                        )
+                    }
+                }
+            }
+        }
+
+        // Compact 10-Foot Remote Hint Footer
+        Surface(
+            color = Color.White.copy(alpha = 0.06f),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.12f)),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text(
+                text = "OK: Watch  ·  Hold OK: Options  ·  0-9: Jump",
+                color = Champagne.copy(alpha = 0.90f),
+                fontSize = TV_MIN_BADGE_SP.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun TvPreviewMetaBadge(
+    text: String,
+    tint: Color
+) {
+    Surface(
+        color = tint.copy(alpha = 0.16f),
+        shape = RoundedCornerShape(8.dp),
+        border = BorderStroke(0.8.dp, tint.copy(alpha = 0.55f))
+    ) {
+        Text(
+            text = text,
+            color = tint,
+            fontSize = TV_MIN_BADGE_SP.sp,
+            fontWeight = FontWeight.ExtraBold,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+        )
+    }
+}
+
+@Composable
+private fun TvDrawerActionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    accentColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.06f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.42f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .tvFocusableAction(
+                accentColor = AmberGold,
+                shape = RoundedCornerShape(14.dp),
+                focusedScale = 1.03f,
+                onClick = onClick
+            )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = accentColor,
+                modifier = Modifier.size(22.dp)
+            )
+            Text(
+                text = label,
+                color = Color.White,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+private fun extractTvRemoteDigitChar(keyCode: Int): Char? = when (keyCode) {
+    KeyEvent.KEYCODE_0, KeyEvent.KEYCODE_NUMPAD_0 -> '0'
+    KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_NUMPAD_1 -> '1'
+    KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_NUMPAD_2 -> '2'
+    KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_NUMPAD_3 -> '3'
+    KeyEvent.KEYCODE_4, KeyEvent.KEYCODE_NUMPAD_4 -> '4'
+    KeyEvent.KEYCODE_5, KeyEvent.KEYCODE_NUMPAD_5 -> '5'
+    KeyEvent.KEYCODE_6, KeyEvent.KEYCODE_NUMPAD_6 -> '6'
+    KeyEvent.KEYCODE_7, KeyEvent.KEYCODE_NUMPAD_7 -> '7'
+    KeyEvent.KEYCODE_8, KeyEvent.KEYCODE_NUMPAD_8 -> '8'
+    KeyEvent.KEYCODE_9, KeyEvent.KEYCODE_NUMPAD_9 -> '9'
+    else -> null
+}
+
+private fun extractAuthenticCodecBadge(rawName: String): String? {
+    val upper = rawName.uppercase()
+    return when {
+        upper.contains("HEVC") || upper.contains("H265") || upper.contains("H.265") -> "HEVC"
+        upper.contains("H264") || upper.contains("H.264") -> "H.264"
+        upper.contains("60FPS") -> "60fps"
+        upper.contains("50FPS") -> "50fps"
+        else -> null
+    }
+}

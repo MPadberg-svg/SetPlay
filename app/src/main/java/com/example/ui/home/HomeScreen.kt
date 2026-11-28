@@ -170,6 +170,8 @@ import com.example.ui.theme.MenaBeinLavender
 import com.example.ui.theme.MenaBeinPurple
 import com.example.ui.theme.MenaSscDark
 import com.example.ui.theme.MenaSscTeal
+import com.example.ui.theme.TV_MIN_BADGE_SP
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TabularNumeralTextStyle
 import com.example.ui.theme.luxuryFocusableCard
 import com.example.ui.theme.tvFocusableControl
@@ -187,6 +189,12 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.Locale
 import kotlin.math.abs
+
+internal fun resolveKickoffTextSp(
+    isTv: Boolean,
+    phoneSp: Float,
+    isBadge: Boolean = false
+): Float = if (!isTv) phoneSp else maxOf(phoneSp, if (isBadge) TV_MIN_BADGE_SP else TV_MIN_BODY_SP)
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -1431,7 +1439,7 @@ private fun KickOffArenaHeaderCard(
                                 Text(
                                     text = "${activeTournamentCatalogItem.name} ($totalVisibleMatchesCount)",
                                     color = KickoffFloodlightWhite,
-                                    fontSize = if (isTv) 11.5.sp else 11.sp,
+                                    fontSize = resolveKickoffTextSp(isTv, 11f).sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -1441,7 +1449,7 @@ private fun KickOffArenaHeaderCard(
                                 Text(
                                     text = "★ My Teams ($favoriteTeamsCount)",
                                     color = KickoffTrophyGold,
-                                    fontSize = if (isTv) 11.5.sp else 11.sp,
+                                    fontSize = resolveKickoffTextSp(isTv, 11f).sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -1456,7 +1464,7 @@ private fun KickOffArenaHeaderCard(
                                 Text(
                                     text = "All Competitions ($totalVisibleMatchesCount)",
                                     color = KickoffFloodlightWhite,
-                                    fontSize = if (isTv) 11.5.sp else 11.sp,
+                                    fontSize = resolveKickoffTextSp(isTv, 11f).sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -1510,7 +1518,7 @@ private fun KickOffArenaHeaderCard(
                             Text(
                                 text = "$liveMatchesCount LIVE",
                                 color = KickoffFloodlightWhite,
-                                fontSize = if (isTv) 10.sp else 9.5.sp,
+                                fontSize = resolveKickoffTextSp(isTv, 9.5f, isBadge = true).sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 style = TabularNumeralTextStyle,
                                 maxLines = 1
@@ -1546,7 +1554,7 @@ private fun KickOffArenaHeaderCard(
                         Text(
                             text = if (sortByKickoffTime) "⏱ Time" else "≡ League",
                             color = if (sortByKickoffTime) KickoffFloodlightVolt else KickoffFloodlightWhite,
-                            fontSize = if (isTv) 9.5.sp else 9.sp,
+                            fontSize = resolveKickoffTextSp(isTv, 9f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 1
                         )
@@ -1577,7 +1585,7 @@ private fun KickOffArenaHeaderCard(
                         Text(
                             text = "${selectedCountryZone.flagEmoji} $utcBadge",
                             color = KickoffMistSilver,
-                            fontSize = if (isTv) 9.5.sp else 9.sp,
+                            fontSize = resolveKickoffTextSp(isTv, 9f, isBadge = true).sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1
                         )
@@ -1812,7 +1820,7 @@ internal fun InstantSevenDayDateStrip(
                     Text(
                         text = animatedLabel,
                         color = KickoffFloodlightWhite,
-                        fontSize = if (isTv) 13.5.sp else 12.5.sp,
+                        fontSize = resolveKickoffTextSp(isTv, 12.5f).sp,
                         fontWeight = FontWeight.ExtraBold,
                         style = TabularNumeralTextStyle,
                         maxLines = 1,
@@ -1830,7 +1838,7 @@ internal fun InstantSevenDayDateStrip(
                         Text(
                             text = "$activeDayMatchCount",
                             color = KickoffFloodlightVolt,
-                            fontSize = if (isTv) 10.5.sp else 9.5.sp,
+                            fontSize = resolveKickoffTextSp(isTv, 9.5f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
                             style = TabularNumeralTextStyle,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
@@ -4990,7 +4998,7 @@ private fun TvKickoffStadiumScreen(
                                         Text(
                                             text = firstMatch.tournamentName,
                                             color = KickoffFloodlightWhite,
-                                            fontSize = 15.sp,
+                                            fontSize = resolveKickoffTextSp(true, 15f).sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -4998,7 +5006,7 @@ private fun TvKickoffStadiumScreen(
                                         Text(
                                             text = regionSubtitle,
                                             color = compAccent,
-                                            fontSize = 10.sp,
+                                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
                                             fontWeight = FontWeight.Bold,
                                             letterSpacing = 0.8.sp,
                                             maxLines = 1
@@ -5012,7 +5020,7 @@ private fun TvKickoffStadiumScreen(
                                         Text(
                                             text = "${section.matches.size}",
                                             color = KickoffMistSilver,
-                                            fontSize = 10.sp,
+                                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             style = TabularNumeralTextStyle,
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
@@ -5063,7 +5071,7 @@ private fun TvKickoffStadiumScreen(
                             Text(
                                 text = "SetPlay ${BuildConfig.VERSION_NAME} • TV Edition",
                                 color = KickoffMistSilver.copy(alpha = 0.56f),
-                                fontSize = 11.sp,
+                                fontSize = resolveKickoffTextSp(true, 11f, isBadge = true).sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.4.sp,
                                 modifier = Modifier.testTag("tv_kickoff_version_footer")
@@ -5287,7 +5295,7 @@ internal fun TvWidescreenMatchGridCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(32.dp)
+                    .height(38.dp)
                     .background(KickoffPitchBlack.copy(alpha = 0.34f))
                     .padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -5306,15 +5314,15 @@ internal fun TvWidescreenMatchGridCard(
                         Text(
                             text = broadcasterIdentity.providerShortTag,
                             color = broadcasterIdentity.textColor,
-                            fontSize = 8.sp,
+                            fontSize = resolveKickoffTextSp(true, 8f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 4.5.dp, vertical = 1.dp)
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
                         )
                     }
                     Text(
                         text = cleanChannelSuffix,
                         color = KickoffMistSilver,
-                        fontSize = 10.5.sp,
+                        fontSize = resolveKickoffTextSp(true, 10.5f).sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -5329,10 +5337,10 @@ internal fun TvWidescreenMatchGridCard(
                             Text(
                                 text = "+${match.fallbackMenaChannels.size}",
                                 color = KickoffMistSilver,
-                                fontSize = 8.5.sp,
+                                fontSize = resolveKickoffTextSp(true, 8.5f, isBadge = true).sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 style = TabularNumeralTextStyle,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
                             )
                         }
                     }
@@ -5359,7 +5367,7 @@ internal fun TvWidescreenMatchGridCard(
                         Text(
                             text = if (isLive) "● LIVE TV" else "▶ Watch",
                             color = if (isLive) KickoffPitchBlack else KickoffMistSilver,
-                            fontSize = 10.sp,
+                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
                             fontWeight = if (isLive) FontWeight.ExtraBold else FontWeight.Bold,
                             maxLines = 1
                         )
@@ -5402,7 +5410,7 @@ private fun TvLiveMatchStudioDock(
                 Text(
                     text = "Highlight any fixture with D-Pad to preview live telemetry & TV feeds",
                     color = KickoffMistSilver,
-                    fontSize = 12.sp,
+                    fontSize = resolveKickoffTextSp(true, 12f).sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier.padding(24.dp)
                 )
@@ -5479,13 +5487,13 @@ private fun TvLiveMatchStudioDock(
                             Text(
                                 text = match.tournamentName.uppercase(),
                                 color = compAccent,
-                                fontSize = 10.sp,
+                                fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
                                 text = match.stageOrRound.ifBlank { match.tournamentRegion },
                                 color = KickoffMistSilver,
-                                fontSize = 9.5.sp
+                                fontSize = resolveKickoffTextSp(true, 9.5f, isBadge = true).sp
                             )
                         }
                     }
@@ -5498,7 +5506,7 @@ private fun TvLiveMatchStudioDock(
                         Text(
                             text = if (isLive) "● LIVE STUDIO" else "MATCH STUDIO",
                             color = if (isLive) KickoffFloodlightWhite else KickoffFloodlightVolt,
-                            fontSize = 8.5.sp,
+                            fontSize = resolveKickoffTextSp(true, 8.5f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                         )
@@ -5530,7 +5538,7 @@ private fun TvLiveMatchStudioDock(
                             Text(
                                 text = match.homeTeamName,
                                 color = KickoffFloodlightWhite,
-                                fontSize = 12.sp,
+                                fontSize = resolveKickoffTextSp(true, 12f).sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
@@ -5569,7 +5577,7 @@ private fun TvLiveMatchStudioDock(
                                     MatchStatus.UPCOMING -> studioUtcBadge
                                 },
                                 color = if (isLive) KickoffLiveCrimson else KickoffPitchEmerald,
-                                fontSize = 10.sp,
+                                fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
@@ -5583,7 +5591,7 @@ private fun TvLiveMatchStudioDock(
                             Text(
                                 text = match.awayTeamName,
                                 color = KickoffFloodlightWhite,
-                                fontSize = 12.sp,
+                                fontSize = resolveKickoffTextSp(true, 12f).sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 textAlign = TextAlign.Center,
                                 maxLines = 2,
@@ -5602,7 +5610,7 @@ private fun TvLiveMatchStudioDock(
                     Text(
                         text = "${match.stadiumName} • ${match.cityName}",
                         color = KickoffMistSilver,
-                        fontSize = 10.5.sp,
+                        fontSize = resolveKickoffTextSp(true, 10.5f).sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
@@ -5614,7 +5622,7 @@ private fun TvLiveMatchStudioDock(
                 Text(
                     text = "REGIONAL TV BROADCAST FEEDS (${selectedCountryZone.countryName.uppercase()})",
                     color = KickoffFloodlightVolt,
-                    fontSize = 9.5.sp,
+                    fontSize = resolveKickoffTextSp(true, 9.5f, isBadge = true).sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 0.5.sp
                 )
@@ -5645,7 +5653,7 @@ private fun TvLiveMatchStudioDock(
                                 Text(
                                     text = "[${chIdentity.providerShortTag}]",
                                     color = chIdentity.borderColor,
-                                    fontSize = 9.sp,
+                                    fontSize = resolveKickoffTextSp(true, 9f, isBadge = true).sp,
                                     fontWeight = FontWeight.ExtraBold
                                 )
                                 Spacer(modifier = Modifier.width(5.dp))
@@ -5657,7 +5665,7 @@ private fun TvLiveMatchStudioDock(
                                 Text(
                                     text = ch,
                                     color = chIdentity.textColor,
-                                    fontSize = 10.5.sp,
+                                    fontSize = resolveKickoffTextSp(true, 10.5f).sp,
                                     fontWeight = FontWeight.ExtraBold
                                 )
                             }
@@ -5676,7 +5684,7 @@ private fun TvLiveMatchStudioDock(
                     border = BorderStroke(1.2.dp, KickoffFloodlightVolt),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(40.dp)
+                        .height(44.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .tvFocusableControl(
                             accentColor = KickoffFloodlightVolt,
@@ -5699,7 +5707,7 @@ private fun TvLiveMatchStudioDock(
                         Text(
                             text = "Watch on ${StreamMetadataParser.compactBroadcastChannelLabel(match.beinChannel)}",
                             color = KickoffPitchBlack,
-                            fontSize = 12.sp,
+                            fontSize = resolveKickoffTextSp(true, 12f).sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
@@ -5712,7 +5720,7 @@ private fun TvLiveMatchStudioDock(
                         border = BorderStroke(1.dp, KickoffEmeraldBorder),
                         modifier = Modifier
                             .weight(1f)
-                            .height(38.dp)
+                            .height(42.dp)
                             .clip(RoundedCornerShape(10.dp))
                             .tvFocusableControl(
                                 accentColor = KickoffFloodlightVolt,
@@ -5730,7 +5738,7 @@ private fun TvLiveMatchStudioDock(
                             Text(
                                 text = "Full Match Center",
                                 color = KickoffFloodlightWhite,
-                                fontSize = 11.sp,
+                                fontSize = resolveKickoffTextSp(true, 11f).sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
@@ -5876,6 +5884,7 @@ internal fun MatchCardBroadcastScoreStage(
     isDecidedFinish: Boolean = false,
     utcOffsetBadge: String = "GMT+1"
 ) {
+    val isTvStage = stageWidthDp >= 88
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
@@ -5900,7 +5909,10 @@ internal fun MatchCardBroadcastScoreStage(
                         Text(
                             text = dynamicKickoffTime,
                             color = KickoffFloodlightWhite,
-                            fontSize = if (dynamicKickoffTime.length > 5) 13.5.sp else 17.sp,
+                            fontSize = resolveKickoffTextSp(
+                                isTv = isTvStage,
+                                phoneSp = if (dynamicKickoffTime.length > 5) 13.5f else 17f
+                            ).sp,
                             fontWeight = FontWeight.ExtraBold,
                             style = TabularNumeralTextStyle,
                             textAlign = TextAlign.Center,
@@ -5978,7 +5990,7 @@ internal fun MatchCardBroadcastScoreStage(
                                     Text(
                                         text = "HT",
                                         color = KickoffTrophyGold,
-                                        fontSize = 10.sp,
+                                        fontSize = resolveKickoffTextSp(isTvStage, 10f, isBadge = true).sp,
                                         fontWeight = FontWeight.ExtraBold,
                                         style = TabularNumeralTextStyle,
                                         textAlign = TextAlign.Center,
@@ -6039,7 +6051,7 @@ internal fun MatchCardBroadcastScoreStage(
                         Text(
                             text = "HT",
                             color = KickoffTrophyGold,
-                            fontSize = 10.sp,
+                            fontSize = resolveKickoffTextSp(isTvStage, 10f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
                             style = TabularNumeralTextStyle,
                             textAlign = TextAlign.Center,

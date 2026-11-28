@@ -853,3 +853,22 @@ data class KickoffDaySnapshotEntity(
     val matchCount: Int
 )
 
+@Entity(
+    tableName = "sync_delta_records",
+    indices = [
+        Index(value = ["revision"]),
+        Index(value = ["domain"])
+    ]
+)
+data class SyncDeltaRecordEntity(
+    @PrimaryKey val recordKey: String,
+    val domain: String,
+    val payloadJson: String,
+    val isDeleted: Boolean = false,
+    val hlcTimestampMs: Long,
+    val hlcCounter: Int = 0,
+    val originDeviceId: String,
+    val revision: Long
+)
+
+

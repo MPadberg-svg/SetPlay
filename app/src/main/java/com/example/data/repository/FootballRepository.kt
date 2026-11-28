@@ -4091,12 +4091,19 @@ class FootballRepository(
                 ?.addQueryParameter("dates", espnDate)
                 ?.build() ?: return emptyList()
 
-            val request = Request.Builder().url(url).build()
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", SOFASCORE_BROWSER_USER_AGENT)
+                .header("Accept", "application/json")
+                .build()
             httpClient.newCall(request).execute().use { response ->
-                sourceMonitor.recordRuntimeResponse(
-                    provider = KickoffProviderId.ESPN_SOCCER,
-                    httpCode = response.code
-                )
+                // Ignore HTTP 400/404 from unsupported ESPN league slugs so they never degrade ESPN health
+                if (response.code in 200..299 || response.code == 429 || response.code >= 500) {
+                    sourceMonitor.recordRuntimeResponse(
+                        provider = KickoffProviderId.ESPN_SOCCER,
+                        httpCode = response.code
+                    )
+                }
                 if (!response.isSuccessful) return emptyList()
                 val body = response.body?.string() ?: return emptyList()
                 val root = JSONObject(body)

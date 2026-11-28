@@ -1,6 +1,7 @@
 package com.example.ui.playlists
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SwapHoriz
@@ -61,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -77,11 +80,15 @@ import com.example.ui.theme.CinemaSurfaceElevated
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.NeonAmber
 import com.example.ui.theme.NeonCyan
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.tvFocusableControl
 import com.example.ui.viewmodel.ConnectionTestState
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.EditionResolver
+import com.example.util.SetPlayEdition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -89,12 +96,17 @@ import java.util.Locale
 @Composable
 fun PlaylistsScreen(
     viewModel: MainViewModel,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onOpenPhoneSync: (() -> Unit)? = null,
+    activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
+    val isTvEdition = activeEdition == SetPlayEdition.TV
     val playlists by viewModel.allPlaylists.collectAsStateWithLifecycle()
     val activePlaylist by viewModel.activePlaylist.collectAsStateWithLifecycle()
     val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+
+    var showTvSyncGuideHint by remember { mutableStateOf(false) }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
@@ -124,22 +136,130 @@ fun PlaylistsScreen(
                 Text(
                     text = "Manage servers, verify connections & switch active catalog",
                     color = TextSecondary,
-                    fontSize = 12.sp
+                    fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp
                 )
             }
 
-            Button(
-                onClick = {
-                    viewModel.clearConnectionTestState()
-                    showAddDialog = true
-                },
-                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
-                shape = RoundedCornerShape(20.dp),
-                modifier = Modifier.testTag("add_playlist_button")
+            if (isTvEdition) {
+                OutlinedButton(
+                    onClick = {
+                        viewModel.clearConnectionTestState()
+                        showAddDialog = true
+                    },
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.65f)),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.testTag("add_playlist_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Manual Add Account", color = TextPrimary, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                }
+            } else {
+                Button(
+                    onClick = {
+                        viewModel.clearConnectionTestState()
+                        showAddDialog = true
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.testTag("add_playlist_button")
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text("Add Account", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+
+        // Android TV Primary Onboarding Callout: Phone Sync via QR (avoids typing Xtream URLs with D-Pad)
+        if (isTvEdition) {
+            val ctaShape = RoundedCornerShape(16.dp)
+            Surface(
+                color = CinemaSurface,
+                shape = ctaShape,
+                border = BorderStroke(1.4.dp, NeonCyan.copy(alpha = 0.72f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .clip(ctaShape)
+                    .tvFocusableControl(
+                        accentColor = NeonCyan,
+                        shape = ctaShape,
+                        focusedScale = 1.02f,
+                        onClick = {
+                            if (onOpenPhoneSync != null) {
+                                onOpenPhoneSync()
+                            } else {
+                                showTvSyncGuideHint = !showTvSyncGuideHint
+                            }
+                        }
+                    )
+                    .testTag("tv_playlists_sync_cta")
             ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(modifier = Modifier.width(4.dp))
-                Text("Add Account", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    NeonCyan.copy(alpha = 0.16f),
+                                    CinemaSurface,
+                                    CinemaSurfaceElevated.copy(alpha = 0.85f)
+                                )
+                            )
+                        )
+                        .padding(horizontal = 18.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(NeonCyan.copy(alpha = 0.18f))
+                            .border(1.dp, NeonCyan.copy(alpha = 0.55f), RoundedCornerShape(12.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.QrCode2,
+                            contentDescription = "SetPlay Phone Sync QR",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(28.dp)
+                        )
+                    }
+
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Add Account Easily via SetPlay Phone Sync (QR)",
+                            color = Color.White,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                        Spacer(modifier = Modifier.height(3.dp))
+                        Text(
+                            text = if (showTvSyncGuideHint) {
+                                "Open Phone-to-TV Sync from the left navigation rail to display your QR code & pairing PIN, then scan from SetPlay on your phone."
+                            } else {
+                                "Pair your phone over Wi-Fi to transfer Xtream playlists and streams instantly without typing server URLs on a TV remote."
+                            },
+                            color = TextSecondary,
+                            fontSize = TV_MIN_BODY_SP.sp
+                        )
+                    }
+
+                    Surface(
+                        color = NeonCyan,
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text(
+                            text = "Phone Sync",
+                            color = Color.Black,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp)
+                        )
+                    }
+                }
             }
         }
 

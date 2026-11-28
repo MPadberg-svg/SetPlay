@@ -1,15 +1,19 @@
 package com.example.ui.home
 
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -61,6 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -70,6 +75,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -125,6 +131,7 @@ import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.min
 import kotlinx.coroutines.delay
 
 /**
@@ -2625,6 +2632,116 @@ private fun ratingBadgeColor(rating: Double): Color = when {
     else -> KickoffTurfSurface
 }
 
+internal const val PLAYER_IMAGE_STANDARD_USER_AGENT =
+    "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36"
+
+internal fun shouldAttachSofascoreReferer(url: String): Boolean {
+    val trimmed = url.trim()
+    if (trimmed.isBlank()) return false
+    val host = runCatching { android.net.Uri.parse(trimmed).host?.lowercase(Locale.ROOT).orEmpty() }
+        .getOrDefault("")
+    return host == "sofascore.com" || host.endsWith(".sofascore.com")
+}
+
+internal fun buildPlayerPortraitImageRequest(
+    context: android.content.Context,
+    photoUrl: String,
+    targetPx: Int
+): ImageRequest? {
+    val trimmed = photoUrl.trim()
+    if (trimmed.isBlank()) return null
+    val builder = ImageRequest.Builder(context)
+        .data(trimmed)
+        .size(targetPx, targetPx)
+        .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
+        .diskCachePolicy(coil.request.CachePolicy.ENABLED)
+        .addHeader("User-Agent", PLAYER_IMAGE_STANDARD_USER_AGENT)
+        .crossfade(true)
+    if (shouldAttachSofascoreReferer(trimmed)) {
+        builder.addHeader("Referer", "https://www.sofascore.com/")
+    }
+    return builder.build()
+}
+
+/**
+ * Computes calibrated normalized `(xFraction, yFraction)` coordinates for a tactical pitch node
+ * across 3-4-3, 4-3-3, 4-2-3-1, 3-5-2, 5-3-2, 4-4-2, and 4-1-4-1 formations so top strikers never
+ * clip the top touchline and 4-man / 5-man lines never collide horizontally.
+ */
+internal fun computePlayerPitchNormalizedCoords(
+    player: PitchPlayerNode,
+    rowMax: Int
+): Pair<Float, Float> {
+    val safeRowMax = rowMax.coerceAtLeast(1)
+    val clampedRow = player.rowIndex.coerceIn(0, safeRowMax)
+
+    // Calibrated vertical tiers: generous breathing room below top touchline and above bottom apron
+    val baseY = when (safeRowMax) {
+        4 -> when (clampedRow) {
+            0 -> 0.840f
+            1 -> 0.665f
+            2 -> 0.485f
+            3 -> 0.305f
+            else -> 0.125f
+        }
+        3 -> when (clampedRow) {
+            0 -> 0.835f
+            1 -> 0.625f
+            2 -> 0.385f
+            else -> 0.145f
+        }
+        else -> {
+            val progress = clampedRow.toFloat() / safeRowMax.toFloat()
+            (0.835f - progress * 0.70f).coerceIn(0.125f, 0.840f)
+        }
+    }
+
+    val colCount = player.colCountInRow.coerceAtLeast(1)
+    val clampedCol = player.colIndex.coerceIn(0, colCount - 1)
+    val isOuterFlank = colCount >= 4 && (clampedCol == 0 || clampedCol == colCount - 1)
+
+    // Subtle organic wingback/winger stagger without risking vertical overlap between adjacent rows
+    val flankOffset = when {
+        colCount >= 5 && clampedRow in 1 until safeRowMax -> {
+            when (clampedCol) {
+                0, colCount - 1 -> -0.020f
+                2 -> 0.016f
+                else -> 0f
+            }
+        }
+        isOuterFlank && safeRowMax <= 3 && clampedRow in 1 until safeRowMax -> -0.016f
+        else -> 0f
+    }
+    val yFraction = (baseY + flankOffset).coerceIn(0.115f, 0.845f)
+
+    // Calibrated horizontal distribution preventing edge clipping & adjacent nameplate collision
+    val xFraction = when (colCount) {
+        1 -> 0.50f
+        2 -> if (clampedCol == 0) 0.32f else 0.68f
+        3 -> when (clampedCol) {
+            0 -> 0.20f
+            1 -> 0.50f
+            else -> 0.80f
+        }
+        4 -> {
+            val left = 0.135f
+            val span = 0.730f
+            left + (clampedCol.toFloat() / 3f) * span
+        }
+        5 -> {
+            val left = 0.115f
+            val span = 0.770f
+            left + (clampedCol.toFloat() / 4f) * span
+        }
+        else -> {
+            val left = 0.11f
+            val span = 0.78f
+            left + (clampedCol.toFloat() / (colCount - 1).toFloat()) * span
+        }
+    }
+    return xFraction to yFraction
+}
+
 @Composable
 private fun TacticalPitch2DView(
     match: FootballMatch,
@@ -2635,59 +2752,116 @@ private fun TacticalPitch2DView(
     selectedPlayer: PitchPlayerNode?,
     onSelectPlayer: (PitchPlayerNode) -> Unit
 ) {
+    val context = LocalContext.current
+    val activeEdition = remember(context) { EditionResolver.resolveEdition(context) }
+    val isTvEdition = activeEdition == SetPlayEdition.TV
     val homeKitPrimary = remember(match.homeTeamName) { resolveTeamPrimaryKitColor(match.homeTeamName, isHome = true) }
     val awayKitPrimary = remember(match.awayTeamName) { resolveTeamPrimaryKitColor(match.awayTeamName, isHome = false) }
 
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .testTag("tactical_2d_pitch"),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+            .testTag("tactical_2d_pitch")
     ) {
-        if (filterMode != PitchTeamFilterMode.AWAY_ONLY) {
-            SingleTeam3DPitchCard(
-                teamName = match.homeTeamName,
-                teamBadge = match.homeTeamBadge,
-                formation = lineups.homeFormation,
-                coachName = lineups.homeCoach,
-                avgRating = lineups.homeAvgRating,
-                startingXI = lineups.homeStartingXI,
-                kitPrimaryColor = homeKitPrimary,
-                gkColor = KickoffStadiumForest,
-                accentColor = KickoffPitchEmerald,
-                passingNetColor = KickoffFloodlightVolt,
-                isHomeTeam = true,
-                showPassingNetwork = showPassingNetwork,
-                isPlayedOrLive = isPlayedOrLive,
-                selectedPlayer = selectedPlayer,
-                onSelectPlayer = onSelectPlayer
-            )
-        }
+        val showSideBySideOnTv = isTvEdition &&
+            filterMode == PitchTeamFilterMode.BOTH &&
+            maxWidth >= 820.dp
 
-        if (filterMode != PitchTeamFilterMode.HOME_ONLY) {
-            SingleTeam3DPitchCard(
-                teamName = match.awayTeamName,
-                teamBadge = match.awayTeamBadge,
-                formation = lineups.awayFormation,
-                coachName = lineups.awayCoach,
-                avgRating = lineups.awayAvgRating,
-                startingXI = lineups.awayStartingXI,
-                kitPrimaryColor = awayKitPrimary,
-                gkColor = KickoffTurfSurface,
-                accentColor = KickoffStadiumForest,
-                passingNetColor = KickoffMistSilver,
-                isHomeTeam = false,
-                showPassingNetwork = showPassingNetwork,
-                isPlayedOrLive = isPlayedOrLive,
-                selectedPlayer = selectedPlayer,
-                onSelectPlayer = onSelectPlayer
-            )
+        if (showSideBySideOnTv) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Box(modifier = Modifier.weight(1f)) {
+                    SingleTeam3DPitchCard(
+                        teamName = match.homeTeamName,
+                        teamBadge = match.homeTeamBadge,
+                        formation = lineups.homeFormation,
+                        coachName = lineups.homeCoach,
+                        avgRating = lineups.homeAvgRating,
+                        startingXI = lineups.homeStartingXI,
+                        kitPrimaryColor = homeKitPrimary,
+                        gkColor = KickoffStadiumForest,
+                        accentColor = KickoffPitchEmerald,
+                        passingNetColor = KickoffFloodlightVolt,
+                        isHomeTeam = true,
+                        showPassingNetwork = showPassingNetwork,
+                        isPlayedOrLive = isPlayedOrLive,
+                        selectedPlayer = selectedPlayer,
+                        onSelectPlayer = onSelectPlayer
+                    )
+                }
+                Box(modifier = Modifier.weight(1f)) {
+                    SingleTeam3DPitchCard(
+                        teamName = match.awayTeamName,
+                        teamBadge = match.awayTeamBadge,
+                        formation = lineups.awayFormation,
+                        coachName = lineups.awayCoach,
+                        avgRating = lineups.awayAvgRating,
+                        startingXI = lineups.awayStartingXI,
+                        kitPrimaryColor = awayKitPrimary,
+                        gkColor = KickoffTurfSurface,
+                        accentColor = KickoffStadiumForest,
+                        passingNetColor = KickoffMistSilver,
+                        isHomeTeam = false,
+                        showPassingNetwork = showPassingNetwork,
+                        isPlayedOrLive = isPlayedOrLive,
+                        selectedPlayer = selectedPlayer,
+                        onSelectPlayer = onSelectPlayer
+                    )
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                if (filterMode != PitchTeamFilterMode.AWAY_ONLY) {
+                    SingleTeam3DPitchCard(
+                        teamName = match.homeTeamName,
+                        teamBadge = match.homeTeamBadge,
+                        formation = lineups.homeFormation,
+                        coachName = lineups.homeCoach,
+                        avgRating = lineups.homeAvgRating,
+                        startingXI = lineups.homeStartingXI,
+                        kitPrimaryColor = homeKitPrimary,
+                        gkColor = KickoffStadiumForest,
+                        accentColor = KickoffPitchEmerald,
+                        passingNetColor = KickoffFloodlightVolt,
+                        isHomeTeam = true,
+                        showPassingNetwork = showPassingNetwork,
+                        isPlayedOrLive = isPlayedOrLive,
+                        selectedPlayer = selectedPlayer,
+                        onSelectPlayer = onSelectPlayer
+                    )
+                }
+
+                if (filterMode != PitchTeamFilterMode.HOME_ONLY) {
+                    SingleTeam3DPitchCard(
+                        teamName = match.awayTeamName,
+                        teamBadge = match.awayTeamBadge,
+                        formation = lineups.awayFormation,
+                        coachName = lineups.awayCoach,
+                        avgRating = lineups.awayAvgRating,
+                        startingXI = lineups.awayStartingXI,
+                        kitPrimaryColor = awayKitPrimary,
+                        gkColor = KickoffTurfSurface,
+                        accentColor = KickoffStadiumForest,
+                        passingNetColor = KickoffMistSilver,
+                        isHomeTeam = false,
+                        showPassingNetwork = showPassingNetwork,
+                        isPlayedOrLive = isPlayedOrLive,
+                        selectedPlayer = selectedPlayer,
+                        onSelectPlayer = onSelectPlayer
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun SingleTeam3DPitchCard(
+internal fun SingleTeam3DPitchCard(
     teamName: String,
     teamBadge: String,
     formation: String,
@@ -2704,11 +2878,23 @@ private fun SingleTeam3DPitchCard(
     selectedPlayer: PitchPlayerNode?,
     onSelectPlayer: (PitchPlayerNode) -> Unit
 ) {
+    val context = LocalContext.current
+    val activeEdition = remember(context) { EditionResolver.resolveEdition(context) }
+    val isTvEdition = activeEdition == SetPlayEdition.TV
+    val rowMax = remember(startingXI) { (startingXI.maxOfOrNull { it.rowIndex } ?: 3).coerceAtLeast(1) }
+    val pitchHeightDp = when {
+        isTvEdition -> if (rowMax >= 4) 590.dp else 540.dp
+        rowMax >= 4 -> 555.dp
+        else -> 510.dp
+    }
+
     Surface(
         color = KickoffPitchBlack,
         shape = RoundedCornerShape(18.dp),
         border = BorderStroke(1.2.dp, KickoffEmeraldBorder),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("single_team_pitch_card_${if (isHomeTeam) "home" else "away"}")
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
             TacticalEndZoneTeamBar(
@@ -2724,138 +2910,238 @@ private fun SingleTeam3DPitchCard(
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(500.dp)
+                    .height(pitchHeightDp)
             ) {
                 val pitchW = maxWidth
                 val pitchH = maxHeight
-                val rowMax = (startingXI.maxOfOrNull { it.rowIndex } ?: 3).coerceAtLeast(1)
 
-                fun compute3DPlayerNormalizedCoords(player: PitchPlayerNode): Pair<Float, Float> {
-                    val progressFromGkToAttack = (player.rowIndex.toFloat() / rowMax.toFloat()).coerceIn(0f, 1f)
-                    val isWidePlayer = player.colCountInRow >= 3 &&
-                        (player.colIndex == 0 || player.colIndex == player.colCountInRow - 1)
-                    val wingPushUp = if (rowMax < 4 && isWidePlayer && player.rowIndex in 1 until rowMax) 0.025f else 0f
-
-                    val yFraction = (0.77f - progressFromGkToAttack * 0.66f - wingPushUp).coerceIn(0.10f, 0.78f)
-                    val baseSpan = 0.78f - (1f - yFraction) * 0.20f
-                    val isCompactCentralRow = (player.rowIndex == 1 && player.colCountInRow == 3) ||
-                        (player.rowIndex >= 2 && player.colCountInRow == 2)
-                    val perspectiveSpan = if (isCompactCentralRow) baseSpan * 0.74f else baseSpan
-                    val leftMargin = (1f - perspectiveSpan) / 2f
-                    val xFraction = if (player.colCountInRow <= 1) {
-                        0.5f
-                    } else {
-                        leftMargin + (player.colIndex.toFloat() / (player.colCountInRow - 1).toFloat()) * perspectiveSpan
-                    }
-                    return xFraction to yFraction
-                }
-
-                // 1. 3D Perspective Trapezoid Stadium Pitch Turf (Alternating KickoffStadiumForest & KickoffStadiumTurfAlt)
+                // 1. Broadcast-Grade Stadium Tactical Pitch Canvas
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val w = size.width
                     val h = size.height
 
-                    val topY = h * 0.10f
-                    val bottomY = h * 0.89f
-                    val topLeftX = w * 0.13f
-                    val topRightX = w * 0.87f
-                    val bottomLeftX = w * 0.02f
-                    val bottomRightX = w * 0.98f
+                    val turfLeft = w * 0.042f
+                    val turfRight = w * 0.958f
+                    val turfTop = h * 0.032f
+                    val turfBottom = h * 0.915f
+                    val turfW = turfRight - turfLeft
+                    val turfH = turfBottom - turfTop
+                    val turfCenterX = turfLeft + turfW * 0.5f
+                    val turfCenterY = turfTop + turfH * 0.5f
 
-                    val turfPath = Path().apply {
-                        moveTo(topLeftX, topY)
-                        lineTo(topRightX, topY)
-                        lineTo(bottomRightX, bottomY)
-                        lineTo(bottomLeftX, bottomY)
-                        close()
-                    }
-
-                    // Bottom turf apron
+                    // Dark stadium perimeter apron
                     drawRect(
-                        color = KickoffPitchBlack,
-                        topLeft = Offset(0f, bottomY),
-                        size = Size(w, h - bottomY)
+                        color = Color(0xFF061510),
+                        topLeft = Offset.Zero,
+                        size = Size(w, h)
                     )
 
-                    // Alternating KickoffStadiumForest (#0B3B2D) & KickoffStadiumTurfAlt (#0F4C3A) stripes
-                    clipPath(turfPath) {
-                        val stripeCount = 10
-                        val turfH = bottomY - topY
+                    val pitchClipPath = Path().apply {
+                        addRoundRect(
+                            androidx.compose.ui.geometry.RoundRect(
+                                left = turfLeft,
+                                top = turfTop,
+                                right = turfRight,
+                                bottom = turfBottom,
+                                cornerRadius = CornerRadius(10.dp.toPx(), 10.dp.toPx())
+                            )
+                        )
+                    }
+
+                    // Lush alternating deep emerald/forest horizontal mowed turf stripes + stadium floodlight depth
+                    clipPath(pitchClipPath) {
+                        val stripeCount = 12
                         val stripeH = turfH / stripeCount
+                        val darkStripe = Color(0xFF0D4431)
+                        val lightStripe = Color(0xFF145941)
                         for (i in 0 until stripeCount) {
                             drawRect(
-                                color = if (i % 2 == 0) KickoffStadiumForest else KickoffStadiumTurfAlt,
-                                topLeft = Offset(0f, topY + i * stripeH),
-                                size = Size(w, stripeH + 1f)
+                                color = if (i % 2 == 0) darkStripe else lightStripe,
+                                topLeft = Offset(turfLeft, turfTop + i * stripeH),
+                                size = Size(turfW, stripeH + 1f)
                             )
                         }
+
+                        // Natural stadium depth gradient (slightly deeper at top & bottom, open across midfield)
+                        drawRect(
+                            brush = Brush.verticalGradient(
+                                0.0f to Color(0xFF04140E).copy(alpha = 0.28f),
+                                0.24f to Color.Transparent,
+                                0.78f to Color.Transparent,
+                                1.0f to Color(0xFF04140E).copy(alpha = 0.26f),
+                                startY = turfTop,
+                                endY = turfBottom
+                            ),
+                            topLeft = Offset(turfLeft, turfTop),
+                            size = Size(turfW, turfH)
+                        )
+
+                        // Soft center-midfield stadium floodlight illumination
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    KickoffPitchEmerald.copy(alpha = 0.16f),
+                                    Color.Transparent
+                                ),
+                                center = Offset(turfCenterX, turfTop + turfH * 0.46f),
+                                radius = min(turfW, turfH) * 0.68f
+                            ),
+                            topLeft = Offset(turfLeft, turfTop),
+                            size = Size(turfW, turfH)
+                        )
+
+                        // Subtle stadium perimeter vignette framing the turf cleanly
+                        drawRect(
+                            brush = Brush.radialGradient(
+                                0.55f to Color.Transparent,
+                                1.0f to Color(0xFF030B08).copy(alpha = 0.34f),
+                                center = Offset(turfCenterX, turfCenterY),
+                                radius = kotlin.math.hypot(turfW.toDouble(), turfH.toDouble()).toFloat() * 0.56f
+                            ),
+                            topLeft = Offset(turfLeft, turfTop),
+                            size = Size(turfW, turfH)
+                        )
                     }
 
-                    val lineColor = KickoffFloodlightWhite.copy(alpha = 0.20f)
-                    val stroke = Stroke(width = 1.8.dp.toPx())
+                    // Crisp semi-transparent chalk white stadium pitch markings (1.35.dp)
+                    val lineColor = KickoffFloodlightWhite.copy(alpha = 0.28f)
+                    val linePx = 1.35.dp.toPx()
+                    val stroke = Stroke(width = linePx)
 
-                    drawPath(path = turfPath, color = lineColor, style = stroke)
-
-                    fun leftSideX(t: Float) = topLeftX + (bottomLeftX - topLeftX) * t
-                    fun rightSideX(t: Float) = topRightX + (bottomRightX - topRightX) * t
-                    fun yAt(t: Float) = topY + (bottomY - topY) * t
-
-                    val midT = 0.48f
-                    val midY = yAt(midT)
-                    drawLine(
+                    // Outer touchlines & goal lines
+                    drawRect(
                         color = lineColor,
-                        start = Offset(leftSideX(midT), midY),
-                        end = Offset(rightSideX(midT), midY),
-                        strokeWidth = 1.8.dp.toPx()
-                    )
-                    drawOval(
-                        color = lineColor,
-                        topLeft = Offset(w * 0.36f, midY - h * 0.075f),
-                        size = Size(w * 0.28f, h * 0.15f),
+                        topLeft = Offset(turfLeft, turfTop),
+                        size = Size(turfW, turfH),
                         style = stroke
                     )
 
-                    // Top attacking penalty box
-                    val topPenBottomT = 0.18f
-                    val topPenPath = Path().apply {
-                        moveTo(w * 0.30f, topY)
-                        lineTo(w * 0.70f, topY)
-                        lineTo(w * 0.72f, yAt(topPenBottomT))
-                        lineTo(w * 0.28f, yAt(topPenBottomT))
-                        close()
-                    }
-                    drawPath(topPenPath, color = lineColor, style = stroke)
+                    // Halfway line
+                    drawLine(
+                        color = lineColor,
+                        start = Offset(turfLeft, turfCenterY),
+                        end = Offset(turfRight, turfCenterY),
+                        strokeWidth = linePx
+                    )
 
-                    val topSixBottomT = 0.07f
-                    val topSixPath = Path().apply {
-                        moveTo(w * 0.40f, topY)
-                        lineTo(w * 0.60f, topY)
-                        lineTo(w * 0.61f, yAt(topSixBottomT))
-                        lineTo(w * 0.39f, yAt(topSixBottomT))
-                        close()
-                    }
-                    drawPath(topSixPath, color = lineColor, style = stroke)
+                    // Center circle & center spot
+                    val centerCircleRadius = min(turfW, turfH) * 0.145f
+                    drawCircle(
+                        color = lineColor,
+                        radius = centerCircleRadius,
+                        center = Offset(turfCenterX, turfCenterY),
+                        style = stroke
+                    )
+                    drawCircle(
+                        color = lineColor.copy(alpha = 0.45f),
+                        radius = 2.6.dp.toPx(),
+                        center = Offset(turfCenterX, turfCenterY)
+                    )
 
-                    // Bottom Goalkeeper penalty box
-                    val botPenTopT = 0.79f
-                    val botPenPath = Path().apply {
-                        moveTo(w * 0.24f, yAt(botPenTopT))
-                        lineTo(w * 0.76f, yAt(botPenTopT))
-                        lineTo(w * 0.79f, bottomY)
-                        lineTo(w * 0.21f, bottomY)
-                        close()
-                    }
-                    drawPath(botPenPath, color = lineColor, style = stroke)
+                    // Penalty boxes, 6-yard goal areas, penalty spots, and penalty arcs
+                    val penBoxW = turfW * 0.56f
+                    val penBoxH = turfH * 0.165f
+                    val sixBoxW = turfW * 0.27f
+                    val sixBoxH = turfH * 0.062f
+                    val penSpotOffset = turfH * 0.115f
+                    val penArcRadius = centerCircleRadius * 0.84f
 
-                    val botSixTopT = 0.91f
-                    val botSixPath = Path().apply {
-                        moveTo(w * 0.36f, yAt(botSixTopT))
-                        lineTo(w * 0.64f, yAt(botSixTopT))
-                        lineTo(w * 0.66f, bottomY)
-                        lineTo(w * 0.34f, bottomY)
-                        close()
-                    }
-                    drawPath(botSixPath, color = lineColor, style = stroke)
+                    // Top (attacking) penalty box & 6-yard area
+                    drawRect(
+                        color = lineColor,
+                        topLeft = Offset(turfCenterX - penBoxW / 2f, turfTop),
+                        size = Size(penBoxW, penBoxH),
+                        style = stroke
+                    )
+                    drawRect(
+                        color = lineColor,
+                        topLeft = Offset(turfCenterX - sixBoxW / 2f, turfTop),
+                        size = Size(sixBoxW, sixBoxH),
+                        style = stroke
+                    )
+                    val topPenSpotY = turfTop + penSpotOffset
+                    drawCircle(
+                        color = lineColor.copy(alpha = 0.45f),
+                        radius = 2.2.dp.toPx(),
+                        center = Offset(turfCenterX, topPenSpotY)
+                    )
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 34f,
+                        sweepAngle = 112f,
+                        useCenter = false,
+                        topLeft = Offset(turfCenterX - penArcRadius, topPenSpotY - penArcRadius),
+                        size = Size(penArcRadius * 2f, penArcRadius * 2f),
+                        style = stroke
+                    )
+
+                    // Bottom (goalkeeper) penalty box & 6-yard area
+                    drawRect(
+                        color = lineColor,
+                        topLeft = Offset(turfCenterX - penBoxW / 2f, turfBottom - penBoxH),
+                        size = Size(penBoxW, penBoxH),
+                        style = stroke
+                    )
+                    drawRect(
+                        color = lineColor,
+                        topLeft = Offset(turfCenterX - sixBoxW / 2f, turfBottom - sixBoxH),
+                        size = Size(sixBoxW, sixBoxH),
+                        style = stroke
+                    )
+                    val botPenSpotY = turfBottom - penSpotOffset
+                    drawCircle(
+                        color = lineColor.copy(alpha = 0.45f),
+                        radius = 2.2.dp.toPx(),
+                        center = Offset(turfCenterX, botPenSpotY)
+                    )
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 214f,
+                        sweepAngle = 112f,
+                        useCenter = false,
+                        topLeft = Offset(turfCenterX - penArcRadius, botPenSpotY - penArcRadius),
+                        size = Size(penArcRadius * 2f, penArcRadius * 2f),
+                        style = stroke
+                    )
+
+                    // Four corner arcs
+                    val cornerR = 10.dp.toPx()
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 0f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(turfLeft - cornerR, turfTop - cornerR),
+                        size = Size(cornerR * 2f, cornerR * 2f),
+                        style = stroke
+                    )
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 90f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(turfRight - cornerR, turfTop - cornerR),
+                        size = Size(cornerR * 2f, cornerR * 2f),
+                        style = stroke
+                    )
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 270f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(turfLeft - cornerR, turfBottom - cornerR),
+                        size = Size(cornerR * 2f, cornerR * 2f),
+                        style = stroke
+                    )
+                    drawArc(
+                        color = lineColor,
+                        startAngle = 180f,
+                        sweepAngle = 90f,
+                        useCenter = false,
+                        topLeft = Offset(turfRight - cornerR, turfBottom - cornerR),
+                        size = Size(cornerR * 2f, cornerR * 2f),
+                        style = stroke
+                    )
 
                     // Optional Tactical Passing Network Lines
                     if (showPassingNetwork) {
@@ -2864,10 +3150,10 @@ private fun SingleTeam3DPitchCard(
                         for (rIdx in rows.indices) {
                             val currentRowPlayers = byRow[rows[rIdx]].orEmpty()
                             for (c in 0 until currentRowPlayers.size - 1) {
-                                val (x1, y1) = compute3DPlayerNormalizedCoords(currentRowPlayers[c])
-                                val (x2, y2) = compute3DPlayerNormalizedCoords(currentRowPlayers[c + 1])
+                                val (x1, y1) = computePlayerPitchNormalizedCoords(currentRowPlayers[c], rowMax)
+                                val (x2, y2) = computePlayerPitchNormalizedCoords(currentRowPlayers[c + 1], rowMax)
                                 drawLine(
-                                    color = passingNetColor.copy(alpha = 0.32f),
+                                    color = passingNetColor.copy(alpha = 0.34f),
                                     start = Offset(w * x1, h * y1),
                                     end = Offset(w * x2, h * y2),
                                     strokeWidth = 1.6.dp.toPx()
@@ -2876,15 +3162,15 @@ private fun SingleTeam3DPitchCard(
                             if (rIdx + 1 < rows.size) {
                                 val nextRowPlayers = byRow[rows[rIdx + 1]].orEmpty()
                                 currentRowPlayers.forEach { p1 ->
-                                    val (x1, y1) = compute3DPlayerNormalizedCoords(p1)
+                                    val (x1, y1) = computePlayerPitchNormalizedCoords(p1, rowMax)
                                     val closestNext = nextRowPlayers.minByOrNull { p2 ->
-                                        val (x2, _) = compute3DPlayerNormalizedCoords(p2)
+                                        val (x2, _) = computePlayerPitchNormalizedCoords(p2, rowMax)
                                         abs(x1 - x2)
                                     }
                                     if (closestNext != null) {
-                                        val (x2, y2) = compute3DPlayerNormalizedCoords(closestNext)
+                                        val (x2, y2) = computePlayerPitchNormalizedCoords(closestNext, rowMax)
                                         drawLine(
-                                            color = passingNetColor.copy(alpha = 0.26f),
+                                            color = passingNetColor.copy(alpha = 0.28f),
                                             start = Offset(w * x1, h * y1),
                                             end = Offset(w * x2, h * y2),
                                             strokeWidth = 1.5.dp.toPx()
@@ -2900,15 +3186,15 @@ private fun SingleTeam3DPitchCard(
                 val formattedFormation = formation.split("-").joinToString(" - ")
                 Text(
                     text = "${teamName.uppercase()} • TACTICAL PITCH",
-                    color = KickoffMistSilver.copy(alpha = 0.55f),
-                    fontSize = 10.sp,
+                    color = KickoffMistSilver.copy(alpha = 0.62f),
+                    fontSize = if (isTvEdition) 11.5.sp else 9.5.sp,
                     fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = 1.2.sp,
+                    letterSpacing = 1.1.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 14.dp, bottom = 12.dp)
+                        .padding(start = 14.dp, bottom = 10.dp)
                 )
 
                 Surface(
@@ -2917,20 +3203,20 @@ private fun SingleTeam3DPitchCard(
                     border = BorderStroke(0.8.dp, KickoffEmeraldBorder),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(end = 14.dp, bottom = 8.dp)
+                        .padding(end = 14.dp, bottom = 7.dp)
                 ) {
                     Text(
                         text = formattedFormation,
                         color = KickoffFloodlightVolt,
-                        fontSize = 11.5.sp,
+                        fontSize = if (isTvEdition) 13.sp else 11.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 3.5.dp)
                     )
                 }
 
-                // 3. Starting XI Pitch Player Nodes
+                // 3. Starting XI Frameless Pitch Player Nodes
                 startingXI.forEach { player ->
-                    val (xFraction, yFraction) = compute3DPlayerNormalizedCoords(player)
+                    val (xFraction, yFraction) = computePlayerPitchNormalizedCoords(player, rowMax)
                     PitchPlayerAvatarNode(
                         player = player,
                         xPos = pitchW * xFraction,
@@ -2938,6 +3224,7 @@ private fun SingleTeam3DPitchCard(
                         shirtColor = if (player.positionCode == "GK") gkColor else kitPrimaryColor,
                         ringColor = KickoffMistSilver,
                         isSingleTeamMode = true,
+                        isTvEdition = isTvEdition,
                         isPlayedOrLive = isPlayedOrLive,
                         isSelected = selectedPlayer?.playerId == player.playerId,
                         onClick = { onSelectPlayer(player) }
@@ -3046,6 +3333,13 @@ private fun TacticalEndZoneTeamBar(
     }
 }
 
+/**
+ * Frameless player portrait / cutout avatar:
+ * - Zero circular black disc wrapper and zero circular border ring.
+ * - Uses host-scoped Coil headers (`Referer` ONLY for `sofascore.com` hosts).
+ * - Renders real portraits with `ContentScale.Crop` + `Alignment.TopCenter` anchored by a soft turf shadow
+ *   and subtle bottom edge fade into the nameplate, or a sleek frameless kit jersey silhouette on fallback.
+ */
 @Composable
 private fun PlayerCircularAvatarMedallion(
     photoUrl: String,
@@ -3053,39 +3347,88 @@ private fun PlayerCircularAvatarMedallion(
     jerseyNumber: Int,
     primaryColor: Color,
     ringColor: Color,
-    sizeDp: Int
+    sizeDp: Int,
+    isMvp: Boolean = false,
+    isFocusedOrSelected: Boolean = false
 ) {
     val context = LocalContext.current
-    val targetPx = with(LocalDensity.current) { sizeDp.dp.roundToPx().coerceAtLeast(64) }
+    val targetPx = with(LocalDensity.current) { (sizeDp * 2).dp.roundToPx().coerceAtLeast(96) }
     val imageRequest = remember(photoUrl, context, targetPx) {
-        if (photoUrl.isNotBlank()) {
-            ImageRequest.Builder(context)
-                .data(photoUrl)
-                .size(targetPx, targetPx)
-                .memoryCachePolicy(coil.request.CachePolicy.ENABLED)
-                .diskCachePolicy(coil.request.CachePolicy.ENABLED)
-                .addHeader("User-Agent", "Mozilla/5.0 (Linux; Android 14)")
-                .addHeader("Referer", "https://www.sofascore.com/")
-                .crossfade(true)
-                .build()
-        } else {
-            null
-        }
+        buildPlayerPortraitImageRequest(
+            context = context,
+            photoUrl = photoUrl,
+            targetPx = targetPx
+        )
     }
+    val portraitShape = RoundedCornerShape(
+        topStart = 12.dp,
+        topEnd = 12.dp,
+        bottomStart = 14.dp,
+        bottomEnd = 14.dp
+    )
 
-    Surface(
-        color = KickoffPitchBlack,
-        shape = CircleShape,
-        border = BorderStroke(1.8.dp, ringColor),
+    Box(
+        contentAlignment = Alignment.BottomCenter,
         modifier = Modifier.size(sizeDp.dp)
     ) {
+        // Grounding turf shadow + optional MVP golden ambient glow / TV focus halo (never a black ring!)
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val w = size.width
+            val h = size.height
+
+            if (isFocusedOrSelected) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            KickoffPitchEmerald.copy(alpha = 0.50f),
+                            KickoffTrophyGold.copy(alpha = 0.24f),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.5f, h * 0.50f),
+                        radius = w * 0.66f
+                    ),
+                    radius = w * 0.66f,
+                    center = Offset(w * 0.5f, h * 0.50f)
+                )
+            } else if (isMvp) {
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            KickoffTrophyGold.copy(alpha = 0.42f),
+                            KickoffFloodlightVolt.copy(alpha = 0.14f),
+                            Color.Transparent
+                        ),
+                        center = Offset(w * 0.5f, h * 0.52f),
+                        radius = w * 0.64f
+                    ),
+                    radius = w * 0.64f,
+                    center = Offset(w * 0.5f, h * 0.52f)
+                )
+            }
+
+            // Soft radial shadow beneath shoulders anchoring the portrait onto the pitch grass
+            drawOval(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        Color.Black.copy(alpha = 0.44f),
+                        Color.Black.copy(alpha = 0.16f),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.5f, h * 0.88f),
+                    radius = w * 0.48f
+                ),
+                topLeft = Offset(w * 0.08f, h * 0.72f),
+                size = Size(w * 0.84f, h * 0.28f)
+            )
+        }
+
         if (imageRequest != null) {
             var showFallback by remember(photoUrl) { mutableStateOf(true) }
             Box(
-                contentAlignment = Alignment.Center,
+                contentAlignment = Alignment.BottomCenter,
                 modifier = Modifier
                     .fillMaxSize()
-                    .clip(CircleShape)
+                    .clip(portraitShape)
             ) {
                 if (showFallback) {
                     TacticalAthletePortraitAvatar(
@@ -3098,12 +3441,28 @@ private fun PlayerCircularAvatarMedallion(
                     model = imageRequest,
                     contentDescription = playerName,
                     contentScale = ContentScale.Crop,
+                    alignment = Alignment.TopCenter,
                     onSuccess = { showFallback = false },
                     onError = { showFallback = true },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(CircleShape)
+                    modifier = Modifier.fillMaxSize()
                 )
+                if (!showFallback) {
+                    // Subtle soft bottom edge fade integrating the portrait smoothly into the nameplate
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height((sizeDp * 0.24f).dp)
+                            .align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(
+                                        Color.Transparent,
+                                        KickoffPitchBlack.copy(alpha = 0.36f)
+                                    )
+                                )
+                            )
+                    )
+                }
             }
         } else {
             TacticalAthletePortraitAvatar(
@@ -3115,6 +3474,10 @@ private fun PlayerCircularAvatarMedallion(
     }
 }
 
+/**
+ * Sleek frameless team-tinted football kit jersey silhouette drawn directly onto the turf
+ * with soft drop shadow, subtle collar/sleeve detail, and crisp jersey number (zero black circle wrapper).
+ */
 @Composable
 private fun TacticalAthletePortraitAvatar(
     playerName: String,
@@ -3133,74 +3496,119 @@ private fun TacticalAthletePortraitAvatar(
 
     Box(
         contentAlignment = Alignment.Center,
-        modifier = Modifier
-            .fillMaxSize()
-            .background(
-                Brush.radialGradient(
-                    colors = listOf(
-                        KickoffTurfSurface,
-                        KickoffPitchBlack
-                    )
-                )
-            )
+        modifier = Modifier.fillMaxSize()
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
             val w = size.width
             val h = size.height
 
+            // Soft drop shadow offset behind the jersey silhouette
+            val shadowPath = Path().apply {
+                moveTo(w * 0.30f, h * 0.22f)
+                lineTo(w * 0.08f, h * 0.40f)
+                lineTo(w * 0.20f, h * 0.56f)
+                lineTo(w * 0.27f, h * 0.48f)
+                lineTo(w * 0.27f, h * 0.92f)
+                lineTo(w * 0.77f, h * 0.92f)
+                lineTo(w * 0.77f, h * 0.48f)
+                lineTo(w * 0.84f, h * 0.56f)
+                lineTo(w * 0.96f, h * 0.40f)
+                lineTo(w * 0.74f, h * 0.22f)
+                close()
+            }
+            drawPath(
+                path = shadowPath,
+                color = Color.Black.copy(alpha = 0.28f)
+            )
+
+            // Main sculpted kit jersey torso & sleeves
             val jerseyPath = Path().apply {
-                moveTo(w * 0.28f, h * 0.22f)
-                lineTo(w * 0.10f, h * 0.38f)
-                lineTo(w * 0.20f, h * 0.52f)
-                lineTo(w * 0.27f, h * 0.45f)
-                lineTo(w * 0.27f, h * 0.86f)
-                lineTo(w * 0.73f, h * 0.86f)
+                moveTo(w * 0.33f, h * 0.16f)
+                quadraticTo(w * 0.50f, h * 0.28f, w * 0.67f, h * 0.16f)
+                lineTo(w * 0.74f, h * 0.19f)
+                lineTo(w * 0.93f, h * 0.36f)
+                lineTo(w * 0.81f, h * 0.53f)
                 lineTo(w * 0.73f, h * 0.45f)
-                lineTo(w * 0.80f, h * 0.52f)
-                lineTo(w * 0.90f, h * 0.38f)
-                lineTo(w * 0.72f, h * 0.22f)
+                lineTo(w * 0.73f, h * 0.89f)
+                lineTo(w * 0.27f, h * 0.89f)
+                lineTo(w * 0.27f, h * 0.45f)
+                lineTo(w * 0.19f, h * 0.53f)
+                lineTo(w * 0.07f, h * 0.36f)
+                lineTo(w * 0.26f, h * 0.19f)
                 close()
             }
             drawPath(
                 path = jerseyPath,
-                color = kitColor
+                brush = Brush.verticalGradient(
+                    colors = listOf(
+                        kitColor.copy(alpha = 0.96f),
+                        Color(
+                            red = (kitColor.red * 0.68f).coerceIn(0f, 1f),
+                            green = (kitColor.green * 0.68f).coerceIn(0f, 1f),
+                            blue = (kitColor.blue * 0.68f).coerceIn(0f, 1f),
+                            alpha = 0.98f
+                        )
+                    ),
+                    startY = h * 0.15f,
+                    endY = h * 0.90f
+                )
             )
+            // Subtle kit trim outline
             drawPath(
                 path = jerseyPath,
-                color = KickoffFloodlightWhite.copy(alpha = 0.32f),
-                style = Stroke(width = w * 0.035f)
+                color = KickoffFloodlightWhite.copy(alpha = 0.42f),
+                style = Stroke(width = 1.2.dp.toPx())
             )
-            drawCircle(
-                color = KickoffPitchBlack,
-                radius = w * 0.10f,
-                center = Offset(w * 0.50f, h * 0.22f)
+            // Collar V-neck trim detail
+            val collarPath = Path().apply {
+                moveTo(w * 0.35f, h * 0.18f)
+                quadraticTo(w * 0.50f, h * 0.30f, w * 0.65f, h * 0.18f)
+            }
+            drawPath(
+                path = collarPath,
+                color = KickoffFloodlightWhite.copy(alpha = 0.70f),
+                style = Stroke(width = 1.4.dp.toPx())
+            )
+            // Subtle sleeve cuff accents
+            drawLine(
+                color = KickoffFloodlightWhite.copy(alpha = 0.45f),
+                start = Offset(w * 0.10f, h * 0.38f),
+                end = Offset(w * 0.19f, h * 0.50f),
+                strokeWidth = 1.3.dp.toPx()
+            )
+            drawLine(
+                color = KickoffFloodlightWhite.copy(alpha = 0.45f),
+                start = Offset(w * 0.90f, h * 0.38f),
+                end = Offset(w * 0.81f, h * 0.50f),
+                strokeWidth = 1.3.dp.toPx()
             )
         }
 
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(top = 3.dp)
+            modifier = Modifier.padding(top = 6.dp)
         ) {
             if (jerseyNumber > 0) {
                 Text(
                     text = jerseyNumber.toString(),
                     color = KickoffFloodlightWhite,
-                    fontSize = 10.sp,
-                    lineHeight = 10.sp,
+                    fontSize = 12.sp,
+                    lineHeight = 12.sp,
                     fontWeight = FontWeight.ExtraBold,
                     style = TabularNumeralTextStyle,
                     maxLines = 1
                 )
+            } else {
+                Text(
+                    text = initials,
+                    color = KickoffFloodlightWhite.copy(alpha = 0.95f),
+                    fontSize = 9.5.sp,
+                    lineHeight = 10.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1
+                )
             }
-            Text(
-                text = initials,
-                color = KickoffFloodlightWhite.copy(alpha = 0.92f),
-                fontSize = if (jerseyNumber > 0) 6.5.sp else 9.sp,
-                lineHeight = 7.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
         }
     }
 }
@@ -3213,19 +3621,46 @@ private fun PitchPlayerAvatarNode(
     shirtColor: Color,
     ringColor: Color,
     isSingleTeamMode: Boolean,
+    isTvEdition: Boolean = false,
     isPlayedOrLive: Boolean,
     isSelected: Boolean,
     onClick: () -> Unit
 ) {
-    val avatarSizeDp = if (isSingleTeamMode) 42 else 34
-    val nodeW = if (isSingleTeamMode) 84.dp else 72.dp
-    val nodeH = if (isSingleTeamMode) 68.dp else 52.dp
-    val ratingColor = ratingBadgeColor(player.rating)
-    val effectiveRingColor = when {
-        isSelected -> KickoffFloodlightVolt
-        player.isMvp && isPlayedOrLive -> KickoffFloodlightVolt
-        else -> ringColor
+    val isCompactFiveRow = !isTvEdition && player.colCountInRow >= 5
+    val avatarSizeDp = when {
+        isTvEdition -> 56
+        isCompactFiveRow -> 42
+        isSingleTeamMode -> 46
+        else -> 38
     }
+    val nodeW = when {
+        isTvEdition -> 112.dp
+        isCompactFiveRow -> 68.dp
+        isSingleTeamMode -> 82.dp
+        else -> 72.dp
+    }
+    val nodeH = when {
+        isTvEdition -> 92.dp
+        else -> 78.dp
+    }
+    val avatarContainerW = when {
+        isTvEdition -> 84.dp
+        isCompactFiveRow -> 62.dp
+        else -> 70.dp
+    }
+
+    var isFocused by remember(player.playerId) { mutableStateOf(false) }
+    val focusScale by animateFloatAsState(
+        targetValue = if (isTvEdition && isFocused) 1.09f else if (isSelected) 1.04f else 1.0f,
+        animationSpec = spring(
+            dampingRatio = Spring.DampingRatioLowBouncy,
+            stiffness = Spring.StiffnessMediumLow
+        ),
+        label = "pitch_player_node_scale"
+    )
+    val isMvpHighlighted = player.isMvp && isPlayedOrLive
+    val isHighlighted = isSelected || isFocused
+    val ratingColor = ratingBadgeColor(player.rating)
 
     Box(
         contentAlignment = Alignment.TopCenter,
@@ -3233,6 +3668,12 @@ private fun PitchPlayerAvatarNode(
             .width(nodeW)
             .height(nodeH)
             .offset(x = xPos - nodeW / 2, y = yPos - nodeH / 2)
+            .graphicsLayer {
+                scaleX = focusScale
+                scaleY = focusScale
+            }
+            .onFocusChanged { isFocused = it.isFocused }
+            .focusable()
             .clickable { onClick() }
             .testTag("pitch_player_${player.playerId}")
     ) {
@@ -3240,162 +3681,202 @@ private fun PitchPlayerAvatarNode(
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Box(
-                contentAlignment = Alignment.Center,
+                contentAlignment = Alignment.BottomCenter,
                 modifier = Modifier
-                    .width(if (isSingleTeamMode) 64.dp else 56.dp)
-                    .height(if (isSingleTeamMode) 44.dp else 36.dp)
+                    .width(avatarContainerW)
+                    .height((avatarSizeDp + 4).dp)
             ) {
                 PlayerCircularAvatarMedallion(
                     photoUrl = player.photoUrl,
                     playerName = player.name,
                     jerseyNumber = player.jerseyNumber,
                     primaryColor = shirtColor,
-                    ringColor = effectiveRingColor,
-                    sizeDp = avatarSizeDp
+                    ringColor = ringColor,
+                    sizeDp = avatarSizeDp,
+                    isMvp = isMvpHighlighted,
+                    isFocusedOrSelected = isHighlighted
                 )
 
-                // Top-Right Circular Jersey Number Badge (#10, #9, #11)
-                Surface(
-                    color = KickoffFloodlightWhite,
-                    shape = CircleShape,
-                    border = BorderStroke(1.dp, KickoffPitchBlack.copy(alpha = 0.55f)),
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .offset(x = (-1).dp, y = (-1).dp)
-                        .size(if (isSingleTeamMode) 18.dp else 15.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "#${player.jerseyNumber}",
-                            color = KickoffPitchBlack,
-                            fontSize = if (isSingleTeamMode) 7.5.sp else 6.5.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                    }
-                }
-
-                // Top-Left Badge: MVP uses KickoffFloodlightVolt (#D4FF33) with #070B0A text
-                if (isPlayedOrLive) {
+                // Top-Left Rating / Pre-Match Captain Pill (cleanly positioned outside face zone)
+                if (isPlayedOrLive && player.rating > 0.0) {
                     Surface(
-                        color = if (player.isMvp) KickoffFloodlightVolt else ratingColor,
-                        shape = RoundedCornerShape(4.dp),
-                        border = BorderStroke(0.6.dp, KickoffEmeraldBorder),
+                        color = if (isMvpHighlighted) KickoffTrophyGold else ratingColor,
+                        shape = RoundedCornerShape(5.dp),
+                        border = BorderStroke(
+                            width = 0.6.dp,
+                            color = if (isMvpHighlighted) KickoffFloodlightWhite.copy(alpha = 0.7f) else KickoffEmeraldBorder
+                        ),
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .offset(x = 0.dp, y = (-1).dp)
+                            .offset(x = 0.dp, y = 0.dp)
                     ) {
                         Text(
-                            text = if (player.isMvp) "${String.format(Locale.US, "%.1f", player.rating)} ★ MVP"
-                            else String.format(Locale.US, "%.1f", player.rating),
-                            color = if (player.isMvp) KickoffPitchBlack else KickoffFloodlightWhite,
-                            fontSize = 7.sp,
+                            text = String.format(Locale.US, "%.1f", player.rating),
+                            color = if (isMvpHighlighted) KickoffPitchBlack else KickoffFloodlightWhite,
+                            fontSize = if (isTvEdition) 9.sp else 7.sp,
                             fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 3.5.dp, vertical = 0.5.dp)
+                            style = TabularNumeralTextStyle,
+                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
                     }
-
-                    // Bottom-Left Live Event Indicator (Yellow/Red Card or Subbed Off arrow)
-                    if (player.hasRedCard || player.hasYellowCard || player.subbedOffMinute != null) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .offset(x = 2.dp, y = 0.dp)
-                        ) {
-                            when {
-                                player.hasRedCard -> Box(
-                                    modifier = Modifier
-                                        .size(width = 6.dp, height = 8.dp)
-                                        .clip(RoundedCornerShape(1.5.dp))
-                                        .background(KickoffLiveCrimson)
-                                )
-                                player.hasYellowCard -> Box(
-                                    modifier = Modifier
-                                        .size(width = 6.dp, height = 8.dp)
-                                        .clip(RoundedCornerShape(1.5.dp))
-                                        .background(KickoffTrophyGold)
-                                )
-                                player.subbedOffMinute != null -> Surface(
-                                    color = KickoffPitchBlack,
-                                    shape = CircleShape,
-                                    border = BorderStroke(0.5.dp, KickoffLiveCrimson)
-                                ) {
-                                    Text(
-                                        text = "▼",
-                                        color = KickoffLiveCrimson,
-                                        fontSize = 6.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.padding(horizontal = 2.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    // Pre-match: subtle Captain / Position badge on top-left
+                } else if (player.isCaptain) {
                     Surface(
-                        color = if (player.isCaptain) KickoffPitchEmerald else KickoffPitchBlack,
-                        shape = CircleShape,
-                        border = BorderStroke(0.7.dp, KickoffEmeraldBorder),
+                        color = KickoffPitchEmerald,
+                        shape = RoundedCornerShape(5.dp),
+                        border = BorderStroke(0.6.dp, KickoffPitchBlack.copy(alpha = 0.5f)),
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .offset(x = 1.dp, y = 0.dp)
                     ) {
                         Text(
-                            text = if (player.isCaptain) "C" else player.positionCode.take(2),
-                            color = if (player.isCaptain) KickoffPitchBlack else KickoffFloodlightWhite,
-                            fontSize = 6.5.sp,
+                            text = "C",
+                            color = KickoffPitchBlack,
+                            fontSize = if (isTvEdition) 8.5.sp else 7.sp,
                             fontWeight = FontWeight.ExtraBold,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
+                    }
+                }
+
+                // Outer Right Shoulder Event Marker (Card / Sub-Off Arrow — never covers face or collides laterally)
+                if (isPlayedOrLive && (player.hasRedCard || player.hasYellowCard || player.subbedOffMinute != null)) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 0.dp, y = (-2).dp)
+                    ) {
+                        if (player.hasRedCard) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = if (isTvEdition) 7.dp else 6.dp, height = if (isTvEdition) 10.dp else 8.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(KickoffLiveCrimson)
+                            )
+                        } else if (player.hasYellowCard) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = if (isTvEdition) 7.dp else 6.dp, height = if (isTvEdition) 10.dp else 8.dp)
+                                    .clip(RoundedCornerShape(1.5.dp))
+                                    .background(KickoffTrophyGold)
+                            )
+                        }
+                        if (player.subbedOffMinute != null) {
+                            Surface(
+                                color = KickoffPitchBlack.copy(alpha = 0.88f),
+                                shape = CircleShape,
+                                border = BorderStroke(0.6.dp, KickoffLiveCrimson)
+                            ) {
+                                Text(
+                                    text = "▼",
+                                    color = KickoffLiveCrimson,
+                                    fontSize = if (isTvEdition) 7.5.sp else 6.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 2.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(2.dp))
 
-            // Crisp Player Name Plate in KickoffPitchBlack with KickoffFloodlightWhite text
+            // Sleek Glass Nameplate Pill with integrated jersey number, goal/assist icons & MVP gold accent
+            val nameplateBorderColor = when {
+                isTvEdition && isFocused -> KickoffTrophyGold
+                isSelected -> KickoffFloodlightVolt
+                isMvpHighlighted -> KickoffTrophyGold
+                else -> KickoffEmeraldBorder.copy(alpha = 0.75f)
+            }
+            val nameplateBorderWidth = when {
+                isTvEdition && isFocused -> 1.6.dp
+                isSelected || isMvpHighlighted -> 1.1.dp
+                else -> 0.6.dp
+            }
+
             Surface(
-                color = KickoffPitchBlack,
-                shape = RoundedCornerShape(6.dp),
-                border = if (isSelected) {
-                    BorderStroke(0.9.dp, KickoffFloodlightVolt)
-                } else {
-                    BorderStroke(0.5.dp, KickoffEmeraldBorder)
-                }
+                color = KickoffPitchBlack.copy(alpha = 0.88f),
+                shape = RoundedCornerShape(7.dp),
+                border = BorderStroke(nameplateBorderWidth, nameplateBorderColor)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 5.5.dp, vertical = 1.5.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.5.dp),
+                    modifier = Modifier.padding(
+                        horizontal = if (isCompactFiveRow) 4.dp else 5.5.dp,
+                        vertical = if (isTvEdition) 2.5.dp else 1.5.dp
+                    )
                 ) {
+                    if (isMvpHighlighted) {
+                        Text(
+                            text = "★",
+                            color = KickoffTrophyGold,
+                            fontSize = if (isTvEdition) 10.sp else 8.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                    if (player.jerseyNumber > 0) {
+                        Text(
+                            text = "${player.jerseyNumber}",
+                            color = if (isMvpHighlighted) KickoffTrophyGold else KickoffMistSilver,
+                            fontSize = if (isTvEdition) 10.5.sp else 8.sp,
+                            fontWeight = FontWeight.Bold,
+                            style = TabularNumeralTextStyle,
+                            maxLines = 1
+                        )
+                    }
+                    Text(
+                        text = player.shortName,
+                        color = KickoffFloodlightWhite,
+                        fontSize = when {
+                            isTvEdition -> 11.5.sp
+                            isCompactFiveRow -> 8.5.sp
+                            else -> 9.5.sp
+                        },
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                     if (isPlayedOrLive && player.goals > 0) {
                         KickoffMatchGoalBallIcon(
-                            modifier = Modifier.size(9.dp),
+                            modifier = Modifier.size(if (isTvEdition) 11.dp else 9.dp),
                             tint = KickoffFloodlightVolt
                         )
                         if (player.goals > 1) {
                             Text(
                                 text = "${player.goals}",
                                 color = KickoffFloodlightVolt,
-                                fontSize = 7.5.sp,
+                                fontSize = if (isTvEdition) 9.sp else 7.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
-                        Spacer(modifier = Modifier.width(3.dp))
                     } else if (isPlayedOrLive && player.assists > 0) {
                         Text(
-                            text = "A ",
+                            text = "A",
                             color = KickoffPitchEmerald,
-                            fontSize = 7.5.sp,
+                            fontSize = if (isTvEdition) 9.sp else 7.5.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
+                }
+            }
+
+            // Crisp Gold-Accented MVP Tag docked cleanly beneath nameplate
+            if (isMvpHighlighted) {
+                Spacer(modifier = Modifier.height(1.dp))
+                Surface(
+                    color = KickoffTrophyGold,
+                    shape = RoundedCornerShape(4.dp)
+                ) {
                     Text(
-                        text = player.shortName,
-                        color = KickoffFloodlightWhite,
-                        fontSize = if (isSingleTeamMode) 9.5.sp else 8.5.sp,
+                        text = "MVP",
+                        color = KickoffPitchBlack,
+                        fontSize = if (isTvEdition) 8.sp else 6.5.sp,
                         fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
+                        letterSpacing = 0.5.sp,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 0.5.dp)
                     )
                 }
             }

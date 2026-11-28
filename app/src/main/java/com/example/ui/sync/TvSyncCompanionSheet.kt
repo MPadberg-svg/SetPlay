@@ -40,17 +40,30 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.CastConnected
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Forward10
 import androidx.compose.material.icons.filled.LinkOff
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Replay10
+import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.SkipNext
+import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Smartphone
+import androidx.compose.material.icons.filled.Stop
+import androidx.compose.material.icons.filled.Subtitles
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.filled.Undo
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
@@ -70,6 +83,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -91,9 +105,18 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.data.sync.DiscoveredTvHost
+import com.example.data.sync.EphemeralPairingSession
+import com.example.data.sync.PairedDeviceRecord
+import com.example.data.sync.PairingQrPayloadV2
+import com.example.data.sync.SyncCryptoEngine
+import com.example.data.sync.SyncPairingController
+import com.example.data.sync.SyncPlaybackErrorCode
 import com.example.data.sync.SyncRole
+import com.example.data.sync.SyncSessionLifecycleState
+import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.ArenaFloodlightLime
 import com.example.ui.theme.Champagne
@@ -115,13 +138,42 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import java.util.Locale
 
+data class ParsedPairingUri(
+    val ip: String,
+    val port: Int,
+    val codeOrPin: String,
+    val v2Payload: PairingQrPayloadV2? = null
+)
+
 /**
- * Sleek, non-intrusive 52.dp "📺 On TV" Companion Bar (`testTag("tv_sync_companion_bar")`).
- * Docks cleanly above `BottomStreamingNav` on the phone when `syncState.role == SyncRole.PHONE_CONTROLLER && syncState.isSyncActive`:
- * - Never traps the user in a full-screen player or remote.
- * - Shows what is currently playing on the TV + streamlined 1-tap controls (`[ ⏮ ]`, `[ ⏭ ]`, `[ ⏯ ]`, `[ 📱 Watch Here ]`, `[ Leave Sync ]`).
- * - Because the TV streams directly from the IPTV server, the user can leave the app for WhatsApp anytime
- *   or pick up the physical TV remote.
+ * Accepts BOTH Sync v2 (`setplay://pair?v=2&...`) and legacy v1 (`setplay://sync?...`) URIs.
+ */
+fun parseAnyPairingUri(raw: String): ParsedPairingUri? {
+    val v2 = SyncPairingController.parsePairingUriV2(raw)
+    if (v2 != null) {
+        return ParsedPairingUri(
+            ip = v2.ip,
+            port = v2.port,
+            codeOrPin = v2.code,
+            v2Payload = v2
+        )
+    }
+    val legacy = TvSyncManager.parseQrPairingPayload(raw) ?: return null
+    return ParsedPairingUri(
+        ip = legacy.first,
+        port = legacy.second,
+        codeOrPin = legacy.third,
+        v2Payload = null
+    )
+}
+
+/**
+ * Sleek, unobtrusive Persistent TV Playback Pill (`testTag("tv_sync_companion_bar")`) for `SetPlayEdition.PHONE`:
+ * - Leaves 100% of the screen above completely free for independent phone browsing (ADR-003).
+ * - Displays TV Now Playing title, live/playing indicator (or subtle amber "Reconnecting..." badge when
+ *   [lifecycleState] is DISCONNECTED/RECONNECTING), quick Play/Pause, Stop, optional Live Zap, Watch Here, and Leave Sync.
+ * - Shows a compact inline error strip with a 1-tap "Resume Previous" button when [tvStateSnapshot.lastErrorCode] != NONE
+ *   and [tvStateSnapshot.hasRollbackStream] is true.
  */
 @Composable
 fun TvSyncCompanionBar(
@@ -132,25 +184,49 @@ fun TvSyncCompanionBar(
     onPullStreamToPhone: () -> Unit = {},
     onLeaveSyncMode: () -> Unit,
     onOpenSyncSheet: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    tvStateSnapshot: TvStateSnapshot = TvStateSnapshot.empty(),
+    lifecycleState: SyncSessionLifecycleState = if (syncState.isSyncActive) {
+        SyncSessionLifecycleState.CONNECTED
+    } else {
+        SyncSessionLifecycleState.UNPAIRED
+    },
+    onStopPlaybackOnTv: () -> Unit = {},
+    onRollbackPreviousOnTv: () -> Unit = {}
 ) {
-    val hasActiveTvStream = syncState.tvNowPlayingStreamId.isNotBlank() || syncState.tvNowPlayingTitle.isNotBlank()
-    val isLiveTvOnTv = syncState.tvNowPlayingType.equals("live", ignoreCase = true)
+    val effectiveTitle = tvStateSnapshot.streamName.ifBlank { syncState.tvNowPlayingTitle }
+    val effectiveStreamId = tvStateSnapshot.streamId.ifBlank { syncState.tvNowPlayingStreamId }
+    val effectiveType = tvStateSnapshot.streamType.ifBlank { syncState.tvNowPlayingType }
+    val effectiveIsPlaying = if (tvStateSnapshot.stateVersion > 0L) {
+        tvStateSnapshot.isPlaying
+    } else {
+        syncState.tvIsPlaying
+    }
+    val hasActiveTvStream = effectiveStreamId.isNotBlank() || effectiveTitle.isNotBlank()
+    val isLiveTvOnTv = effectiveType.equals("live", ignoreCase = true)
     val peerLabel = syncState.connectedPeerName.ifBlank { "Smart TV" }
+    val isReconnecting = lifecycleState == SyncSessionLifecycleState.DISCONNECTED ||
+        lifecycleState == SyncSessionLifecycleState.RECONNECTING
+    val hasPlaybackError = tvStateSnapshot.lastErrorCode != SyncPlaybackErrorCode.NONE
 
-    Box(
+    Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 10.dp, vertical = 2.dp)
-            .testTag("tv_sync_companion_bar")
+            .testTag("tv_sync_companion_bar"),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Surface(
             color = Color(0xF5071722),
-            shape = RoundedCornerShape(18.dp),
+            shape = RoundedCornerShape(24.dp),
             border = BorderStroke(
                 width = 1.2.dp,
                 brush = Brush.horizontalGradient(
-                    listOf(ArenaFloodlightLime, KickoffTropicalTeal, AmberGold)
+                    if (isReconnecting) {
+                        listOf(AmberGold, AmberGold.copy(alpha = 0.55f), KickoffCeruleanBlue)
+                    } else {
+                        listOf(ArenaFloodlightLime, KickoffTropicalTeal, AmberGold)
+                    }
                 )
             ),
             shadowElevation = 10.dp,
@@ -161,31 +237,36 @@ fun TvSyncCompanionBar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // Left: Live Green TV Dot + Status & Now Playing Title
+                // Left: Live/Playing or Amber Reconnecting Indicator + TV Now Playing Title
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onOpenSyncSheet() }
-                        .padding(vertical = 4.dp)
+                        .padding(vertical = 4.dp, horizontal = 2.dp)
                 ) {
+                    val accentDotColor = when {
+                        isReconnecting -> AmberGold
+                        effectiveIsPlaying -> ArenaFloodlightLime
+                        else -> KickoffTropicalTeal
+                    }
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
                             .size(28.dp)
                             .clip(CircleShape)
-                            .background(ArenaFloodlightLime.copy(alpha = 0.18f))
-                            .border(1.dp, ArenaFloodlightLime, CircleShape)
+                            .background(accentDotColor.copy(alpha = 0.18f))
+                            .border(1.dp, accentDotColor, CircleShape)
                     ) {
                         Icon(
                             imageVector = Icons.Default.Tv,
                             contentDescription = "TV Sync Active",
-                            tint = ArenaFloodlightLime,
+                            tint = accentDotColor,
                             modifier = Modifier.size(15.dp)
                         )
                     }
@@ -193,36 +274,75 @@ fun TvSyncCompanionBar(
                     Spacer(modifier = Modifier.width(8.dp))
 
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = if (hasActiveTvStream) {
-                                "📺 On TV: ${syncState.tvNowPlayingTitle}"
-                            } else {
-                                "📺 Synced with $peerLabel — Tap any item to play on TV"
-                            },
-                            color = Color.White,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = if (hasActiveTvStream) {
-                                "Direct TV Stream on $peerLabel • WhatsApp & TV Remote Ready"
-                            } else {
-                                "Ready — Tap any channel, movie or match to play on TV"
-                            },
-                            color = ArenaFloodlightLime,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(accentDotColor)
+                            )
+                            Text(
+                                text = if (hasActiveTvStream) {
+                                    effectiveTitle
+                                } else {
+                                    "TV Ready • $peerLabel"
+                                },
+                                color = Color.White,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                        }
+
+                        if (isReconnecting) {
+                            Surface(
+                                color = AmberGold.copy(alpha = 0.20f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(0.7.dp, AmberGold.copy(alpha = 0.75f)),
+                                modifier = Modifier
+                                    .padding(top = 1.dp)
+                                    .testTag("tv_sync_reconnecting_badge")
+                            ) {
+                                Text(
+                                    text = "Reconnecting...",
+                                    color = AmberGold,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        } else {
+                            Text(
+                                text = when {
+                                    lifecycleState == SyncSessionLifecycleState.SWITCHING_MEDIA ->
+                                        "Switching on $peerLabel..."
+                                    hasActiveTvStream && effectiveIsPlaying && isLiveTvOnTv ->
+                                        "LIVE on $peerLabel • Tap for TV Remote"
+                                    hasActiveTvStream && effectiveIsPlaying ->
+                                        "Playing on $peerLabel • Browse freely"
+                                    hasActiveTvStream ->
+                                        "Paused on $peerLabel • Tap for TV Remote"
+                                    else ->
+                                        "Paired with $peerLabel • Tap any stream to play on TV"
+                                },
+                                color = ArenaFloodlightLime,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
 
                 Spacer(modifier = Modifier.width(6.dp))
 
-                // Right: Streamlined Action Pills
+                // Right: Compact Quick Transport & Session Controls
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -243,11 +363,11 @@ fun TvSyncCompanionBar(
                                 .testTag("tv_sync_zap_prev_btn")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "⏮",
-                                    color = PaleGold,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold
+                                Icon(
+                                    imageVector = Icons.Default.SkipPrevious,
+                                    contentDescription = "Previous TV Channel",
+                                    tint = PaleGold,
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
@@ -267,17 +387,17 @@ fun TvSyncCompanionBar(
                                 .testTag("tv_sync_zap_next_btn")
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = "⏭",
-                                    color = PaleGold,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.ExtraBold
+                                Icon(
+                                    imageVector = Icons.Default.SkipNext,
+                                    contentDescription = "Next TV Channel",
+                                    tint = PaleGold,
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
                     }
 
-                    // 1. Play / Pause on TV Pill
+                    // Quick Play / Pause Toggle on TV
                     Surface(
                         color = AmberGold,
                         shape = CircleShape,
@@ -293,15 +413,40 @@ fun TvSyncCompanionBar(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = if (syncState.tvIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                                contentDescription = if (syncState.tvIsPlaying) "Pause TV" else "Play TV",
+                                imageVector = if (effectiveIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                contentDescription = if (effectiveIsPlaying) "Pause TV" else "Play TV",
                                 tint = DarkGraphite,
                                 modifier = Modifier.size(17.dp)
                             )
                         }
                     }
 
-                    // 2. Pull Stream from TV to Phone ("[ 📱 Watch Here ]")
+                    // Quick Stop Playback on TV
+                    Surface(
+                        color = KickoffOceanElevated,
+                        shape = CircleShape,
+                        border = BorderStroke(0.9.dp, Color(0xFFFF8A8A).copy(alpha = 0.70f)),
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .tvFocusableControl(
+                                accentColor = LiveRed,
+                                shape = CircleShape,
+                                onClick = onStopPlaybackOnTv
+                            )
+                            .testTag("tv_sync_stop_btn")
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Default.Stop,
+                                contentDescription = "Stop TV Playback",
+                                tint = Color(0xFFFF9E9E),
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+
+                    // Pull Stream from TV to Phone ("Watch Here")
                     Surface(
                         color = KickoffTropicalTeal.copy(alpha = if (hasActiveTvStream) 0.22f else 0.12f),
                         shape = RoundedCornerShape(50),
@@ -317,7 +462,7 @@ fun TvSyncCompanionBar(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Default.Smartphone,
@@ -325,47 +470,116 @@ fun TvSyncCompanionBar(
                                 tint = KickoffTropicalTeal,
                                 modifier = Modifier.size(13.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
+                            Spacer(modifier = Modifier.width(3.dp))
                             Text(
                                 text = "Watch Here",
                                 color = Color.White,
-                                fontSize = 10.sp,
+                                fontSize = 9.5.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
                     }
 
-                    // 3. Leave Sync Mode Pill
+                    // Leave Sync Mode
                     Surface(
                         color = LiveRed.copy(alpha = 0.18f),
-                        shape = RoundedCornerShape(50),
+                        shape = CircleShape,
                         border = BorderStroke(0.9.dp, LiveRed.copy(alpha = 0.70f)),
                         modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .tvFocusablePill(
+                            .size(30.dp)
+                            .clip(CircleShape)
+                            .tvFocusableControl(
                                 accentColor = LiveRed,
-                                shape = RoundedCornerShape(50),
+                                shape = CircleShape,
                                 onClick = onLeaveSyncMode
                             )
                             .testTag("tv_sync_leave_btn")
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                        ) {
+                        Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 imageVector = Icons.Default.LinkOff,
                                 contentDescription = "Leave Sync",
                                 tint = Color(0xFFFF8A8A),
-                                modifier = Modifier.size(13.dp)
+                                modifier = Modifier.size(14.dp)
                             )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = "Leave Sync",
-                                color = Color(0xFFFFB4B4),
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compact inline playback error strip with 1-tap "Resume Previous" rollback button
+        AnimatedVisibility(visible = hasPlaybackError) {
+            Surface(
+                color = Color(0xF5260C12),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, LiveRed.copy(alpha = 0.85f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_sync_inline_error_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Warning,
+                            contentDescription = "TV Playback Error",
+                            tint = AmberGold,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Text(
+                            text = tvStateSnapshot.lastErrorMessage.ifBlank {
+                                "TV playback issue (${tvStateSnapshot.lastErrorCode.name})"
+                            },
+                            color = Color(0xFFFFD4D4),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (tvStateSnapshot.hasRollbackStream) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = AmberGold,
+                            shape = RoundedCornerShape(50),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .tvFocusablePill(
+                                    accentColor = AmberGold,
+                                    shape = RoundedCornerShape(50),
+                                    onClick = onRollbackPreviousOnTv
+                                )
+                                .testTag("tv_sync_resume_previous_btn")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Undo,
+                                    contentDescription = "Resume Previous Stream",
+                                    tint = DarkGraphite,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(
+                                    text = "Resume Previous",
+                                    color = DarkGraphite,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
                         }
                     }
                 }
@@ -376,12 +590,14 @@ fun TvSyncCompanionBar(
 
 /**
  * Strict Device-Context Separated ModalBottomSheet (`testTag("tv_sync_modal_sheet")`):
- * - On `SetPlayEdition.PHONE` (`SetPlay-Phone.apk`):
- *   Renders ONLY the Phone Controller UI (1-Tap Reconnect, Live Camera QR Scanner, Auto-Discovered LAN TVs, and Manual IP + 6-Digit PIN).
- *   Never shows TV Host QR generation on a phone.
- * - On `SetPlayEdition.TV` (`SetPlay-TV.apk`):
- *   Renders ONLY the TV Host Receiver UI (Reversible 21x21 `TvQrCodeCanvas`, 6-Digit Pairing Code, and TV Home Wi-Fi IP).
- *   Never shows phone manual IP inputs or camera buttons on a television.
+ * - On `SetPlayEdition.PHONE`:
+ *   • Connected: Expanded TV Control Sheet separating "Control TV Playback" and "Send Current Page to TV",
+ *     plus "Disconnect & Forget TV" (keeps TV playback uninterrupted).
+ *   • Unpaired: Auto-discovered LAN TVs (NsdManager), 6-character Crockford Base32 input (`XXX-XXX`),
+ *     and QR scanner accepting both v2 (`setplay://pair?v=2&...`) and legacy (`setplay://sync?...`) URIs.
+ * - On `SetPlayEdition.TV`:
+ *   • Displays rotating 90-second Crockford Base32 pairing code (`XXX-XXX`) with countdown, 4-char visual
+ *     fingerprint, reversible QR code, and D-pad focusable "Paired Phones" list (up to 5 devices with Revoke).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -400,7 +616,24 @@ fun TvSyncModalSheet(
     onConnectToTv: (ip: String, port: Int, pin: String) -> Unit,
     onReconnectLastTv: () -> Unit,
     onLeaveSyncMode: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    tvStateSnapshot: TvStateSnapshot = TvStateSnapshot.empty(),
+    lifecycleState: SyncSessionLifecycleState = if (syncState.isSyncActive) {
+        SyncSessionLifecycleState.CONNECTED
+    } else {
+        SyncSessionLifecycleState.UNPAIRED
+    },
+    activePairingSession: EphemeralPairingSession? = null,
+    pairedDevices: List<PairedDeviceRecord> = emptyList(),
+    currentPhoneScreenName: String = "HOME",
+    onControlTvPlayback: (action: String, value: String, seekSeconds: Int) -> Unit = { _, _, _ -> },
+    onStopTvPlayback: () -> Unit = {},
+    onSendCurrentPageToTv: () -> Unit = {},
+    onRollbackPreviousOnTv: () -> Unit = {},
+    onRequestTakeControlLease: () -> Unit = {},
+    onDisconnectAndForgetTv: () -> Unit = onLeaveSyncMode,
+    onRevokePairedDevice: (deviceId: String) -> Unit = {},
+    onRotatePairingSession: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val effectiveEdition = if (defaultToTvHostTab) SetPlayEdition.TV else activeEdition
@@ -409,7 +642,9 @@ fun TvSyncModalSheet(
         mutableStateOf(savedTvHostSummary?.first ?: "")
     }
     var pinInput by remember(savedTvHostSummary) {
-        mutableStateOf(savedTvHostSummary?.third ?: "")
+        mutableStateOf(
+            savedTvHostSummary?.third?.let { SyncCryptoEngine.formatCrockfordCode(it) } ?: ""
+        )
     }
     var showCameraScanner by remember { mutableStateOf(false) }
 
@@ -421,38 +656,102 @@ fun TvSyncModalSheet(
         }
     }
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = KickoffOceanBase,
-        modifier = Modifier.testTag("tv_sync_modal_sheet")
-    ) {
-        TvSyncSheetContent(
-            syncState = syncState,
-            qrPayload = qrPayload,
-            hasSavedTvHost = hasSavedTvHost,
-            savedTvHostName = savedTvHostName,
-            savedTvHostSummary = savedTvHostSummary,
-            statusErrorMessage = statusErrorMessage,
-            activeEdition = effectiveEdition,
-            isHomeLanConnected = isHomeLanConnected,
-            ipInput = ipInput,
-            onIpInputChange = { ipInput = it },
-            pinInput = pinInput,
-            onPinInputChange = { pinInput = it },
-            showCameraScanner = showCameraScanner,
-            onToggleCameraScanner = { showCameraScanner = !showCameraScanner },
-            onConnectToTv = onConnectToTv,
-            onReconnectLastTv = onReconnectLastTv,
-            onLeaveSyncMode = onLeaveSyncMode,
-            onDismiss = onDismiss
-        )
+    if (effectiveEdition == SetPlayEdition.TV) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .testTag("tv_sync_modal_sheet")
+        ) {
+            TvRightSideDrawer(
+                visible = true,
+                title = "Phone-to-TV Sync",
+                subtitle = "Scan QR or enter pairing code on your phone",
+                widthDp = 480.dp,
+                onDismiss = onDismiss
+            ) {
+                TvSyncSheetContent(
+                    syncState = syncState,
+                    qrPayload = qrPayload,
+                    hasSavedTvHost = hasSavedTvHost,
+                    savedTvHostName = savedTvHostName,
+                    savedTvHostSummary = savedTvHostSummary,
+                    statusErrorMessage = statusErrorMessage,
+                    activeEdition = effectiveEdition,
+                    isHomeLanConnected = isHomeLanConnected,
+                    ipInput = ipInput,
+                    onIpInputChange = { ipInput = it },
+                    pinInput = pinInput,
+                    onPinInputChange = { pinInput = it },
+                    showCameraScanner = showCameraScanner,
+                    onToggleCameraScanner = { showCameraScanner = !showCameraScanner },
+                    onConnectToTv = onConnectToTv,
+                    onReconnectLastTv = onReconnectLastTv,
+                    onLeaveSyncMode = onLeaveSyncMode,
+                    onDismiss = onDismiss,
+                    tvStateSnapshot = tvStateSnapshot,
+                    lifecycleState = lifecycleState,
+                    activePairingSession = activePairingSession,
+                    pairedDevices = pairedDevices,
+                    currentPhoneScreenName = currentPhoneScreenName,
+                    onControlTvPlayback = onControlTvPlayback,
+                    onStopTvPlayback = onStopTvPlayback,
+                    onSendCurrentPageToTv = onSendCurrentPageToTv,
+                    onRollbackPreviousOnTv = onRollbackPreviousOnTv,
+                    onRequestTakeControlLease = onRequestTakeControlLease,
+                    onDisconnectAndForgetTv = onDisconnectAndForgetTv,
+                    onRevokePairedDevice = onRevokePairedDevice,
+                    onRotatePairingSession = onRotatePairingSession,
+                    enableInternalScroll = false
+                )
+            }
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            sheetState = sheetState,
+            containerColor = KickoffOceanBase,
+            modifier = Modifier.testTag("tv_sync_modal_sheet")
+        ) {
+            TvSyncSheetContent(
+                syncState = syncState,
+                qrPayload = qrPayload,
+                hasSavedTvHost = hasSavedTvHost,
+                savedTvHostName = savedTvHostName,
+                savedTvHostSummary = savedTvHostSummary,
+                statusErrorMessage = statusErrorMessage,
+                activeEdition = effectiveEdition,
+                isHomeLanConnected = isHomeLanConnected,
+                ipInput = ipInput,
+                onIpInputChange = { ipInput = it },
+                pinInput = pinInput,
+                onPinInputChange = { pinInput = it },
+                showCameraScanner = showCameraScanner,
+                onToggleCameraScanner = { showCameraScanner = !showCameraScanner },
+                onConnectToTv = onConnectToTv,
+                onReconnectLastTv = onReconnectLastTv,
+                onLeaveSyncMode = onLeaveSyncMode,
+                onDismiss = onDismiss,
+                tvStateSnapshot = tvStateSnapshot,
+                lifecycleState = lifecycleState,
+                activePairingSession = activePairingSession,
+                pairedDevices = pairedDevices,
+                currentPhoneScreenName = currentPhoneScreenName,
+                onControlTvPlayback = onControlTvPlayback,
+                onStopTvPlayback = onStopTvPlayback,
+                onSendCurrentPageToTv = onSendCurrentPageToTv,
+                onRollbackPreviousOnTv = onRollbackPreviousOnTv,
+                onRequestTakeControlLease = onRequestTakeControlLease,
+                onDisconnectAndForgetTv = onDisconnectAndForgetTv,
+                onRevokePairedDevice = onRevokePairedDevice,
+                onRotatePairingSession = onRotatePairingSession
+            )
+        }
     }
 }
 
 /**
  * Reusable inner content of `TvSyncModalSheet` so both `ModalBottomSheet` and unit/Robolectric
- * UI tests can verify strict device-context separation deterministically.
+ * UI tests can verify strict device-context separation and Sync v2 UX deterministically.
  */
 @Composable
 fun TvSyncSheetContent(
@@ -473,14 +772,42 @@ fun TvSyncSheetContent(
     onConnectToTv: (ip: String, port: Int, pin: String) -> Unit,
     onReconnectLastTv: () -> Unit,
     onLeaveSyncMode: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    tvStateSnapshot: TvStateSnapshot = TvStateSnapshot.empty(),
+    lifecycleState: SyncSessionLifecycleState = if (syncState.isSyncActive) {
+        SyncSessionLifecycleState.CONNECTED
+    } else {
+        SyncSessionLifecycleState.UNPAIRED
+    },
+    activePairingSession: EphemeralPairingSession? = null,
+    pairedDevices: List<PairedDeviceRecord> = emptyList(),
+    currentPhoneScreenName: String = "HOME",
+    onControlTvPlayback: (action: String, value: String, seekSeconds: Int) -> Unit = { _, _, _ -> },
+    onStopTvPlayback: () -> Unit = {},
+    onSendCurrentPageToTv: () -> Unit = {},
+    onRollbackPreviousOnTv: () -> Unit = {},
+    onRequestTakeControlLease: () -> Unit = {},
+    onDisconnectAndForgetTv: () -> Unit = onLeaveSyncMode,
+    onRevokePairedDevice: (deviceId: String) -> Unit = {},
+    onRotatePairingSession: () -> Unit = {},
+    enableInternalScroll: Boolean = true
 ) {
+    val effectiveIsPlaying = if (tvStateSnapshot.stateVersion > 0L) {
+        tvStateSnapshot.isPlaying
+    } else {
+        syncState.tvIsPlaying
+    }
+    val effectiveNowPlayingTitle = tvStateSnapshot.streamName.ifBlank { syncState.tvNowPlayingTitle }
+    val effectiveSubtitleLang = tvStateSnapshot.activeSubtitleLang.ifBlank { syncState.tvActiveSubtitleLang }
+    val isReconnecting = lifecycleState == SyncSessionLifecycleState.DISCONNECTED ||
+        lifecycleState == SyncSessionLifecycleState.RECONNECTING
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 10.dp),
+            .then(if (enableInternalScroll) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+            .padding(horizontal = if (enableInternalScroll) 20.dp else 0.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // Header
@@ -516,6 +843,8 @@ fun TvSyncSheetContent(
                     Text(
                         text = if (activeEdition == SetPlayEdition.TV) {
                             "SetPlay TV — Wi-Fi Companion Host"
+                        } else if (syncState.isSyncActive) {
+                            "TV Remote & Control Center"
                         } else {
                             "SetPlay Phone → TV Wi-Fi Sync"
                         },
@@ -525,9 +854,11 @@ fun TvSyncSheetContent(
                     )
                     Text(
                         text = if (activeEdition == SetPlayEdition.TV) {
-                            "Scan with the SetPlay Phone App on the same Home Wi-Fi"
+                            "Encrypted LAN Sync v2 • Rotating 90s Pairing Code"
+                        } else if (syncState.isSyncActive) {
+                            "Independent Phone Browsing • Explicit TV Control"
                         } else {
-                            "Connect your phone to SetPlay TV on the same Home Wi-Fi"
+                            "Pair your phone to SetPlay TV on the same Home Wi-Fi"
                         },
                         color = Champagne,
                         fontSize = 11.5.sp
@@ -539,7 +870,7 @@ fun TvSyncSheetContent(
                 color = Color.White.copy(alpha = 0.08f),
                 shape = CircleShape,
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(36.dp)
                     .clip(CircleShape)
                     .tvFocusableControl(
                         accentColor = AmberGold,
@@ -552,7 +883,7 @@ fun TvSyncSheetContent(
                         imageVector = Icons.Default.Close,
                         contentDescription = "Close",
                         tint = Champagne,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -580,7 +911,7 @@ fun TvSyncSheetContent(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "⚠️ Wi-Fi Not Connected — Please connect to your Home Wi-Fi network.",
+                        text = "Wi-Fi Not Connected — Please connect to your Home Wi-Fi network.",
                         color = Color(0xFFFFD2D2),
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold
@@ -589,12 +920,14 @@ fun TvSyncSheetContent(
             }
         }
 
-        // Active Sync Banner if already paired
+        // Active Sync Status Banner
         if (syncState.isSyncActive) {
             Card(
-                colors = CardDefaults.cardColors(containerColor = Color(0xFF0A221E)),
+                colors = CardDefaults.cardColors(
+                    containerColor = if (isReconnecting) Color(0xFF231A0B) else Color(0xFF0A221E)
+                ),
                 shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.2.dp, ArenaFloodlightLime),
+                border = BorderStroke(1.2.dp, if (isReconnecting) AmberGold else ArenaFloodlightLime),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Row(
@@ -609,22 +942,24 @@ fun TvSyncSheetContent(
                         modifier = Modifier.weight(1f)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.CheckCircle,
+                            imageVector = if (isReconnecting) Icons.Default.Refresh else Icons.Default.CheckCircle,
                             contentDescription = null,
-                            tint = ArenaFloodlightLime,
+                            tint = if (isReconnecting) AmberGold else ArenaFloodlightLime,
                             modifier = Modifier.size(20.dp)
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
-                                text = if (activeEdition == SetPlayEdition.TV || syncState.role == SyncRole.TV_HOST) {
-                                    if (syncState.connectedPeerName.isNotBlank()) {
-                                        "🟢 Paired with ${syncState.connectedPeerName} • Accounts & Favorites Synced"
-                                    } else {
-                                        "🟢 TV Host Ready on ${syncState.localIpAddress}:${syncState.serverPort}"
+                                text = when {
+                                    isReconnecting -> "Reconnecting to ${syncState.connectedPeerName.ifBlank { "SetPlay TV" }}..."
+                                    activeEdition == SetPlayEdition.TV || syncState.role == SyncRole.TV_HOST -> {
+                                        if (syncState.connectedPeerName.isNotBlank()) {
+                                            "Paired with ${syncState.connectedPeerName} • Sync Active"
+                                        } else {
+                                            "TV Host Ready on ${syncState.localIpAddress}:${syncState.serverPort}"
+                                        }
                                     }
-                                } else {
-                                    "🟢 Synced with ${syncState.connectedPeerName} • Direct TV Streaming"
+                                    else -> "Connected to ${syncState.connectedPeerName.ifBlank { "SetPlay TV" }} • Direct TV Streaming"
                                 },
                                 color = Color.White,
                                 fontSize = 12.5.sp,
@@ -666,9 +1001,325 @@ fun TvSyncSheetContent(
             }
         }
 
-        if (activeEdition == SetPlayEdition.PHONE) {
+        if (activeEdition == SetPlayEdition.PHONE && syncState.isSyncActive) {
             // =====================================================================
-            // PHONE EDITION ONLY (`SetPlayEdition.PHONE`): CONNECT TO TV
+            // PHONE EDITION (CONNECTED): TWO-WAY EXPLICIT TV CONTROL SHEET
+            // =====================================================================
+
+            // Action Group 1: Control TV Playback (Zero interruption to active playback)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, KickoffTropicalTeal.copy(alpha = 0.55f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_sync_control_playback_section")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Control TV Playback",
+                                color = PaleGold,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = if (effectiveNowPlayingTitle.isNotBlank()) {
+                                    "Now on TV: $effectiveNowPlayingTitle"
+                                } else {
+                                    "Zero interruption to active playback"
+                                },
+                                color = Champagne,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        if (tvStateSnapshot.lastErrorCode == SyncPlaybackErrorCode.UNAUTHORIZED_LEASE) {
+                            Surface(
+                                color = AmberGold,
+                                shape = RoundedCornerShape(50),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { onRequestTakeControlLease() }
+                                    .testTag("tv_sync_take_control_btn")
+                            ) {
+                                Text(
+                                    text = "Take Control",
+                                    color = DarkGraphite,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Transport Controls Row: Zap Prev | -10s | Play/Pause | +10s | Zap Next | Stop
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SheetTransportIconButton(
+                            icon = Icons.Default.SkipPrevious,
+                            contentDescription = "Zap Previous Channel",
+                            tint = PaleGold,
+                            containerColor = KickoffOceanElevated,
+                            testTagName = "tv_sync_sheet_zap_prev_btn",
+                            onClick = { onControlTvPlayback("ZAP_PREV", "", 0) }
+                        )
+                        SheetTransportIconButton(
+                            icon = Icons.Default.Replay10,
+                            contentDescription = "Rewind 10 Seconds",
+                            tint = Color.White,
+                            containerColor = KickoffOceanElevated,
+                            testTagName = "tv_sync_sheet_seek_back_btn",
+                            onClick = { onControlTvPlayback("SEEK_RELATIVE", "", -10) }
+                        )
+                        Surface(
+                            color = AmberGold,
+                            shape = CircleShape,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable { onControlTvPlayback("TOGGLE_PLAY_PAUSE", "", 0) }
+                                .testTag("tv_sync_sheet_play_pause_btn")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = if (effectiveIsPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+                                    contentDescription = if (effectiveIsPlaying) "Pause TV" else "Play TV",
+                                    tint = DarkGraphite,
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                        SheetTransportIconButton(
+                            icon = Icons.Default.Forward10,
+                            contentDescription = "Forward 10 Seconds",
+                            tint = Color.White,
+                            containerColor = KickoffOceanElevated,
+                            testTagName = "tv_sync_sheet_seek_fwd_btn",
+                            onClick = { onControlTvPlayback("SEEK_RELATIVE", "", 10) }
+                        )
+                        SheetTransportIconButton(
+                            icon = Icons.Default.SkipNext,
+                            contentDescription = "Zap Next Channel",
+                            tint = PaleGold,
+                            containerColor = KickoffOceanElevated,
+                            testTagName = "tv_sync_sheet_zap_next_btn",
+                            onClick = { onControlTvPlayback("ZAP_NEXT", "", 0) }
+                        )
+                        SheetTransportIconButton(
+                            icon = Icons.Default.Stop,
+                            contentDescription = "Stop TV Playback",
+                            tint = Color(0xFFFF8A8A),
+                            containerColor = LiveRed.copy(alpha = 0.22f),
+                            testTagName = "tv_sync_sheet_stop_btn",
+                            onClick = onStopTvPlayback
+                        )
+                    }
+
+                    // Subtitle Quick Selector
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("tv_sync_sheet_subtitles_row"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Subtitles,
+                            contentDescription = "TV Subtitles",
+                            tint = KickoffTropicalTeal,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Subtitles:",
+                            color = Champagne,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        listOf("Off" to "off", "EN" to "en", "AR" to "ar", "FR" to "fr", "ES" to "es").forEach { (label, code) ->
+                            val isSelected = (code == "off" && effectiveSubtitleLang.isBlank()) ||
+                                effectiveSubtitleLang.equals(code, ignoreCase = true)
+                            Surface(
+                                color = if (isSelected) KickoffTropicalTeal else DarkGraphite,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(0.8.dp, if (isSelected) KickoffTropicalTeal else Color.White.copy(alpha = 0.2f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .clickable { onControlTvPlayback("SET_SUBTITLE_LANG", code, 0) }
+                            ) {
+                                Text(
+                                    text = label,
+                                    color = if (isSelected) DarkGraphite else Color.White,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Inline rollback action inside expanded sheet if TV reported a playback error
+                    if (tvStateSnapshot.lastErrorCode != SyncPlaybackErrorCode.NONE && tvStateSnapshot.hasRollbackStream) {
+                        Button(
+                            onClick = onRollbackPreviousOnTv,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmberGold,
+                                contentColor = DarkGraphite
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tv_sync_sheet_resume_previous_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Undo,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Resume Previous: ${tvStateSnapshot.rollbackStreamName.ifBlank { "Last Stream" }}",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Action Group 2: Explicit "Send Current Page to TV" (ADR-003)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_sync_send_page_section")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "Send Current Page to TV",
+                        color = PaleGold,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Text(
+                        text = "Phone browsing never interrupts your TV automatically. Tap below only when you want the TV menu to jump to your current phone page ($currentPhoneScreenName).",
+                        color = Champagne,
+                        fontSize = 11.5.sp
+                    )
+                    if (effectiveIsPlaying || effectiveNowPlayingTitle.isNotBlank()) {
+                        Surface(
+                            color = AmberGold.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.8.dp, AmberGold.copy(alpha = 0.65f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Note: TV is currently playing fullscreen video. Active playback remains uninterrupted while fullscreen video is running.",
+                                color = PaleGold,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = onSendCurrentPageToTv,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = KickoffTropicalTeal,
+                            contentColor = DarkGraphite
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("tv_sync_send_page_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Send,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Send Current Page to TV ($currentPhoneScreenName)",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+
+            if (!statusErrorMessage.isNullOrBlank()) {
+                Text(
+                    text = statusErrorMessage,
+                    color = LiveRed,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
+
+            // Disconnect & Forget TV (Revokes local trust token; TV playback continues uninterrupted)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1014)),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.dp, LiveRed.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Revoking this phone clears its local pairing trust token. TV playback continues uninterrupted.",
+                        color = Color(0xFFFFD0D0),
+                        fontSize = 11.5.sp
+                    )
+                    Button(
+                        onClick = onDisconnectAndForgetTv,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = LiveRed.copy(alpha = 0.25f),
+                            contentColor = Color(0xFFFFB4B4)
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, LiveRed),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("tv_sync_disconnect_forget_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.LinkOff,
+                            contentDescription = null,
+                            modifier = Modifier.size(17.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Disconnect & Forget TV",
+                            fontWeight = FontWeight.ExtraBold,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+        } else if (activeEdition == SetPlayEdition.PHONE) {
+            // =====================================================================
+            // PHONE EDITION (UNPAIRED): LAN DISCOVERY, QR SCANNER & CROCKFORD CODE
             // =====================================================================
             if (hasSavedTvHost && !syncState.isSyncActive) {
                 Surface(
@@ -692,7 +1343,7 @@ fun TvSyncSheetContent(
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = "⚡ 1-Tap Reconnect to $savedTvHostName",
+                                text = "1-Tap Reconnect to $savedTvHostName",
                                 color = AmberGold,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -719,7 +1370,7 @@ fun TvSyncSheetContent(
                 }
             }
 
-            // Prominent Camera QR Scanner Button & Live Camera2 Viewfinder Card
+            // Prominent Camera QR Scanner Button & Live Camera2 Viewfinder Card (v2 + legacy URIs)
             Surface(
                 color = KickoffTropicalTeal.copy(alpha = 0.20f),
                 shape = RoundedCornerShape(14.dp),
@@ -757,16 +1408,16 @@ fun TvSyncSheetContent(
                         Column {
                             Text(
                                 text = if (showCameraScanner) {
-                                    "📷 Close Camera QR Scanner"
+                                    "Close Camera QR Scanner"
                                 } else {
-                                    "📷 Scan TV QR Code with Camera"
+                                    "Scan TV QR Code with Camera"
                                 },
                                 color = PaleGold,
                                 fontSize = 13.5.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = "Point your phone camera at the SetPlay TV QR code for instant pairing",
+                                text = "Supports encrypted Sync v2 (setplay://pair?v=2) and legacy QR codes",
                                 color = Champagne,
                                 fontSize = 11.sp
                             )
@@ -778,24 +1429,26 @@ fun TvSyncSheetContent(
             AnimatedVisibility(visible = showCameraScanner) {
                 PhoneCameraQrScannerCard(
                     onQrDecoded = { decodedIp, decodedPort, decodedPin ->
+                        val normalized = SyncCryptoEngine.normalizeCrockfordCode(decodedPin)
                         onIpInputChange("$decodedIp:$decodedPort")
-                        onPinInputChange(decodedPin)
+                        onPinInputChange(SyncCryptoEngine.formatCrockfordCode(normalized))
                         onToggleCameraScanner()
-                        onConnectToTv(decodedIp, decodedPort, decodedPin)
+                        onConnectToTv(decodedIp, decodedPort, normalized)
                     },
                     onClose = onToggleCameraScanner
                 )
             }
 
-            // Auto-Discovered Wi-Fi TVs on LAN
+            // Auto-Discovered Wi-Fi TVs on LAN (NsdManager)
             if (syncState.discoveredTvHosts.isNotEmpty()) {
                 Text(
-                    text = "📺 Auto-Discovered TVs on Your Wi-Fi",
+                    text = "Auto-Discovered TVs on Your Wi-Fi",
                     color = PaleGold,
                     fontSize = 12.5.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
                 syncState.discoveredTvHosts.forEach { host: DiscoveredTvHost ->
+                    val normalizedPin = SyncCryptoEngine.normalizeCrockfordCode(pinInput)
                     Surface(
                         color = KickoffOceanElevated,
                         shape = RoundedCornerShape(12.dp),
@@ -808,8 +1461,8 @@ fun TvSyncSheetContent(
                                 shape = RoundedCornerShape(12.dp),
                                 onClick = {
                                     onIpInputChange("${host.hostIp}:${host.port}")
-                                    if (pinInput.trim().length == 6) {
-                                        onConnectToTv(host.hostIp, host.port, pinInput.trim())
+                                    if (normalizedPin.length == 6) {
+                                        onConnectToTv(host.hostIp, host.port, normalizedPin)
                                     }
                                 }
                             )
@@ -829,7 +1482,7 @@ fun TvSyncSheetContent(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Column {
                                     Text(
-                                        text = "📺 ${host.serviceName}",
+                                        text = host.serviceName,
                                         color = Color.White,
                                         fontSize = 13.sp,
                                         fontWeight = FontWeight.Bold
@@ -842,7 +1495,7 @@ fun TvSyncSheetContent(
                                 }
                             }
                             Text(
-                                text = if (pinInput.trim().length == 6) "Tap to Pair Now" else "Tap to Select TV",
+                                text = if (normalizedPin.length == 6) "Tap to Pair Now" else "Tap to Select TV",
                                 color = KickoffTropicalTeal,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -852,7 +1505,7 @@ fun TvSyncSheetContent(
                 }
             }
 
-            // Manual IP / QR Payload + 6-Digit PIN Entry
+            // Manual IP / v2 or Legacy QR URI + 6-Character Crockford Base32 Pairing Code (XXX-XXX)
             Card(
                 colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
                 shape = RoundedCornerShape(16.dp),
@@ -864,7 +1517,7 @@ fun TvSyncSheetContent(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Enter TV Wi-Fi IP & 6-Digit Pairing Code",
+                        text = "Enter TV Wi-Fi IP & 6-Character Pairing Code (XXX-XXX)",
                         color = PaleGold,
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold
@@ -873,15 +1526,15 @@ fun TvSyncSheetContent(
                     OutlinedTextField(
                         value = ipInput,
                         onValueChange = { raw ->
-                            val parsed = TvSyncManager.parseQrPairingPayload(raw)
-                            if (parsed != null) {
-                                onIpInputChange("${parsed.first}:${parsed.second}")
-                                onPinInputChange(parsed.third)
+                            val parsedAny = parseAnyPairingUri(raw)
+                            if (parsedAny != null) {
+                                onIpInputChange("${parsedAny.ip}:${parsedAny.port}")
+                                onPinInputChange(SyncCryptoEngine.formatCrockfordCode(parsedAny.codeOrPin))
                             } else {
                                 onIpInputChange(raw)
                             }
                         },
-                        label = { Text("TV Home Wi-Fi IP Address (e.g. 192.168.1.50)", fontSize = 12.sp) },
+                        label = { Text("TV Wi-Fi IP or QR URI (e.g. 192.168.1.50)", fontSize = 12.sp) },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = AmberGold,
@@ -898,8 +1551,18 @@ fun TvSyncSheetContent(
 
                     OutlinedTextField(
                         value = pinInput,
-                        onValueChange = { if (it.length <= 6 && it.all(Char::isDigit)) onPinInputChange(it) },
-                        label = { Text("6-Digit TV Pairing Code", fontSize = 12.sp) },
+                        onValueChange = { raw ->
+                            val normalized = SyncCryptoEngine.normalizeCrockfordCode(raw)
+                                .filter { it in SyncCryptoEngine.CROCKFORD_ALPHABET }
+                                .take(6)
+                            val formatted = if (normalized.length > 3) {
+                                SyncCryptoEngine.formatCrockfordCode(normalized)
+                            } else {
+                                normalized
+                            }
+                            onPinInputChange(formatted)
+                        },
+                        label = { Text("6-Character Pairing Code (XXX-XXX)", fontSize = 12.sp) },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = AmberGold,
@@ -925,12 +1588,18 @@ fun TvSyncSheetContent(
 
                     Button(
                         onClick = {
-                            val rawHost = ipInput.trim()
-                            val hostPart = rawHost.substringBefore(":")
-                            val portPart = rawHost.substringAfter(":", "").toIntOrNull()
-                                ?: savedTvHostSummary?.second
-                                ?: TvSyncManager.DEFAULT_PORT
-                            onConnectToTv(hostPart, portPart, pinInput.trim())
+                            val parsedAny = parseAnyPairingUri(ipInput)
+                            if (parsedAny != null) {
+                                onConnectToTv(parsedAny.ip, parsedAny.port, parsedAny.codeOrPin)
+                            } else {
+                                val rawHost = ipInput.trim()
+                                val hostPart = rawHost.substringBefore(":")
+                                val portPart = rawHost.substringAfter(":", "").toIntOrNull()
+                                    ?: savedTvHostSummary?.second
+                                    ?: TvSyncManager.DEFAULT_PORT
+                                val cleanCode = SyncCryptoEngine.normalizeCrockfordCode(pinInput)
+                                onConnectToTv(hostPart, portPart, cleanCode)
+                            }
                         },
                         colors = ButtonDefaults.buttonColors(
                             containerColor = AmberGold,
@@ -957,8 +1626,36 @@ fun TvSyncSheetContent(
             }
         } else {
             // =====================================================================
-            // TV EDITION ONLY (`SetPlayEdition.TV`): SHOW REVERSIBLE QR & 6-DIGIT PIN
+            // TV EDITION ONLY (`SetPlayEdition.TV`): ROTATING 90s CODE, FINGERPRINT,
+            // QR CODE & D-PAD FOCUSABLE PAIRED PHONES LIST (UP TO 5 DEVICES)
             // =====================================================================
+            var remainingSeconds by remember(activePairingSession?.expiresAtMs) {
+                mutableLongStateOf(
+                    activePairingSession?.let {
+                        ((it.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 90L)
+                    } ?: 90L
+                )
+            }
+
+            LaunchedEffect(activePairingSession?.expiresAtMs) {
+                if (activePairingSession != null) {
+                    while (isActive) {
+                        val rem = ((activePairingSession.expiresAtMs - System.currentTimeMillis()) / 1000L)
+                            .coerceAtLeast(0L)
+                        remainingSeconds = rem
+                        if (rem <= 0L) {
+                            onRotatePairingSession()
+                            break
+                        }
+                        delay(1000L)
+                    }
+                }
+            }
+
+            val displayFormattedCode = activePairingSession?.formattedCode
+                ?: SyncCryptoEngine.formatCrockfordCode(syncState.pairingPin.ifBlank { "------" })
+            val displayFingerprint = activePairingSession?.fingerprint ?: "SYNC"
+
             Card(
                 colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
                 shape = RoundedCornerShape(18.dp),
@@ -983,7 +1680,7 @@ fun TvSyncSheetContent(
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "Scan with SetPlay Phone App or Enter 6-Digit PIN",
+                            text = "Scan QR or Enter Rotating Pairing Code",
                             color = PaleGold,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.ExtraBold
@@ -1001,7 +1698,7 @@ fun TvSyncSheetContent(
                             .testTag("tv_sync_qr_canvas")
                     )
 
-                    // Large 6-Digit Pairing PIN & Home Wi-Fi IP Address
+                    // Rotating 90-second Crockford Base32 Code ("XXX-XXX"), Countdown & 4-Char Fingerprint
                     Surface(
                         color = DarkGraphite,
                         shape = RoundedCornerShape(14.dp),
@@ -1012,24 +1709,114 @@ fun TvSyncSheetContent(
                             modifier = Modifier.padding(vertical = 12.dp, horizontal = 16.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Text(
-                                text = "6-DIGIT PAIRING CODE",
-                                color = Champagne,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 1.sp
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = syncState.pairingPin.ifBlank { "------" }
-                                    .chunked(1)
-                                    .joinToString(" "),
-                                color = AmberGold,
-                                fontSize = 26.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                style = TabularNumeralTextStyle
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "EPHEMERAL PAIRING CODE",
+                                    color = Champagne,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 1.sp
+                                )
+                                Surface(
+                                    color = KickoffTropicalTeal.copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(0.8.dp, KickoffTropicalTeal),
+                                    modifier = Modifier.testTag("tv_sync_countdown_label")
+                                ) {
+                                    Text(
+                                        text = "Rotates in ${remainingSeconds}s",
+                                        color = KickoffTropicalTeal,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        style = TabularNumeralTextStyle,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+
                             Spacer(modifier = Modifier.height(6.dp))
+
+                            Text(
+                                text = displayFormattedCode,
+                                color = AmberGold,
+                                fontSize = 28.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 2.sp,
+                                style = TabularNumeralTextStyle,
+                                modifier = Modifier.testTag("tv_sync_crockford_code")
+                            )
+
+                            Spacer(modifier = Modifier.height(8.dp))
+
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    color = KickoffOceanElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(0.9.dp, PaleGold.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("tv_sync_fingerprint_badge")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Security,
+                                            contentDescription = "Visual Key Fingerprint",
+                                            tint = ArenaFloodlightLime,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "Fingerprint: $displayFingerprint",
+                                            color = PaleGold,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            style = TabularNumeralTextStyle
+                                        )
+                                    }
+                                }
+
+                                Surface(
+                                    color = Color.White.copy(alpha = 0.08f),
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .tvFocusablePill(
+                                            accentColor = AmberGold,
+                                            shape = RoundedCornerShape(8.dp),
+                                            onClick = onRotatePairingSession
+                                        )
+                                        .testTag("tv_sync_rotate_code_btn")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Rotate Code",
+                                            tint = Champagne,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "New Code",
+                                            color = Champagne,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+
+                            Spacer(modifier = Modifier.height(8.dp))
                             HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
                             Spacer(modifier = Modifier.height(6.dp))
                             Text(
@@ -1043,15 +1830,171 @@ fun TvSyncSheetContent(
                     }
 
                     Text(
-                        text = "Open SetPlay on your phone → Tap the 📺 Wi-Fi TV Sync icon in the top bar → Scan this QR code with your phone camera or enter the 6-Digit Code above.",
+                        text = "Open SetPlay on your phone → Tap the TV Sync icon → Scan this QR code or enter the XXX-XXX code above.",
                         color = Champagne,
                         fontSize = 11.5.sp
                     )
                 }
             }
+
+            // D-Pad Focusable "Paired Phones" Management List (up to 5 devices with per-device Revoke)
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, KickoffTropicalTeal.copy(alpha = 0.45f)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_sync_paired_phones_section")
+            ) {
+                Column(
+                    modifier = Modifier.padding(14.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Devices,
+                                contentDescription = null,
+                                tint = KickoffTropicalTeal,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Paired Phones (${pairedDevices.size.coerceAtMost(5)}/5)",
+                                color = PaleGold,
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+
+                    val displayedDevices = pairedDevices.take(SyncPairingController.MAX_PAIRED_DEVICES)
+                    if (displayedDevices.isEmpty()) {
+                        Text(
+                            text = "No paired phones yet. Pair a phone using the rotating QR or XXX-XXX code above.",
+                            color = Champagne,
+                            fontSize = 11.5.sp
+                        )
+                    } else {
+                        displayedDevices.forEach { device ->
+                            Surface(
+                                color = DarkGraphite,
+                                shape = RoundedCornerShape(12.dp),
+                                border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.14f)),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Smartphone,
+                                            contentDescription = null,
+                                            tint = ArenaFloodlightLime,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Column {
+                                            Text(
+                                                text = device.deviceName.ifBlank { "SetPlay Phone" },
+                                                color = Color.White,
+                                                fontSize = 12.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "Trusted • ID ${device.deviceId.take(10)}",
+                                                color = Champagne,
+                                                fontSize = 10.5.sp
+                                            )
+                                        }
+                                    }
+
+                                    Surface(
+                                        color = LiveRed.copy(alpha = 0.22f),
+                                        shape = RoundedCornerShape(50),
+                                        border = BorderStroke(1.dp, LiveRed),
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(50))
+                                            .tvFocusablePill(
+                                                accentColor = LiveRed,
+                                                shape = RoundedCornerShape(50),
+                                                onClick = { onRevokePairedDevice(device.deviceId) }
+                                            )
+                                            .testTag("tv_sync_revoke_device_${device.deviceId}")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Delete,
+                                                contentDescription = "Revoke ${device.deviceName}",
+                                                tint = Color(0xFFFFB4B4),
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Revoke",
+                                                color = Color(0xFFFFB4B4),
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
 
         Spacer(modifier = Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun SheetTransportIconButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String,
+    tint: Color,
+    containerColor: Color,
+    testTagName: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        color = containerColor,
+        shape = CircleShape,
+        border = BorderStroke(0.9.dp, tint.copy(alpha = 0.45f)),
+        modifier = Modifier
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable { onClick() }
+            .testTag(testTagName)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = icon,
+                contentDescription = contentDescription,
+                tint = tint,
+                modifier = Modifier.size(20.dp)
+            )
+        }
     }
 }
 
@@ -1655,10 +2598,10 @@ fun TvQrCodeCanvas(
     modifier: Modifier = Modifier
 ) {
     val matrix = remember(payload, ipOverride, portOverride, pinOverride) {
-        val parsed = TvSyncManager.parseQrPairingPayload(payload)
-        val ip = ipOverride.ifBlank { parsed?.first ?: "127.0.0.1" }
-        val port = if (portOverride > 0) portOverride else (parsed?.second ?: TvSyncManager.DEFAULT_PORT)
-        val pin = pinOverride.ifBlank { parsed?.third ?: "000000" }
+        val parsed = parseAnyPairingUri(payload)
+        val ip = ipOverride.ifBlank { parsed?.ip ?: "127.0.0.1" }
+        val port = if (portOverride > 0) portOverride else (parsed?.port ?: TvSyncManager.DEFAULT_PORT)
+        val pin = pinOverride.ifBlank { parsed?.codeOrPin ?: "000000" }
         SetPlayQrCodec.encodeToMatrix(ip, port, pin)
     }
 
