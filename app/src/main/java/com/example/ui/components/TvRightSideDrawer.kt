@@ -13,6 +13,7 @@ import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -50,6 +51,8 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -66,7 +69,9 @@ import com.example.ui.theme.tvFocusableAction
 
 /**
  * Reusable 10-foot Android TV Right-Side Leanback Drawer (ADR-005 / ADR-006):
- * - Semi-transparent dark backdrop scrim over a right-docked 420dp dark Liquid Prism glass panel.
+ * - Semi-transparent dark backdrop scrim strictly behind a right-docked dark Liquid Prism glass panel.
+ * - Clamps drawer width to `minOf(widthDp, maxWidth * 0.92f)` via `BoxWithConstraints` so narrow
+ *   viewports never clip click coordinates off-screen.
  * - Traps D-Pad focus inside the drawer via `focusGroup()` + `FocusRequester.Cancel` directional guards
  *   and post-bubble key consumption so Left/Up/Down events never escape behind the scrim.
  * - Requests initial focus on the first focusable drawer control when opened.
@@ -108,65 +113,87 @@ fun TvRightSideDrawer(
         enter = fadeIn(),
         exit = fadeOut()
     ) {
-        Box(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.64f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                )
                 .testTag("tv_right_side_drawer")
                 .semantics {
                     contentDescription = "TV Side Drawer: $title"
                 }
         ) {
-            AnimatedVisibility(
-                visible = visible,
-                enter = slideInHorizontally(initialOffsetX = { it }),
-                exit = slideOutHorizontally(targetOffsetX = { it }),
-                modifier = Modifier.align(Alignment.CenterEnd)
-            ) {
-                Surface(
-                    shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
-                    color = Color(0xF50B131E),
-                    border = BorderStroke(1.5.dp, AmberGold.copy(alpha = 0.45f)),
-                    shadowElevation = 24.dp,
-                    modifier = Modifier
-                        .width(widthDp)
-                        .fillMaxHeight()
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                            onClick = {}
-                        )
-                        .focusGroup()
-                        .focusProperties {
-                            left = FocusRequester.Cancel
-                            right = FocusRequester.Cancel
+            val clampedPanelWidth = minOf(widthDp, maxWidth * 0.92f)
+
+            // Backdrop scrim strictly behind the right-side drawer panel so it never intercepts
+            // clicks targeted at drawer children or merges drawer semantics.
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.64f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onDismiss
+                    )
+                    .testTag("tv_right_side_drawer_scrim")
+            )
+
+            Surface(
+                shape = RoundedCornerShape(topStart = 24.dp, bottomStart = 24.dp),
+                color = Color(0xF50B131E),
+                border = BorderStroke(1.5.dp, AmberGold.copy(alpha = 0.45f)),
+                shadowElevation = 24.dp,
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .then(
+                        with(this@AnimatedVisibility) {
+                            Modifier.animateEnterExit(
+                                enter = slideInHorizontally(initialOffsetX = { it }),
+                                exit = slideOutHorizontally(targetOffsetX = { it })
+                            )
                         }
-                        .onKeyEvent { keyEvent ->
-                            if (keyEvent.type != KeyEventType.KeyDown) {
-                                false
-                            } else {
-                                when (keyEvent.key) {
-                                    Key.Back, Key.Escape -> {
-                                        onDismiss()
-                                        true
+                    )
+                    .width(clampedPanelWidth)
+                    .fillMaxHeight()
+                    // Consume unconsumed background taps in Main pass (after children run)
+                    // without attaching a competing clickable/semantics modifier to the panel.
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                event.changes.forEach { change ->
+                                    if (!change.isConsumed) {
+                                        change.consume()
                                     }
-                                    // Swallow directional events that reach the drawer boundary
-                                    // so focus cannot leak behind the scrim onto background screens.
-                                    Key.DirectionLeft,
-                                    Key.DirectionRight,
-                                    Key.DirectionUp,
-                                    Key.DirectionDown -> true
-                                    else -> false
                                 }
                             }
                         }
-                ) {
-                    Column(
+                    }
+                    .focusGroup()
+                    .focusProperties {
+                        left = FocusRequester.Cancel
+                        right = FocusRequester.Cancel
+                    }
+                    .onKeyEvent { keyEvent ->
+                        if (keyEvent.type != KeyEventType.KeyDown) {
+                            false
+                        } else {
+                            when (keyEvent.key) {
+                                Key.Back, Key.Escape -> {
+                                    onDismiss()
+                                    true
+                                }
+                                // Swallow directional events that reach the drawer boundary
+                                // so focus cannot leak behind the scrim onto background screens.
+                                Key.DirectionLeft,
+                                Key.DirectionRight,
+                                Key.DirectionUp,
+                                Key.DirectionDown -> true
+                                else -> false
+                            }
+                        }
+                    }
+            ) {
+                Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .background(
@@ -254,4 +281,4 @@ fun TvRightSideDrawer(
             }
         }
     }
-}
+

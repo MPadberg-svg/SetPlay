@@ -36,7 +36,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [34], qualifiers = "w1280dp-h720dp-land")
 class TvNavigationAndFocusTest {
 
     @get:Rule
@@ -166,6 +166,7 @@ class TvNavigationAndFocusTest {
 
         // Action inside drawer works normally
         composeRule.onNodeWithTag("drawer_action_item").performClick()
+        composeRule.waitForIdle()
         assertTrue(actionClicked)
 
         // System Back dismisses the drawer cleanly via BackHandler
@@ -254,9 +255,11 @@ class TvNavigationAndFocusTest {
         composeRule.onNodeWithTag("tv_exit_confirm_btn").assertIsDisplayed()
 
         composeRule.onNodeWithTag("tv_exit_cancel_btn").performClick()
+        composeRule.waitForIdle()
         assertTrue(canceled)
 
         composeRule.onNodeWithTag("tv_exit_confirm_btn").performClick()
+        composeRule.waitForIdle()
         assertEquals(
             listOf("stop_player", "shutdown_sync", "finish_activity"),
             dialogExitSteps

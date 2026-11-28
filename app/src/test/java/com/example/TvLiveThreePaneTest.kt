@@ -47,7 +47,7 @@ import org.robolectric.Shadows
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34], qualifiers = "w1280dp-h720dp-land-television")
+@Config(sdk = [34], qualifiers = "w1280dp-h720dp-land")
 class TvLiveThreePaneTest {
 
     @get:Rule

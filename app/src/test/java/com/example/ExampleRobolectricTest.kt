@@ -10920,16 +10920,23 @@ class TvSyncDeviceSeparationComposeTest {
 
             val nowMs = System.currentTimeMillis()
             val moroccoZone = com.example.data.repository.UserZoneRegistry.ALL_COUNTRY_ZONES.first { it.countryCode == "MA" }
-            val tz = java.util.TimeZone.getTimeZone(moroccoZone.timeZoneId)
+            val activeZone = repo.getSelectedCountryZone()
+            val seasonMode = repo.getSelectedSeasonTimeMode()
+            val manualOffsetMinutes = repo.getManualTimeOffsetMinutes()
+            val effectiveOffsetMinutes =
+                activeZone.getEffectiveOffsetMinutes(seasonMode, nowMs) + manualOffsetMinutes
+            val effectiveTz = java.util.SimpleTimeZone(effectiveOffsetMinutes * 60_000, activeZone.timeZoneId)
+            val todayCal = java.util.Calendar.getInstance(effectiveTz).apply {
+                add(java.util.Calendar.DAY_OF_YEAR, com.example.data.repository.MatchDayTab.TODAY.dayOffset)
+            }
             val todayIso = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-                timeZone = tz
-            }.format(java.util.Date(nowMs))
-            val tomorrowCal = java.util.Calendar.getInstance(tz).apply {
-                timeInMillis = nowMs
-                add(java.util.Calendar.DAY_OF_YEAR, 1)
+                timeZone = effectiveTz
+            }.format(todayCal.time)
+            val tomorrowCal = java.util.Calendar.getInstance(effectiveTz).apply {
+                add(java.util.Calendar.DAY_OF_YEAR, com.example.data.repository.MatchDayTab.TOMORROW.dayOffset)
             }
             val tomorrowIso = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-                timeZone = tz
+                timeZone = effectiveTz
             }.format(tomorrowCal.time)
 
             val liveMatch = com.example.data.repository.FootballMatch(

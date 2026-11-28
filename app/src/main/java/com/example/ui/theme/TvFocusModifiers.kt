@@ -5,12 +5,12 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
@@ -120,6 +120,8 @@ fun Modifier.tvFocusableAction(
     var isFocused by remember { mutableStateOf(false) }
     var okPressDownAtMs by remember { mutableLongStateOf(0L) }
     var longPressConsumed by remember { mutableStateOf(false) }
+    val latestOnClick by rememberUpdatedState(onClick)
+    val latestOnLongPress by rememberUpdatedState(onLongPress)
 
     val scale by animateFloatAsState(
         targetValue = if (isFocused) focusedScale else 1.0f,
@@ -132,8 +134,9 @@ fun Modifier.tvFocusableAction(
 
     this
         .onFocusChanged { focusState ->
-            isFocused = focusState.isFocused
-            if (!focusState.isFocused) {
+            val focusedNow = focusState.isFocused || focusState.hasFocus
+            isFocused = focusedNow
+            if (!focusedNow) {
                 okPressDownAtMs = 0L
                 longPressConsumed = false
             }
@@ -152,12 +155,13 @@ fun Modifier.tvFocusableAction(
                             okPressDownAtMs = now
                             longPressConsumed = false
                         }
-                        if (onLongPress != null && !longPressConsumed) {
+                        val longPressHandler = latestOnLongPress
+                        if (longPressHandler != null && !longPressConsumed) {
                             val repeatCount = keyEvent.nativeKeyEvent.repeatCount
                             val heldDurationMs = now - okPressDownAtMs
                             if (repeatCount >= 3 || heldDurationMs >= 500L) {
                                 longPressConsumed = true
-                                onLongPress()
+                                longPressHandler()
                             }
                         }
                         true
@@ -169,10 +173,11 @@ fun Modifier.tvFocusableAction(
                         okPressDownAtMs = 0L
                         longPressConsumed = false
                         if (!wasLongPress) {
-                            if (onLongPress != null && heldDurationMs >= 500L) {
-                                onLongPress()
+                            val longPressHandler = latestOnLongPress
+                            if (longPressHandler != null && heldDurationMs >= 500L) {
+                                longPressHandler()
                             } else {
-                                onClick()
+                                latestOnClick()
                             }
                         }
                         true
@@ -198,8 +203,8 @@ fun Modifier.tvFocusableAction(
                 Modifier
             }
         )
-        .clickable { onClick() }
-        .focusable()
+        // clickable() already provides a single native FocusTargetNode + pointer/semantics click handling.
+        .clickable { latestOnClick() }
 }
 
 /**
@@ -216,6 +221,7 @@ fun Modifier.luxuryFocusableCard(
     onClick: () -> Unit
 ): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
+    val latestOnClick by rememberUpdatedState(onClick)
     val scale by animateFloatAsState(
         targetValue = if (isFocused) focusedScale else 1.0f,
         animationSpec = spring(
@@ -227,7 +233,7 @@ fun Modifier.luxuryFocusableCard(
 
     this
         .onFocusChanged { focusState ->
-            isFocused = focusState.isFocused
+            isFocused = focusState.isFocused || focusState.hasFocus
         }
         .graphicsLayer {
             scaleX = scale
@@ -246,8 +252,7 @@ fun Modifier.luxuryFocusableCard(
                 Modifier
             }
         )
-        .clickable { onClick() }
-        .focusable()
+        .clickable { latestOnClick() }
 }
 
 /**
@@ -265,6 +270,7 @@ fun Modifier.tvFocusableControl(
     onClick: () -> Unit
 ): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
+    val latestOnClick by rememberUpdatedState(onClick)
     val scale by animateFloatAsState(
         targetValue = if (isFocused) focusedScale else 1.0f,
         animationSpec = spring(
@@ -276,7 +282,7 @@ fun Modifier.tvFocusableControl(
 
     this
         .onFocusChanged { focusState ->
-            isFocused = focusState.isFocused
+            isFocused = focusState.isFocused || focusState.hasFocus
         }
         .graphicsLayer {
             scaleX = scale
@@ -295,8 +301,7 @@ fun Modifier.tvFocusableControl(
                 Modifier
             }
         )
-        .clickable { onClick() }
-        .focusable()
+        .clickable { latestOnClick() }
 }
 
 /**
