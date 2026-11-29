@@ -10,12 +10,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.KeyEvent as ComposeKeyEvent
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyPress
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.dp
 import androidx.test.core.app.ApplicationProvider
@@ -288,7 +290,7 @@ class TvLiveThreePaneTest {
         composeRule.onNodeWithText("Add to Favorites").assertIsDisplayed()
 
         // Toggle Favorite inside drawer
-        composeRule.onNodeWithTag("tv_drawer_toggle_fav").performClick()
+        composeRule.onNodeWithTag("tv_drawer_toggle_fav").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
 
         // Wait for async Room write while pumping Robolectric Main Looper & Compose clock (CI-safe 5s deadline)

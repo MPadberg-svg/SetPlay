@@ -4,11 +4,13 @@ import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import com.example.data.model.StreamEntity
 import com.example.ui.home.resolveKickoffTextSp
 import com.example.ui.parental.TvNumericPinPad
@@ -179,7 +181,7 @@ class TvTypographyPinAndVodDrawerTest {
         composeRule.onNodeWithText("Select Stream Version").assertIsDisplayed()
 
         // Selecting a version row updates callback and closes the drawer
-        composeRule.onNodeWithTag("vod_version_chip_sheet_row_102").performClick()
+        composeRule.onNodeWithTag("vod_version_chip_sheet_row_102").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.waitForIdle()
         assertEquals(102L, selectedStream?.streamId)
         composeRule.onNodeWithTag("tv_right_side_drawer").assertDoesNotExist()

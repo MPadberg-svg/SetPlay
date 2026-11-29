@@ -2539,7 +2539,8 @@ class ExampleRobolectricTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val tvHost1 = com.example.data.sync.TvSyncManager(app)
         try {
-            val state1 = tvHost1.startTvHostServer()
+            tvHost1.startTvHostServer()
+            val state1 = awaitTvHostReady(tvHost1.sessionState)
             val pin1 = state1.pairingPin
             assertEquals(6, pin1.length)
 
@@ -2554,7 +2555,8 @@ class ExampleRobolectricTest {
 
             // Starting a new TV Host instance on the same device reuses the persisted 6-digit PIN
             val tvHost2 = com.example.data.sync.TvSyncManager(app)
-            val state2 = tvHost2.startTvHostServer()
+            tvHost2.startTvHostServer()
+            val state2 = awaitTvHostReady(tvHost2.sessionState)
             assertEquals(pin1, state2.pairingPin)
             tvHost2.leaveSyncMode()
         } finally {
