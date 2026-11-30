@@ -1647,36 +1647,10 @@ fun PlayerScreen(
                 ) {
                     // 1. Sleek Cinema Progress Line (VOD) OR Minimal Live Status Line (Live TV)
                     if (!uiState.isLive) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = formatTime(uiState.currentPositionMs),
-                                color = PlayerTextPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                                style = TabularNumeralTextStyle
-                            )
-
-                            CinemaTimelineScrubber(
-                                positionMs = uiState.currentPositionMs,
-                                durationMs = uiState.durationMs,
-                                onSeekTo = { targetMs -> viewModel.seekToPosition(targetMs) },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .padding(horizontal = 12.dp)
-                                    .testTag("player_timeline_slider")
-                            )
-
-                            Text(
-                                text = formatTime(uiState.durationMs),
-                                color = PlayerTextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Normal,
-                                style = TabularNumeralTextStyle
-                            )
-                        }
+                        PlayerTimelineHudRow(
+                            viewModel = viewModel,
+                            fallbackDurationMs = uiState.durationMs
+                        )
                     } else {
                         // Clean Live Broadcast Row (Authentic Stream Specs, No EPG Clutter)
                         Row(
@@ -2624,6 +2598,51 @@ private fun PlayerAdaptiveOverlayContainer(
         ) {
             content()
         }
+    }
+}
+
+/**
+ * Isolated 4 Hz playback timeline & timecode HUD: collects `viewModel.playbackProgress` locally
+ * so only this Row recomposes every 250ms while `MainAppContent` and `PlayerScreen` stay idle.
+ */
+@OptIn(UnstableApi::class)
+@Composable
+private fun PlayerTimelineHudRow(
+    viewModel: PlayerViewModel,
+    fallbackDurationMs: Long
+) {
+    val progress by viewModel.playbackProgress.collectAsStateWithLifecycle()
+    val effectiveDurationMs = progress.durationMs.takeIf { it > 0L } ?: fallbackDurationMs
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = formatTime(progress.currentPositionMs),
+            color = PlayerTextPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            style = TabularNumeralTextStyle
+        )
+
+        CinemaTimelineScrubber(
+            positionMs = progress.currentPositionMs,
+            durationMs = effectiveDurationMs,
+            onSeekTo = { targetMs -> viewModel.seekToPosition(targetMs) },
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 12.dp)
+                .testTag("player_timeline_slider")
+        )
+
+        Text(
+            text = formatTime(effectiveDurationMs),
+            color = PlayerTextSecondary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Normal,
+            style = TabularNumeralTextStyle
+        )
     }
 }
 

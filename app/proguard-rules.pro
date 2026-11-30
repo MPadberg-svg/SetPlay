@@ -33,3 +33,13 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 -dontwarn retrofit2.**
+
+# ============================================================================
+# 4. Sync v2, Edition Enum, Media3 HLS / OkHttp & Crypto Keep Rules (T-018)
+# ============================================================================
+-keep class com.example.data.sync.** { *; }
+-keep class com.example.util.SetPlayEdition { *; }
+-keep class androidx.media3.exoplayer.hls.** { *; }
+-keep class androidx.media3.datasource.okhttp.** { *; }
+-dontwarn org.bouncycastle.**
+-dontwarn javax.annotation.**

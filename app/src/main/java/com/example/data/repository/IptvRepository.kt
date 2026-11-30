@@ -18,6 +18,7 @@ import com.example.data.model.CategoryWithCount
 import com.example.data.model.EpgProgramEntity
 import com.example.data.model.GroupedVodStream
 import com.example.data.model.ParentalSettingsEntity
+import com.example.data.model.PlaybackProgressEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.VodCatalogGroupEntity
@@ -56,6 +57,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
@@ -133,6 +135,7 @@ class IptvRepository(
     private val activeIndexJobs = ConcurrentHashMap<String, AtomicBoolean>()
 
     init {
+        appContext?.let { SecurityManager.initPersistence(it.applicationContext) }
         val stateDao = syncSectionStateDao
         if (stateDao != null) {
             indexingScope.launch(Dispatchers.IO) {
@@ -363,11 +366,13 @@ class IptvRepository(
         )
     }
 
-    // Playlists (decrypted transparently in memory, encrypted with AES-GCM at rest in SQLite)
-    val allPlaylists: Flow<List<PlaylistEntity>> = playlistDao.getAllPlaylists().map { list ->
-        list.map { it.decrypted() }
-    }
-    val activePlaylist: Flow<PlaylistEntity?> = playlistDao.getActivePlaylist().map { it?.decrypted() }
+    // Playlists (decrypted transparently off-main, encrypted with AES-GCM at rest in SQLite)
+    val allPlaylists: Flow<List<PlaylistEntity>> = playlistDao.getAllPlaylists()
+        .map { list -> list.map { it.decrypted() } }
+        .flowOn(Dispatchers.Default)
+    val activePlaylist: Flow<PlaylistEntity?> = playlistDao.getActivePlaylist()
+        .map { it?.decrypted() }
+        .flowOn(Dispatchers.Default)
 
     suspend fun getActivePlaylistOnce(): PlaylistEntity? = playlistDao.getActivePlaylistOnce()?.decrypted()
 
@@ -423,6 +428,7 @@ class IptvRepository(
         vodGroupDao?.deleteGroupMembersByType(id, "movie")
         vodGroupDao?.deleteGroupMembersByType(id, "series")
         vodGroupDao?.deleteCollectionsForPlaylist(id)
+        database?.playbackProgressDao()?.deleteForPlaylist(id)
         streamDao.clearStreamsForPlaylist(id)
         categoryDao.clearCategoriesForPlaylist(id)
         epgDao.clearEpgForPlaylist(id)
@@ -1555,7 +1561,65 @@ class IptvRepository(
     }
 
     suspend fun updatePlaybackPosition(streamId: Long, positionMs: Long) {
-        streamDao.updatePlaybackPosition(streamId, positionMs, System.currentTimeMillis())
+        if (streamId <= 0L) return
+        streamDao.updatePlaybackPosition(streamId, positionMs.coerceAtLeast(0L), System.currentTimeMillis())
+    }
+
+    fun buildPlaybackProgressKey(playlistId: Long, streamId: Long, streamType: String): String {
+        val cleanType = streamType.trim().lowercase(Locale.ROOT).ifBlank { "vod" }
+        return "$playlistId:$cleanType:$streamId"
+    }
+
+    /**
+     * Persists a 5-second VOD/episode playback progress tick into the dedicated `playback_progress`
+     * table so the `streams` table is NEVER mutated during periodic playback ticks and Room
+     * `GROUP BY` category count queries are never invalidated.
+     */
+    suspend fun savePlaybackProgressTick(
+        playlistId: Long,
+        streamId: Long,
+        streamType: String,
+        positionMs: Long,
+        durationMs: Long,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (playlistId <= 0L || streamId <= 0L) return
+        val normalizedType = streamType.trim().lowercase(Locale.ROOT).ifBlank { "vod" }
+        val key = buildPlaybackProgressKey(playlistId, streamId, normalizedType)
+        database?.playbackProgressDao()?.upsert(
+            PlaybackProgressEntity(
+                progressKey = key,
+                playlistId = playlistId,
+                streamId = streamId,
+                streamType = normalizedType,
+                positionMs = positionMs.coerceAtLeast(0L),
+                durationMs = durationMs.coerceAtLeast(0L),
+                updatedAtMs = nowMs
+            )
+        )
+    }
+
+    /**
+     * Reads saved playback progress from the dedicated `playback_progress` table first, falling
+     * back to SharedPreferences (for series episodes) or legacy `StreamEntity.lastPositionMs`
+     * when not yet migrated.
+     */
+    suspend fun getSavedPlaybackProgressMs(
+        playlistId: Long,
+        streamId: Long,
+        streamType: String
+    ): Long {
+        if (playlistId <= 0L || streamId <= 0L) return 0L
+        val normalizedType = streamType.trim().lowercase(Locale.ROOT).ifBlank { "vod" }
+        val key = buildPlaybackProgressKey(playlistId, streamId, normalizedType)
+        val fromDedicatedTable = database?.playbackProgressDao()?.getByKey(key)?.positionMs ?: 0L
+        if (fromDedicatedTable > 0L) return fromDedicatedTable
+
+        if (normalizedType == "series") {
+            val fromEpisodePrefs = getEpisodePositionMs(playlistId, streamId)
+            if (fromEpisodePrefs > 0L) return fromEpisodePrefs
+        }
+        return streamDao.getStreamByProviderId(playlistId, streamId)?.lastPositionMs ?: 0L
     }
 
     // Per-Episode Playback Resume Tracking keyed by "${playlistId}_ep_${episodeId}"
@@ -1812,6 +1876,7 @@ class IptvRepository(
         val sixtyDaysAgoMs = nowEpochMs - 60L * 24L * 60L * 60L * 1000L
         val nowEpochSec = nowEpochMs / 1000L
         streamDao.clearExpiredWatchHistory(sixtyDaysAgoMs)
+        database?.playbackProgressDao()?.pruneOlderThan(sixtyDaysAgoMs)
         streamDao.purgeOrphanStreams()
         categoryDao.purgeOrphanCategories()
         epgDao.purgeExpiredEpgPrograms(nowEpochSec)

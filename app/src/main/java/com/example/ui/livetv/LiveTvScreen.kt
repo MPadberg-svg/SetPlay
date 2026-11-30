@@ -73,6 +73,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -1466,6 +1467,16 @@ fun TvLiveThreePaneLayout(
         )
     }
 
+    // Prune stale per-channel FocusRequester entries when switching categories or buckets
+    LaunchedEffect(selectedCategory?.categoryId, activeQuickBucket) {
+        val activeIds = channels.mapTo(HashSet(channels.size)) { it.streamId }
+        if (activeIds.isEmpty()) {
+            channelRowFocusRequesters.clear()
+        } else {
+            channelRowFocusRequesters.keys.retainAll(activeIds)
+        }
+    }
+
     // Ensure TV users land directly on live channels instead of an empty Pane 2
     LaunchedEffect(activePlaylist.id, categories, selectedCategory, activeQuickBucket) {
         if (activeQuickBucket == LiveTvQuickBucket.CATEGORY && selectedCategory == null) {
@@ -1913,8 +1924,14 @@ fun TvLiveThreePaneLayout(
                             items = channels,
                             key = { _, channel -> channel.streamId }
                         ) { index, channel ->
-                            val rowRequester = channelRowFocusRequesters.getOrPut(channel.streamId) {
-                                FocusRequester()
+                            val rowRequester = remember(channel.streamId) { FocusRequester() }
+                            DisposableEffect(channel.streamId, rowRequester) {
+                                channelRowFocusRequesters[channel.streamId] = rowRequester
+                                onDispose {
+                                    if (channelRowFocusRequesters[channel.streamId] === rowRequester) {
+                                        channelRowFocusRequesters.remove(channel.streamId)
+                                    }
+                                }
                             }
                             TvLiveChannelListRow(
                                 channelNumber = index + 1,

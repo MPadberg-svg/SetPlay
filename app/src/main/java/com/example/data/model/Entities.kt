@@ -871,4 +871,16 @@ data class SyncDeltaRecordEntity(
     val revision: Long
 )
 
-
+@Entity(
+    tableName = "playback_progress",
+    indices = [Index(value = ["playlistId", "updatedAtMs"])]
+)
+data class PlaybackProgressEntity(
+    @PrimaryKey val progressKey: String,
+    val playlistId: Long,
+    val streamId: Long,
+    val streamType: String,
+    val positionMs: Long,
+    val durationMs: Long = 0L,
+    val updatedAtMs: Long
+)

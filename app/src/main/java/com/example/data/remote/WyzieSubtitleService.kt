@@ -17,10 +17,13 @@ import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.IOException
+import java.io.InputStream
 import java.net.URLEncoder
 import java.nio.charset.Charset
+import java.util.Collections
+import java.util.LinkedHashMap
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 
@@ -219,7 +222,8 @@ class WyzieSubtitleService(
      * Transparently detects PK zip magic bytes (`0x50, 0x4B`) and extracts the first `.srt`/`.vtt` entry.
      */
     suspend fun downloadSubtitleToCache(
-        option: WyzieSubtitleOption
+        option: WyzieSubtitleOption,
+        allowedCacheDir: File? = allowedLocalCacheDir
     ): Result<String> = withContext(Dispatchers.IO) {
         try {
             subtitleTextCache[option.url]?.let { cached ->
@@ -233,7 +237,16 @@ class WyzieSubtitleService(
             }
 
             val bytes: ByteArray = if (option.url.startsWith("file://")) {
-                File(option.url.removePrefix("file://")).readBytes()
+                val localFile = File(option.url.removePrefix("file://"))
+                val sandboxDir = allowedCacheDir
+                if (sandboxDir == null || !isAllowedLocalSubtitleFile(localFile, sandboxDir)) {
+                    return@withContext Result.failure(
+                        SecurityException("Blocked local subtitle read outside allowed cache directory")
+                    )
+                }
+                localFile.inputStream().use { input ->
+                    inflateBoundedBytes(input, MAX_SUBTITLE_INFLATE_BYTES)
+                }
             } else {
                 val request = Request.Builder()
                     .url(option.url)
@@ -247,7 +260,9 @@ class WyzieSubtitleService(
                             IllegalStateException("Subtitle download failed (HTTP ${response.code})")
                         )
                     }
-                    response.body!!.bytes()
+                    response.body!!.byteStream().use { input ->
+                        inflateBoundedBytes(input, MAX_SUBTITLE_INFLATE_BYTES)
+                    }
                 }
             }
 
@@ -282,6 +297,7 @@ class WyzieSubtitleService(
             try {
                 var preferredSrtOrVttBytes: ByteArray? = null
                 var fallbackEntryBytes: ByteArray? = null
+                var remainingBudgetBytes = MAX_SUBTITLE_INFLATE_BYTES
                 ZipInputStream(ByteArrayInputStream(bytes)).use { zis ->
                     var entry = zis.nextEntry
                     while (entry != null) {
@@ -290,13 +306,13 @@ class WyzieSubtitleService(
                             val isPreferred = nameLower.endsWith(".srt") || nameLower.endsWith(".vtt")
                             val isFallbackSub = nameLower.endsWith(".sub") || nameLower.endsWith(".ass") || nameLower.endsWith(".ssa")
                             if (isPreferred || (fallbackEntryBytes == null && isFallbackSub)) {
-                                val out = ByteArrayOutputStream()
-                                val buf = ByteArray(4096)
-                                var read: Int
-                                while (zis.read(buf).also { read = it } != -1) {
-                                    out.write(buf, 0, read)
+                                if (remainingBudgetBytes <= 0) {
+                                    throw SubtitlePayloadTooLargeException(
+                                        "ZIP subtitle archive exceeded maximum inflated size of $MAX_SUBTITLE_INFLATE_BYTES bytes"
+                                    )
                                 }
-                                val entryBytes = out.toByteArray()
+                                val entryBytes = inflateBoundedBytes(zis, remainingBudgetBytes)
+                                remainingBudgetBytes -= entryBytes.size
                                 if (isPreferred && entryBytes.isNotEmpty()) {
                                     preferredSrtOrVttBytes = entryBytes
                                     break
@@ -313,6 +329,8 @@ class WyzieSubtitleService(
                 if (chosen != null) {
                     return decodeSubtitleBytesWithBomCheck(chosen, charset)
                 }
+            } catch (e: SubtitlePayloadTooLargeException) {
+                throw e
             } catch (e: Exception) {
                 Log.w("WyzieSubtitleService", "Error extracting ZIP subtitle archive: ${e.message}")
             }
@@ -1493,9 +1511,85 @@ class WyzieSubtitleService(
         }
     }
 
+    internal class SubtitlePayloadTooLargeException(message: String) : IOException(message)
+
     companion object {
         private const val USER_AGENT = "SetPlay-IPTV/3.0 (Android; WyzieSubsClient)"
-        internal val resolvedMediaIdCache = ConcurrentHashMap<String, Pair<String?, String?>>()
-        internal val subtitleTextCache = ConcurrentHashMap<String, String>()
+        const val MAX_SUBTITLE_INFLATE_BYTES = 5 * 1024 * 1024
+        const val MAX_SUBTITLE_CACHE_ENTRIES = 64
+        const val MAX_RESOLVED_MEDIA_ID_CACHE_ENTRIES = 256
+
+        @Volatile
+        internal var allowedLocalCacheDir: File? = null
+
+        internal val resolvedMediaIdCache: MutableMap<String, Pair<String?, String?>> =
+            Collections.synchronizedMap(
+                object : LinkedHashMap<String, Pair<String?, String?>>(
+                    MAX_RESOLVED_MEDIA_ID_CACHE_ENTRIES + 1,
+                    0.75f,
+                    true
+                ) {
+                    override fun removeEldestEntry(
+                        eldest: MutableMap.MutableEntry<String, Pair<String?, String?>>?
+                    ): Boolean = size > MAX_RESOLVED_MEDIA_ID_CACHE_ENTRIES
+                }
+            )
+
+        internal val subtitleTextCache: MutableMap<String, String> =
+            Collections.synchronizedMap(
+                object : LinkedHashMap<String, String>(
+                    MAX_SUBTITLE_CACHE_ENTRIES + 1,
+                    0.75f,
+                    true
+                ) {
+                    override fun removeEldestEntry(
+                        eldest: MutableMap.MutableEntry<String, String>?
+                    ): Boolean = size > MAX_SUBTITLE_CACHE_ENTRIES
+                }
+            )
+
+        fun clearInMemoryCaches() {
+            subtitleTextCache.clear()
+            resolvedMediaIdCache.clear()
+        }
+
+        internal fun inflateBoundedBytes(
+            input: InputStream,
+            maxBytes: Int = MAX_SUBTITLE_INFLATE_BYTES
+        ): ByteArray {
+            require(maxBytes > 0) { "maxBytes must be positive" }
+            val out = ByteArrayOutputStream()
+            val buf = ByteArray(8192)
+            var totalBytes = 0
+            while (true) {
+                val read = input.read(buf)
+                if (read == -1) break
+                totalBytes += read
+                if (totalBytes > maxBytes) {
+                    throw SubtitlePayloadTooLargeException(
+                        "Subtitle payload exceeded maximum size of $maxBytes bytes"
+                    )
+                }
+                out.write(buf, 0, read)
+            }
+            return out.toByteArray()
+        }
+
+        internal fun isAllowedLocalSubtitleFile(file: File, allowedCacheDir: File): Boolean {
+            return try {
+                val canonicalCachePath = allowedCacheDir.canonicalPath
+                val canonicalFilePath = file.canonicalPath
+                val requiredPrefix = if (canonicalCachePath.endsWith(File.separator)) {
+                    canonicalCachePath
+                } else {
+                    canonicalCachePath + File.separator
+                }
+                canonicalFilePath.startsWith(requiredPrefix)
+            } catch (_: IOException) {
+                false
+            } catch (_: SecurityException) {
+                false
+            }
+        }
     }
 }

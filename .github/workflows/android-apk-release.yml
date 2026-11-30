@@ -220,18 +220,23 @@ jobs:
           sed -i 's/^[[:space:]]*//g' .env
           echo "✅ Generated .env with 7 non-empty entries."
 
-      - name: Assemble ${{ matrix.edition }} Debug APK
+      - name: Assemble ${{ matrix.edition }} APK (Signed Release or Debug Fallback)
         if: steps.filter.outputs.should_build == 'true'
+        env:
+          RELEASE_KEYSTORE_B64: ${{ secrets.SETPLAY_RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
           chmod +x ./gradlew
           mkdir -p release-apk
 
-          echo ">>> Building SetPlay ${{ matrix.edition }} APK (-PSETPLAY_TARGET=${{ matrix.edition }})..."
-          ./gradlew :app:assembleDebug \
-            -PSETPLAY_TARGET=${{ matrix.edition }} \
-            -PSETPLAY_KICKOFF_EDGE_URL="${{ vars.SETPLAY_KICKOFF_EDGE_URL }}" \
-            --no-daemon --no-configuration-cache --no-build-cache --stacktrace
+          cleanup_keystore() {
+            if [[ -f /tmp/setplay-upload-key.jks ]]; then
+              shred -u /tmp/setplay-upload-key.jks 2>/dev/null || rm -f /tmp/setplay-upload-key.jks
+            fi
+          }
+          trap cleanup_keystore EXIT
 
           verify_apk() {
             local apk_path="$1"
@@ -252,16 +257,42 @@ jobs:
             echo "✅ Verified valid APK: ${apk_path} (${apk_size} bytes)"
           }
 
+          if [[ -n "${RELEASE_KEYSTORE_B64:-}" && -n "${RELEASE_STORE_PASSWORD:-}" && -n "${RELEASE_KEY_PASSWORD:-}" ]]; then
+            echo ">>> Decoding release upload keystore and building signed R8 Release APK (-PSETPLAY_TARGET=${{ matrix.edition }})..."
+            umask 077
+            printf '%s' "$RELEASE_KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > /tmp/setplay-upload-key.jks
+            export KEYSTORE_PATH="/tmp/setplay-upload-key.jks"
+            export STORE_PASSWORD="$RELEASE_STORE_PASSWORD"
+            export KEY_PASSWORD="$RELEASE_KEY_PASSWORD"
+
+            ./gradlew :app:assembleRelease \
+              -PSETPLAY_TARGET=${{ matrix.edition }} \
+              -PSETPLAY_KICKOFF_EDGE_URL="${{ vars.SETPLAY_KICKOFF_EDGE_URL }}" \
+              --no-daemon --no-configuration-cache --no-build-cache --stacktrace
+
+            BUILT_APK="app/build/outputs/apk/release/app-release.apk"
+          else
+            echo "::warning::WARNING: Release keystore secrets not set; falling back to assembleDebug. Add SETPLAY_RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, and KEY_PASSWORD in GitHub Secrets for signed R8 releases."
+            echo ">>> Building SetPlay ${{ matrix.edition }} Debug APK fallback (-PSETPLAY_TARGET=${{ matrix.edition }})..."
+            ./gradlew :app:assembleDebug \
+              -PSETPLAY_TARGET=${{ matrix.edition }} \
+              -PSETPLAY_KICKOFF_EDGE_URL="${{ vars.SETPLAY_KICKOFF_EDGE_URL }}" \
+              --no-daemon --no-configuration-cache --no-build-cache --stacktrace
+
+            BUILT_APK="app/build/outputs/apk/debug/app-debug.apk"
+          fi
+
           if [[ "${{ matrix.edition }}" == "PHONE" ]]; then
-            cp app/build/outputs/apk/debug/app-debug.apk release-apk/SetPlay-Phone.apk
-            cp app/build/outputs/apk/debug/app-debug.apk release-apk/SetPlay.apk
+            cp "$BUILT_APK" release-apk/SetPlay-Phone.apk
+            cp "$BUILT_APK" release-apk/SetPlay.apk
             verify_apk release-apk/SetPlay-Phone.apk
             verify_apk release-apk/SetPlay.apk
           else
-            cp app/build/outputs/apk/debug/app-debug.apk release-apk/SetPlay-TV.apk
+            cp "$BUILT_APK" release-apk/SetPlay-TV.apk
             verify_apk release-apk/SetPlay-TV.apk
           fi
 
+          cleanup_keystore
           ls -lh release-apk/
 
       - name: Upload SetPlay-Phone-APK to GitHub Actions Artifacts

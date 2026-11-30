@@ -1,5 +1,8 @@
 package com.example.util
 
+import android.content.Context
+import android.content.SharedPreferences
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
@@ -15,10 +18,15 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
+sealed class CredentialDecryptOutcome {
+    data class Success(val value: String) : CredentialDecryptOutcome()
+    object RequiresReauth : CredentialDecryptOutcome()
+}
+
 /**
  * Centralized security utility for SetPlay:
  * 1. Android Keystore AES-256-GCM encryption for saved IPTV credentials at rest.
- * 2. Salted SHA-256 hashing with constant-time comparison and brute-force cooldown for Parental PINs.
+ * 2. Salted SHA-256 hashing with constant-time comparison and persisted brute-force cooldown for Parental PINs.
  * 3. Strict URL validation, container extension whitelisting, and credential log redaction.
  */
 object SecurityManager {
@@ -35,9 +43,26 @@ object SecurityManager {
 
     private const val MAX_PIN_ATTEMPTS = 5
     private const val PIN_LOCKOUT_DURATION_MS = 30_000L
+    private const val LOCKOUT_PREFS_NAME = "setplay_security_lockout_v1"
+    private const val KEY_FAILED_ATTEMPTS = "failed_attempts"
+    private const val KEY_LOCKOUT_UNTIL_EPOCH_MS = "lockout_until_epoch_ms"
 
     private val failedPinAttempts = AtomicInteger(0)
     private val pinLockoutUntilEpochMs = AtomicLong(0L)
+
+    @Volatile
+    private var lockoutPrefs: SharedPreferences? = null
+
+    @Volatile
+    private var cachedKeystoreKey: SecretKey? = null
+    private val keystoreLock = Any()
+
+    internal var allowTestJvmFallback: Boolean = isRunningUnderUnitTest()
+
+    private val XTREAM_PATH_CREDENTIALS_REGEX = Regex(
+        """/(live|movie|series)/[^/\s]+/[^/\s]+/""",
+        RegexOption.IGNORE_CASE
+    )
 
     private val ALLOWED_EXTENSIONS = setOf(
         "ts", "mp4", "mkv", "m3u8", "avi", "flv", "mov", "webm", "mpg", "mpeg", "mp3", "aac"
@@ -97,41 +122,71 @@ object SecurityManager {
         return FALLBACK_PREFIX + Base64.encodeToString(xored, Base64.NO_WRAP)
     }
 
-    private fun deobfuscateFallback(encoded: String): String {
+    private fun isRunningUnderUnitTest(): Boolean {
+        val fingerprint = runCatching { Build.FINGERPRINT }.getOrNull().orEmpty()
+        if (fingerprint.equals("robolectric", ignoreCase = true)) return true
+        val runtime = System.getProperty("java.runtime.name").orEmpty()
+        if (!runtime.contains("Android", ignoreCase = true)) return true
+        return runCatching {
+            Class.forName("org.robolectric.Robolectric")
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun deobfuscateFallbackOutcome(encoded: String): CredentialDecryptOutcome {
         return try {
-            val xored = Base64.decode(encoded.removePrefix(FALLBACK_PREFIX), Base64.NO_WRAP)
+            val payload = encoded.removePrefix(FALLBACK_PREFIX)
+            val xored = Base64.decode(payload, Base64.NO_WRAP)
             val mask = fallbackXorMask
             val raw = ByteArray(xored.size) { i ->
                 (xored[i].toInt() xor mask[i % mask.size].toInt()).toByte()
             }
-            String(raw, Charsets.UTF_8)
+            CredentialDecryptOutcome.Success(String(raw, Charsets.UTF_8))
         } catch (_: Exception) {
-            ""
+            CredentialDecryptOutcome.RequiresReauth
         }
     }
 
-    @Synchronized
-    private fun getOrCreateSecretKey(): SecretKey {
-        return try {
-            val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
-            val existingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
-            if (existingKey != null) {
-                return existingKey
-            }
-            val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
-            val spec = KeyGenParameterSpec.Builder(
-                KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-            keyGenerator.init(spec)
-            keyGenerator.generateKey()
-        } catch (_: Exception) {
-            jvmFallbackKey
+    private fun getOrCreateKeystoreKeyOrNull(): SecretKey? {
+        cachedKeystoreKey?.let { return it }
+        return synchronized(keystoreLock) {
+            cachedKeystoreKey?.let { return@synchronized it }
+            runCatching {
+                val keyStore = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+                val existingKey = keyStore.getKey(KEY_ALIAS, null) as? SecretKey
+                val resolved = existingKey ?: run {
+                    val keyGenerator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+                    val spec = KeyGenParameterSpec.Builder(
+                        KEY_ALIAS,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(256)
+                        .build()
+                    keyGenerator.init(spec)
+                    keyGenerator.generateKey()
+                }
+                cachedKeystoreKey = resolved
+                resolved
+            }.getOrNull()
         }
+    }
+
+    private fun encryptWithKey(plaintext: String, secretKey: SecretKey, explicitIv: Boolean): String {
+        val cipher = Cipher.getInstance(AES_TRANSFORMATION)
+        if (explicitIv) {
+            val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
+        } else {
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
+        }
+        val iv = cipher.iv
+        val cipherBytes = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val combined = ByteArray(iv.size + cipherBytes.size)
+        System.arraycopy(iv, 0, combined, 0, iv.size)
+        System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
+        return ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
     }
 
     fun encryptSecret(plaintext: String): String = encryptCredential(plaintext)
@@ -143,40 +198,89 @@ object SecurityManager {
     fun decryptString(stored: String): String = decryptCredential(stored)
 
     /**
-     * Encrypts a plaintext credential using AES-256-GCM.
+     * Encrypts a plaintext credential using AES-256-GCM backed by AndroidKeyStore.
+     * In production Android runs (`allowTestJvmFallback == false`), never silently encrypts
+     * new credentials with the hardcoded `jvmFallbackKey` under [ENCRYPTED_PREFIX].
      * Idempotent: if input already starts with [ENCRYPTED_PREFIX] or [FALLBACK_PREFIX], returns it unchanged.
      */
     fun encryptCredential(plaintext: String): String {
         if (plaintext.isEmpty() || plaintext.startsWith(ENCRYPTED_PREFIX) || plaintext.startsWith(FALLBACK_PREFIX)) {
             return plaintext
         }
-        return try {
-            val secretKey = getOrCreateSecretKey()
-            val cipher = Cipher.getInstance(AES_TRANSFORMATION)
-            cipher.init(Cipher.ENCRYPT_MODE, secretKey)
-            val iv = cipher.iv
-            val cipherBytes = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val keystoreEncrypted = runCatching {
+            val key = getOrCreateKeystoreKeyOrNull() ?: return@runCatching null
+            encryptWithKey(plaintext, key, explicitIv = false)
+        }.getOrNull() ?: runCatching {
+            // Retry once after invalidating any stale cached Keystore key handle
+            synchronized(keystoreLock) { cachedKeystoreKey = null }
+            val key = getOrCreateKeystoreKeyOrNull() ?: return@runCatching null
+            encryptWithKey(plaintext, key, explicitIv = false)
+        }.getOrNull()
 
-            val combined = ByteArray(iv.size + cipherBytes.size)
-            System.arraycopy(iv, 0, combined, 0, iv.size)
-            System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
+        if (keystoreEncrypted != null) {
+            return keystoreEncrypted
+        }
 
-            ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
-        } catch (_: Exception) {
-            // Fallback to JVM key if AndroidKeyStore threw a provider exception
-            try {
-                val cipher = Cipher.getInstance(AES_TRANSFORMATION)
-                val iv = ByteArray(GCM_IV_LENGTH_BYTES).also { SecureRandom().nextBytes(it) }
-                cipher.init(Cipher.ENCRYPT_MODE, jvmFallbackKey, GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv))
-                val cipherBytes = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
-                val combined = ByteArray(iv.size + cipherBytes.size)
-                System.arraycopy(iv, 0, combined, 0, iv.size)
-                System.arraycopy(cipherBytes, 0, combined, iv.size, cipherBytes.size)
-                ENCRYPTED_PREFIX + Base64.encodeToString(combined, Base64.NO_WRAP)
-            } catch (_: Exception) {
+        if (allowTestJvmFallback) {
+            return runCatching {
+                encryptWithKey(plaintext, jvmFallbackKey, explicitIv = true)
+            }.getOrElse {
                 obfuscateFallback(plaintext)
             }
         }
+
+        // Production Android Keystore unavailable: never masquerade under ENC:v1: with jvmFallbackKey
+        return obfuscateFallback(plaintext)
+    }
+
+    /**
+     * Decrypts a stored credential and distinguishes Keystore invalidation or corrupted ciphertext
+     * via [CredentialDecryptOutcome.RequiresReauth] instead of silently returning an empty string.
+     * Preserves a read-only legacy decrypt path for existing ciphertexts.
+     */
+    fun decryptCredentialOutcome(stored: String): CredentialDecryptOutcome {
+        if (stored.isEmpty()) return CredentialDecryptOutcome.Success("")
+        if (stored.startsWith(FALLBACK_PREFIX)) {
+            return deobfuscateFallbackOutcome(stored)
+        }
+        if (!stored.startsWith(ENCRYPTED_PREFIX)) {
+            return CredentialDecryptOutcome.Success(stored)
+        }
+        val encoded = stored.removePrefix(ENCRYPTED_PREFIX)
+        val combined = try {
+            Base64.decode(encoded, Base64.NO_WRAP)
+        } catch (_: Exception) {
+            return CredentialDecryptOutcome.RequiresReauth
+        }
+        if (combined.size <= GCM_IV_LENGTH_BYTES) {
+            return CredentialDecryptOutcome.RequiresReauth
+        }
+
+        val iv = combined.copyOfRange(0, GCM_IV_LENGTH_BYTES)
+        val cipherBytes = combined.copyOfRange(GCM_IV_LENGTH_BYTES, combined.size)
+        val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
+
+        val keystorePlaintext = runCatching {
+            val key = getOrCreateKeystoreKeyOrNull() ?: return@runCatching null
+            val cipher = Cipher.getInstance(AES_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, key, spec)
+            String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+        }.getOrNull()
+        if (keystorePlaintext != null) {
+            return CredentialDecryptOutcome.Success(keystorePlaintext)
+        }
+
+        // Read-only legacy decrypt path for existing ciphertexts (and Robolectric/JVM unit tests)
+        val legacyPlaintext = runCatching {
+            val cipher = Cipher.getInstance(AES_TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, jvmFallbackKey, spec)
+            String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
+        }.getOrNull()
+        if (legacyPlaintext != null) {
+            return CredentialDecryptOutcome.Success(legacyPlaintext)
+        }
+
+        return CredentialDecryptOutcome.RequiresReauth
     }
 
     /**
@@ -185,37 +289,9 @@ object SecurityManager {
      * Transparently returns plaintext if the string is not encrypted (seamless migration).
      */
     fun decryptCredential(stored: String): String {
-        if (stored.isEmpty()) return stored
-        if (stored.startsWith(FALLBACK_PREFIX)) {
-            return deobfuscateFallback(stored)
-        }
-        if (!stored.startsWith(ENCRYPTED_PREFIX)) {
-            return stored
-        }
-        val encoded = stored.removePrefix(ENCRYPTED_PREFIX)
-        val combined = try {
-            Base64.decode(encoded, Base64.NO_WRAP)
-        } catch (_: Exception) {
-            return ""
-        }
-        if (combined.size <= GCM_IV_LENGTH_BYTES) return ""
-
-        val iv = combined.copyOfRange(0, GCM_IV_LENGTH_BYTES)
-        val cipherBytes = combined.copyOfRange(GCM_IV_LENGTH_BYTES, combined.size)
-        val spec = GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv)
-
-        return try {
-            val cipher = Cipher.getInstance(AES_TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, getOrCreateSecretKey(), spec)
-            String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-        } catch (_: Exception) {
-            try {
-                val cipher = Cipher.getInstance(AES_TRANSFORMATION)
-                cipher.init(Cipher.DECRYPT_MODE, jvmFallbackKey, spec)
-                String(cipher.doFinal(cipherBytes), Charsets.UTF_8)
-            } catch (_: Exception) {
-                ""
-            }
+        return when (val outcome = decryptCredentialOutcome(stored)) {
+            is CredentialDecryptOutcome.Success -> outcome.value
+            CredentialDecryptOutcome.RequiresReauth -> ""
         }
     }
 
@@ -233,6 +309,38 @@ object SecurityManager {
     }
 
     /**
+     * Initializes SharedPreferences persistence for Parental PIN lockout counters so force-stopping
+     * the app does not reset an active brute-force lockout window.
+     */
+    fun initPersistence(context: Context) {
+        val prefs = context.applicationContext.getSharedPreferences(
+            LOCKOUT_PREFS_NAME,
+            Context.MODE_PRIVATE
+        )
+        lockoutPrefs = prefs
+        val persistedAttempts = prefs.getInt(KEY_FAILED_ATTEMPTS, 0).coerceAtLeast(0)
+        val persistedLockoutUntil = prefs.getLong(KEY_LOCKOUT_UNTIL_EPOCH_MS, 0L).coerceAtLeast(0L)
+        if (persistedLockoutUntil > pinLockoutUntilEpochMs.get()) {
+            pinLockoutUntilEpochMs.set(persistedLockoutUntil)
+        }
+        if (persistedAttempts > failedPinAttempts.get()) {
+            failedPinAttempts.set(persistedAttempts)
+        }
+    }
+
+    private fun persistPinLockoutState() {
+        lockoutPrefs?.edit()
+            ?.putInt(KEY_FAILED_ATTEMPTS, failedPinAttempts.get())
+            ?.putLong(KEY_LOCKOUT_UNTIL_EPOCH_MS, pinLockoutUntilEpochMs.get())
+            ?.apply()
+    }
+
+    internal fun clearInMemoryPinLockoutStateForTest() {
+        failedPinAttempts.set(0)
+        pinLockoutUntilEpochMs.set(0L)
+    }
+
+    /**
      * Returns remaining lockout seconds if user exceeded [MAX_PIN_ATTEMPTS], or 0 if unlocked.
      */
     fun getPinLockoutRemainingSeconds(nowMs: Long = System.currentTimeMillis()): Int {
@@ -244,11 +352,12 @@ object SecurityManager {
     fun resetPinRateLimiter() {
         failedPinAttempts.set(0)
         pinLockoutUntilEpochMs.set(0L)
+        persistPinLockoutState()
     }
 
     /**
      * Verifies a candidate PIN against a stored salted SHA-256 hash (or legacy plaintext default "0000")
-     * using constant-time byte comparison and enforcing brute-force rate limiting.
+     * using constant-time byte comparison and enforcing persisted brute-force rate limiting.
      */
     fun verifyPin(candidatePin: String, storedPinOrHash: String, nowMs: Long = System.currentTimeMillis()): Boolean {
         if (getPinLockoutRemainingSeconds(nowMs) > 0) {
@@ -286,6 +395,7 @@ object SecurityManager {
                 pinLockoutUntilEpochMs.set(nowMs + PIN_LOCKOUT_DURATION_MS)
                 failedPinAttempts.set(0)
             }
+            persistPinLockoutState()
             return false
         }
     }
@@ -370,11 +480,13 @@ object SecurityManager {
     }
 
     /**
-     * Scrubs usernames, passwords, and sensitive query parameters from logs and exception messages.
+     * Scrubs Xtream URL path credentials, usernames, passwords, and sensitive query parameters
+     * from logs and exception messages.
      */
     fun redactSensitiveText(message: String?, vararg secrets: String): String {
         if (message.isNullOrBlank()) return "Unknown error"
         var redacted = message
+            .replace(XTREAM_PATH_CREDENTIALS_REGEX, "/$1/***:***/")
             .replace(Regex("(?i)(password=)[^&\\s]+"), "$1***")
             .replace(Regex("(?i)(username=)[^&\\s]+"), "$1***")
         secrets.forEach { secret ->

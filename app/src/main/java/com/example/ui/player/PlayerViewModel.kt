@@ -75,6 +75,12 @@ data class TrackItem(
     val trackIndex: Int
 )
 
+data class PlaybackProgressState(
+    val currentPositionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val bufferedPositionMs: Long = 0L
+)
+
 data class PlayerUiState(
     val currentStream: StreamEntity? = null,
     val previousStream: StreamEntity? = null,
@@ -227,13 +233,45 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun pausePlayback() {
-        if (_uiState.value.currentStream != null && _uiState.value.isPlaying) {
+        val state = _uiState.value
+        if (state.currentStream != null && state.isPlaying) {
             player.pause()
+        }
+        flushCurrentPlaybackProgressToStorage(state)
+    }
+
+    private fun flushCurrentPlaybackProgressToStorage(state: PlayerUiState = _uiState.value) {
+        val stream = state.currentStream ?: return
+        if (state.isLive) return
+        val pos = _playbackProgress.value.currentPositionMs
+            .takeIf { it > 0L }
+            ?: state.currentPositionMs
+        val dur = _playbackProgress.value.durationMs
+            .takeIf { it > 0L }
+            ?: state.durationMs
+        if (pos <= 0L) return
+        if (stream.streamType.equals("series", ignoreCase = true)) {
+            repository.saveEpisodePositionMs(stream.playlistId, stream.streamId, pos, dur)
+        }
+        viewModelScope.launch {
+            repository.savePlaybackProgressTick(
+                playlistId = stream.playlistId,
+                streamId = stream.streamId,
+                streamType = stream.streamType,
+                positionMs = pos,
+                durationMs = dur
+            )
+            if (stream.id > 0L) {
+                repository.updatePlaybackPosition(stream.id, pos)
+            }
         }
     }
 
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
+
+    private val _playbackProgress = MutableStateFlow(PlaybackProgressState())
+    val playbackProgress: StateFlow<PlaybackProgressState> = _playbackProgress.asStateFlow()
 
     private val _zapperChannelList = MutableStateFlow<List<StreamEntity>>(emptyList())
     val zapperChannelList: StateFlow<List<StreamEntity>> = _zapperChannelList.asStateFlow()
@@ -262,6 +300,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     hasAutoRetriedCurrentLiveStream = false
                     triedFallbackStreamIds.clear()
                     val duration = if (player.duration > 0 && player.duration != C.TIME_UNSET) player.duration else 0L
+                    _playbackProgress.value = _playbackProgress.value.copy(durationMs = duration)
                     _uiState.value = _uiState.value.copy(
                         isBuffering = false,
                         durationMs = duration,
@@ -409,8 +448,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             val (freshMediaItem, isLiveStream) = buildMediaItemForStream(current, playlist)
                             player.setMediaItem(freshMediaItem)
                             player.prepare()
-                            if (!isLiveStream && state.currentPositionMs > 5_000L) {
-                                player.seekTo(state.currentPositionMs)
+                            val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
+                                ?: state.currentPositionMs
+                            if (!isLiveStream && resumePos > 5_000L) {
+                                player.seekTo(resumePos)
                             }
                             player.play()
                         } else {
@@ -468,8 +509,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         runCatching {
                             player.setMediaItem(fallbackMediaItem)
                             player.prepare()
-                            if (!isLiveFallback && state.currentPositionMs > 5_000L) {
-                                player.seekTo(state.currentPositionMs)
+                            val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
+                                ?: state.currentPositionMs
+                            if (!isLiveFallback && resumePos > 5_000L) {
+                                player.seekTo(resumePos)
                             }
                             player.play()
                         }
@@ -543,6 +586,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         catchupStartEpoch: Long? = null,
         catchupDurationMin: Int? = null
     ) {
+        flushCurrentPlaybackProgressToStorage(_uiState.value)
         activePlaylistCache = playlist
         hasAutoRetriedCurrentLiveStream = false
         liveAutoReconnectJob?.cancel()
@@ -627,12 +671,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (dismissedUpNextForStreamId != stream.streamId) {
             dismissedUpNextForStreamId = null
         }
+        val initialPosMs = if (!isLiveStream && resolvedResumePositionMs > 5000L) resolvedResumePositionMs else 0L
+        _playbackProgress.value = PlaybackProgressState(
+            currentPositionMs = initialPosMs,
+            durationMs = resolvedDurationMs,
+            bufferedPositionMs = 0L
+        )
         _uiState.value = _uiState.value.copy(
             currentStream = effectiveStream,
             previousStream = previous,
             isLive = isLiveStream,
             alternateQualityFeeds = if (isLiveStream) listOf(effectiveStream) else emptyList(),
-            currentPositionMs = if (!isLiveStream && resolvedResumePositionMs > 5000L) resolvedResumePositionMs else 0L,
+            currentPositionMs = initialPosMs,
             durationMs = resolvedDurationMs,
             playbackSpeed = if (isLiveStream) 1.0f else _uiState.value.playbackSpeed,
             error = null,
@@ -731,6 +781,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     catchupPrograms = catchupList
                 )
             } else {
+                // Hydrate newer resume point from dedicated playback_progress table if needed
+                if (resolvedResumePositionMs <= 5000L) {
+                    val savedMs = runCatching {
+                        repository.getSavedPlaybackProgressMs(playlist.id, stream.streamId, stream.streamType)
+                    }.getOrDefault(0L)
+                    if (savedMs > 5000L && _uiState.value.currentStream?.streamId == stream.streamId) {
+                        player.seekTo(savedMs)
+                        _playbackProgress.value = _playbackProgress.value.copy(currentPositionMs = savedMs)
+                        _uiState.value = _uiState.value.copy(currentPositionMs = savedMs)
+                    }
+                }
                 // Pre-resolve and fetch Wyzie online subtitles for Movies & Series
                 searchOnlineSubtitles()
             }
@@ -864,6 +925,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      * or playback bar immediately dismisses the player UI.
      */
     fun stopAndClosePlayer() {
+        flushCurrentPlaybackProgressToStorage(_uiState.value)
         sleepTimerJob?.cancel()
         controlsFadeJob?.cancel()
         gestureFadeJob?.cancel()
@@ -884,6 +946,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         player.stop()
         player.clearMediaItems()
         PlaybackResourceGovernor.setPlaybackActive(false)
+        _playbackProgress.value = PlaybackProgressState()
         _uiState.value = _uiState.value.copy(
             currentStream = null,
             alternateQualityFeeds = emptyList(),
@@ -1190,6 +1253,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (_uiState.value.isLive) return
         val target = (player.currentPosition + seconds * 1000).coerceAtLeast(0)
         player.seekTo(target)
+        _playbackProgress.value = _playbackProgress.value.copy(currentPositionMs = target)
         showControls()
     }
 
@@ -1197,14 +1261,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val clamped = positionMs.coerceAtLeast(0L)
         player.seekTo(clamped)
         val state = _uiState.value
+        val dur = _playbackProgress.value.durationMs.takeIf { it > 0L } ?: state.durationMs
+        _playbackProgress.value = _playbackProgress.value.copy(
+            currentPositionMs = clamped,
+            durationMs = dur
+        )
         _uiState.value = state.copy(currentPositionMs = clamped)
         if (!state.isLive) {
             state.currentStream?.let { s ->
-                val dur = state.durationMs
                 if (s.streamType.equals("series", ignoreCase = true)) {
                     repository.saveEpisodePositionMs(s.playlistId, s.streamId, clamped, dur)
                 }
                 viewModelScope.launch {
+                    repository.savePlaybackProgressTick(
+                        playlistId = s.playlistId,
+                        streamId = s.streamId,
+                        streamType = s.streamType,
+                        positionMs = clamped,
+                        durationMs = dur
+                    )
                     if (s.id > 0L) {
                         repository.updatePlaybackPosition(s.id, clamped)
                     }
@@ -1741,6 +1816,48 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         return null
     }
 
+    /**
+     * Applies a 250ms playback progress sample strictly to [playbackProgress] without emitting
+     * a new copy of the coarse [uiState] flow, eliminating 4 Hz root recompositions in MainActivity.
+     * Coarse [uiState] is only touched when subtitle cue text actually transitions.
+     */
+    internal fun applyPlaybackProgressTick(
+        positionMs: Long,
+        durationMs: Long,
+        bufferedPositionMs: Long = 0L
+    ) {
+        val safePos = positionMs.coerceAtLeast(0L)
+        val prevProgress = _playbackProgress.value
+        val state = _uiState.value
+        val safeDur = if (durationMs > 0L && durationMs != C.TIME_UNSET) {
+            durationMs
+        } else {
+            prevProgress.durationMs.takeIf { it > 0L } ?: state.durationMs
+        }
+        val safeBuf = bufferedPositionMs.coerceAtLeast(0L)
+        if (prevProgress.currentPositionMs != safePos ||
+            prevProgress.durationMs != safeDur ||
+            prevProgress.bufferedPositionMs != safeBuf
+        ) {
+            _playbackProgress.value = PlaybackProgressState(
+                currentPositionMs = safePos,
+                durationMs = safeDur,
+                bufferedPositionMs = safeBuf
+            )
+        }
+        val activeCueText = if (state.activeWyzieCues.isNotEmpty() && !state.isLive) {
+            findCueAtTime(state.activeWyzieCues, safePos + state.subtitleSyncOffsetMs)
+        } else {
+            null
+        }
+        if (state.currentSubtitleText != activeCueText) {
+            _uiState.value = state.copy(currentSubtitleText = activeCueText)
+        }
+        if (!state.isLive && safeDur > 0L) {
+            evaluateSeriesUpNextTrigger(safePos, safeDur)
+        }
+    }
+
     private fun startProgressTracking() {
         progressTrackingJob?.cancel()
         progressTrackingJob = viewModelScope.launch {
@@ -1748,32 +1865,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             while (isActive) {
                 if (player.isPlaying) {
                     val pos = player.currentPosition
-                    val dur = if (player.duration > 0 && player.duration != C.TIME_UNSET) player.duration else _uiState.value.durationMs
-                    val state = _uiState.value
-                    val activeCueText = if (state.activeWyzieCues.isNotEmpty() && !state.isLive) {
-                        findCueAtTime(state.activeWyzieCues, pos + state.subtitleSyncOffsetMs)
+                    val rawDur = player.duration
+                    val dur = if (rawDur > 0 && rawDur != C.TIME_UNSET) {
+                        rawDur
                     } else {
-                        null
+                        _playbackProgress.value.durationMs.takeIf { it > 0L } ?: _uiState.value.durationMs
                     }
-                    if (state.currentPositionMs != pos || state.durationMs != dur || state.currentSubtitleText != activeCueText) {
-                        _uiState.value = state.copy(
-                            currentPositionMs = pos,
-                            durationMs = dur,
-                            currentSubtitleText = activeCueText
-                        )
-                    }
-                    if (!state.isLive && dur > 0L) {
-                        evaluateSeriesUpNextTrigger(pos, dur)
-                    }
+                    val buf = player.bufferedPosition.coerceAtLeast(0L)
+                    applyPlaybackProgressTick(positionMs = pos, durationMs = dur, bufferedPositionMs = buf)
                     tickCount++
+                    val state = _uiState.value
                     if (tickCount % 20 == 0 && !state.isLive) {
                         state.currentStream?.let { s ->
                             if (s.streamType.equals("series", ignoreCase = true)) {
                                 repository.saveEpisodePositionMs(s.playlistId, s.streamId, pos, dur)
                             }
-                            if (s.id > 0L) {
-                                repository.updatePlaybackPosition(s.id, pos)
-                            }
+                            repository.savePlaybackProgressTick(
+                                playlistId = s.playlistId,
+                                streamId = s.streamId,
+                                streamType = s.streamType,
+                                positionMs = pos,
+                                durationMs = dur
+                            )
                         }
                     }
                 }

@@ -27,6 +27,7 @@ import com.example.data.repository.UserZoneRegistry
 import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.sync.CatalogTaskOrchestrator
 import com.example.data.sync.EphemeralPairingSession
+import com.example.data.sync.HybridLogicalClock
 import com.example.data.sync.PairedDeviceRecord
 import com.example.data.sync.RemoteControlCommand
 import com.example.data.sync.RemoteNavMirrorCommand
@@ -54,6 +55,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
@@ -157,33 +159,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     val favorites: StateFlow<List<StreamEntity>> = activePlaylist.flatMapLatest { playlist ->
         if (playlist == null) flowOf(emptyList()) else repository.getFavoriteStreams(playlist.id)
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        emptyList()
-    )
-
-    val featuredLiveStreams: StateFlow<List<StreamEntity>> = activePlaylist.flatMapLatest { playlist ->
-        if (playlist == null) flowOf(emptyList())
-        else repository.queryStreamsFast(playlist.id, "live", null, "").map { it.take(20) }
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        emptyList()
-    )
-
-    val featuredMovies: StateFlow<List<StreamEntity>> = activePlaylist.flatMapLatest { playlist ->
-        if (playlist == null) flowOf(emptyList())
-        else repository.queryStreamsFast(playlist.id, "movie", null, "").map { it.take(20) }
-    }.stateIn(
-        viewModelScope,
-        SharingStarted.Eagerly,
-        emptyList()
-    )
-
-    val featuredSeries: StateFlow<List<StreamEntity>> = activePlaylist.flatMapLatest { playlist ->
-        if (playlist == null) flowOf(emptyList())
-        else repository.queryStreamsFast(playlist.id, "series", null, "").map { it.take(20) }
     }.stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
@@ -368,14 +343,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pairedDevices = MutableStateFlow(tvSyncManager.pairingController.getPairedDevices())
     val pairedDevices: StateFlow<List<PairedDeviceRecord>> = _pairedDevices.asStateFlow()
 
-    private val _activePairingSession = MutableStateFlow(
-        tvSyncManager.pairingController.getActivePairingSession()
-            ?: tvSyncManager.pairingController.startOrRotatePairingSession()
+    private val _activePairingSession = MutableStateFlow<EphemeralPairingSession?>(
+        if (tvSyncManager.getV2WebSocketServer() != null) {
+            tvSyncManager.pairingController.getActivePairingSession()
+                ?: tvSyncManager.pairingController.startOrRotatePairingSession()
+        } else {
+            null
+        }
     )
     val activePairingSession: StateFlow<EphemeralPairingSession?> = _activePairingSession.asStateFlow()
 
     private val _tvSyncErrorMessage = MutableStateFlow<String?>(null)
     val tvSyncErrorMessage: StateFlow<String?> = _tvSyncErrorMessage.asStateFlow()
+
+    private val _pendingIncomingAccountImport = MutableStateFlow<VaultSyncPayload?>(null)
+    val pendingIncomingAccountImport: StateFlow<VaultSyncPayload?> = _pendingIncomingAccountImport.asStateFlow()
+
+    private val hlcLock = Any()
+    private var lastLocalHlc: HybridLogicalClock? = null
 
     private val _editionOverride = MutableStateFlow(com.example.util.EditionResolver.runtimeEditionOverride)
     val editionOverride: StateFlow<com.example.util.SetPlayEdition?> = _editionOverride.asStateFlow()
@@ -387,8 +372,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var livePollingJob: Job? = null
     private var goalAlertDismissJob: Job? = null
     private var initBootstrapJob: Job? = null
+    @Volatile
+    private var isAppInBackground: Boolean = false
 
     init {
+        tvSyncManager.onV2PairingStateChanged = {
+            _activePairingSession.value = if (tvSyncManager.syncV2Enabled && tvSyncManager.getV2WebSocketServer() != null) {
+                tvSyncManager.pairingController.getActivePairingSession()
+            } else {
+                null
+            }
+            _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+        }
         tvSyncManager.onVaultPayloadReceived = { incomingVault ->
             applyIncomingVaultPayload(incomingVault)
             buildCurrentVaultSyncPayload()
@@ -464,10 +459,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
         viewModelScope.launch(Dispatchers.IO) {
+            delay(3_500L)
             runCatching { repository.purgeExpiredHousekeepingData() }
         }
         initBootstrapJob = viewModelScope.launch {
-            runCatching { repository.purgeAllAdultContent() }
             runCatching { footballRepository.internationalRankingResolver.syncInternationalRankingsIfNeeded() }
             footballRepository.ensureDefaultTournamentsInitialized()
             refreshFootballSchedules()
@@ -610,6 +605,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * - Emits `LiveGoalAlertEvent` whenever a match on `TODAY` increments `homeScore` or `awayScore`.
      */
     private fun startConditionalLivePolling() {
+        if (isAppInBackground) return
         livePollingJob?.cancel()
         livePollingJob = viewModelScope.launch {
             while (true) {
@@ -824,7 +820,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * Immediately updates state on Main without blocking I/O, relocalizes all loaded schedules asynchronously
      * on [Dispatchers.Default], and debounces any background network refresh by 250ms so rapid taps never race.
      */
-    fun selectCountryZone(countryCode: String, triggerNetworkRefresh: Boolean = true) {
+    fun selectCountryZone(
+        countryCode: String,
+        triggerNetworkRefresh: Boolean = true,
+        recordDelta: Boolean = true
+    ) {
         val newZone = UserZoneRegistry.getZoneByCode(countryCode)
         _selectedCountryZone.value = newZone
         if (_showFirstTimeTeamsOnboarding.value) {
@@ -838,6 +838,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         zoneUpdateJob?.cancel()
         zoneUpdateJob = viewModelScope.launch(Dispatchers.Default) {
             persistLatestZoneClockPreferences(myGeneration)
+            if (recordDelta) {
+                runCatching {
+                    recordSyncDeltaMutation(
+                        domain = SyncDeltaEngine.DOMAIN_PREFERENCE,
+                        recordKey = "pref:country_zone",
+                        payloadJson = JSONObject()
+                            .put("value", newZone.countryCode)
+                            .put("countryCode", newZone.countryCode)
+                            .toString()
+                    )
+                }
+            }
             if (zoneUpdateGeneration.get() != myGeneration) return@launch
 
             if (currentMapSnapshot.isNotEmpty()) {
@@ -1223,12 +1235,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun toggleFavoriteTeam(team: FootballTeam) {
         viewModelScope.launch {
             footballRepository.toggleFavoriteTeam(team)
+            val isNowFavorite = database.favoriteTeamDao()
+                .getAllFavoriteTeamsOnce()
+                .any { it.teamId.equals(team.teamId, ignoreCase = true) }
+            val payloadJson = JSONObject().apply {
+                put("teamId", team.teamId)
+                put("teamName", team.name)
+                put("shortName", team.shortName)
+                put("badgeUrl", team.badgeUrl)
+                put("country", team.country)
+                put("primaryLeague", team.primaryLeague)
+            }.toString()
+            runCatching {
+                recordSyncDeltaMutation(
+                    domain = SyncDeltaEngine.DOMAIN_TEAM,
+                    recordKey = "team:${team.teamId}",
+                    payloadJson = payloadJson,
+                    isDeleted = !isNowFavorite
+                )
+            }
         }
     }
 
     fun removeFavoriteTeam(teamId: String) {
         viewModelScope.launch {
             footballRepository.removeFavoriteTeam(teamId)
+            val cleanId = teamId.trim()
+            if (cleanId.isNotEmpty()) {
+                runCatching {
+                    recordSyncDeltaMutation(
+                        domain = SyncDeltaEngine.DOMAIN_TEAM,
+                        recordKey = "team:$cleanId",
+                        payloadJson = JSONObject().put("teamId", cleanId).toString(),
+                        isDeleted = true
+                    )
+                }
+            }
         }
     }
 
@@ -1644,8 +1686,53 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
     }
 
+    fun rotateTvHostPin(): String {
+        _tvSyncErrorMessage.value = null
+        return tvSyncManager.rotateTvHostPin()
+    }
+
+    fun isTvSyncV2ServerActive(): Boolean =
+        tvSyncManager.getV2WebSocketServer() != null || tvSyncState.value.v2WsPort > 0
+
     fun rotateTvPairingSession() {
-        _activePairingSession.value = tvSyncManager.pairingController.startOrRotatePairingSession()
+        if (tvSyncManager.syncV2Enabled || tvSyncManager.getV2WebSocketServer() != null) {
+            _activePairingSession.value = tvSyncManager.pairingController.startOrRotatePairingSession()
+        } else {
+            _activePairingSession.value = null
+            rotateTvHostPin()
+        }
+    }
+
+    /**
+     * Records a local Sync v2 HLC delta mutation into Room (`sync_delta_records`) so incremental
+     * Phone ↔ TV synchronization exchanges real user mutations with monotonic revisions.
+     */
+    suspend fun recordSyncDeltaMutation(
+        domain: String,
+        recordKey: String,
+        payloadJson: String,
+        isDeleted: Boolean = false
+    ): SyncDeltaRecordEntity? {
+        val localDeviceId = tvSyncManager.getLocalSyncDeviceId()
+        val tickedClock = synchronized(hlcLock) {
+            val next = HybridLogicalClock.tick(
+                physicalNowMs = System.currentTimeMillis(),
+                lastLocal = lastLocalHlc,
+                localDeviceId = localDeviceId
+            )
+            lastLocalHlc = next
+            next
+        }
+        return SyncDeltaEngine.recordLocalMutation(
+            dao = database.syncDeltaDao(),
+            recordKey = recordKey,
+            domain = domain,
+            payloadJson = payloadJson,
+            isDeleted = isDeleted,
+            hlcTimestampMs = tickedClock.hlcTimestampMs,
+            hlcCounter = tickedClock.hlcCounter,
+            originDeviceId = tickedClock.originDeviceId
+        )
     }
 
     /**
@@ -1724,7 +1811,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             prefKey == "pref:country_zone" -> {
                                 val zoneCode = payloadObj.optString("value", payloadObj.optString("countryCode", "")).trim()
                                 if (zoneCode.isNotEmpty() && !zoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)) {
-                                    selectCountryZone(zoneCode)
+                                    selectCountryZone(zoneCode, recordDelta = false)
                                 }
                             }
                         }
@@ -1769,7 +1856,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (payload.countryZoneCode.isNotBlank() &&
             !payload.countryZoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)
         ) {
-            selectCountryZone(payload.countryZoneCode)
+            selectCountryZone(payload.countryZoneCode, recordDelta = false)
         }
 
         if (payload.preferredSubtitleLang.isNotBlank()) {
@@ -1785,9 +1872,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var targetPlaylist = activePlaylist.value ?: repository.getActivePlaylistOnce()
         val previousActiveId = targetPlaylist?.id
         if (payload.serverUrl.isNotBlank() && payload.username.isNotBlank()) {
-            val existing = allPlaylists.value.find {
-                it.serverUrl.equals(payload.serverUrl.trim(), ignoreCase = true) &&
-                    it.username.equals(payload.username.trim(), ignoreCase = true)
+            val incomingUrl = payload.serverUrl.trim()
+            val incomingUser = payload.username.trim()
+            val knownPlaylists = allPlaylists.value.ifEmpty {
+                database.playlistDao().getAllPlaylists().first()
+            }
+            val existing = knownPlaylists.find {
+                it.serverUrl.equals(incomingUrl, ignoreCase = true) &&
+                    it.username.equals(incomingUser, ignoreCase = true)
             }
             if (existing != null) {
                 if (previousActiveId != null && previousActiveId != existing.id) {
@@ -1795,27 +1887,62 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 repository.setActivePlaylist(existing.id)
                 targetPlaylist = existing
-            } else {
-                val newPlaylist = PlaylistEntity(
-                    name = payload.playlistName.ifBlank { "Synced Xtream Account" },
-                    serverUrl = payload.serverUrl.trim(),
-                    username = payload.username.trim(),
-                    password = payload.password.trim(),
-                    isActive = true
-                )
-                val newId = repository.addOrUpdatePlaylist(newPlaylist)
-                if (previousActiveId != null && previousActiveId != newId) {
-                    CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+            } else if (payload.password.isNotBlank()) {
+                val isKnownServerUrl = knownPlaylists.any {
+                    it.serverUrl.equals(incomingUrl, ignoreCase = true)
                 }
-                repository.setActivePlaylist(newId)
-                targetPlaylist = repository.getPlaylistById(newId)
-                if (targetPlaylist != null) {
-                    CatalogTaskOrchestrator.enqueueAccountSync(getApplication(), newId)
+                if (!isKnownServerUrl) {
+                    // Require explicit on-TV user confirmation before importing a foreign provider serverUrl
+                    _pendingIncomingAccountImport.value = payload
+                    return
                 }
+                targetPlaylist = importAndActivateVaultPlaylist(payload, previousActiveId)
             }
         }
 
         val activeId = targetPlaylist?.id ?: return
+        applyVaultFavoritesAndResume(activeId, payload)
+    }
+
+    fun confirmIncomingAccountImport() {
+        val pending = _pendingIncomingAccountImport.value ?: return
+        _pendingIncomingAccountImport.value = null
+        viewModelScope.launch {
+            val previousActiveId = (activePlaylist.value ?: repository.getActivePlaylistOnce())?.id
+            val imported = importAndActivateVaultPlaylist(pending, previousActiveId)
+            val activeId = imported?.id ?: return@launch
+            applyVaultFavoritesAndResume(activeId, pending)
+        }
+    }
+
+    fun dismissIncomingAccountImport() {
+        _pendingIncomingAccountImport.value = null
+    }
+
+    private suspend fun importAndActivateVaultPlaylist(
+        payload: VaultSyncPayload,
+        previousActiveId: Long?
+    ): PlaylistEntity? {
+        val newPlaylist = PlaylistEntity(
+            name = payload.playlistName.ifBlank { "Synced Xtream Account" },
+            serverUrl = payload.serverUrl.trim(),
+            username = payload.username.trim(),
+            password = payload.password.trim(),
+            isActive = true
+        )
+        val newId = repository.addOrUpdatePlaylist(newPlaylist)
+        if (previousActiveId != null && previousActiveId != newId) {
+            CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+        }
+        repository.setActivePlaylist(newId)
+        val created = repository.getPlaylistById(newId)
+        if (created != null) {
+            CatalogTaskOrchestrator.enqueueAccountSync(getApplication(), newId)
+        }
+        return created
+    }
+
+    private suspend fun applyVaultFavoritesAndResume(activeId: Long, payload: VaultSyncPayload) {
         val liveFavs = mutableListOf<Long>()
         val movieFavs = mutableListOf<Long>()
         val seriesFavs = mutableListOf<Long>()
@@ -1843,8 +1970,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun startTvHostMode() {
         _tvSyncErrorMessage.value = null
         tvSyncManager.startTvHostServer()
-        if (tvSyncManager.pairingController.isPairingSessionExpired() || _activePairingSession.value == null) {
-            _activePairingSession.value = tvSyncManager.pairingController.startOrRotatePairingSession()
+        _activePairingSession.value = if (tvSyncManager.syncV2Enabled || tvSyncManager.getV2WebSocketServer() != null) {
+            if (tvSyncManager.pairingController.isPairingSessionExpired() || _activePairingSession.value == null) {
+                tvSyncManager.pairingController.getActivePairingSession()
+                    ?: tvSyncManager.pairingController.startOrRotatePairingSession()
+            } else {
+                _activePairingSession.value
+            }
+        } else {
+            null
         }
         _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
     }
@@ -1857,11 +1991,31 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connectPhoneToTv(ip: String, port: Int, pin: String, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
             _tvSyncErrorMessage.value = null
+            val trimmedPin = pin.trim()
+            val isLegacyNumericPin = trimmedPin.length == 6 && trimmedPin.all(Char::isDigit)
+
+            if (tvSyncManager.syncV2Enabled) {
+                val v2Result = tvSyncManager.pairAndConnectV2(
+                    hostIp = ip,
+                    bootstrapPort = port,
+                    pairingCode = trimmedPin
+                )
+                if (v2Result.isSuccess) {
+                    _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
+                    onSuccess()
+                    return@launch
+                }
+                if (!isLegacyNumericPin) {
+                    _tvSyncErrorMessage.value = v2Result.exceptionOrNull()?.message ?: "Could not pair with TV"
+                    return@launch
+                }
+            }
+
             val localVault = buildCurrentVaultSyncPayload()
             val result = tvSyncManager.connectToTvHost(
                 hostIp = ip,
                 port = port,
-                pin = pin,
+                pin = trimmedPin,
                 localVault = localVault,
                 onRemoteVaultReceived = { remoteVault ->
                     applyIncomingVaultPayload(remoteVault)
@@ -1965,6 +2119,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    internal fun shouldPauseOnStop(
+        isInSystemPip: Boolean,
+        isChangingConfigurations: Boolean
+    ): Boolean = !isInSystemPip && !isChangingConfigurations
+
+    internal fun isLivePollingActiveForTesting(): Boolean = livePollingJob?.isActive == true
+
+    fun onAppBackgrounded(isInSystemPip: Boolean) {
+        isAppInBackground = true
+        livePollingJob?.cancel()
+        livePollingJob = null
+        _liveScoreSyncState.value = _liveScoreSyncState.value.copy(
+            isPollingActive = false,
+            isSyncingDelta = false
+        )
+    }
+
+    fun onAppForegrounded(isTvEdition: Boolean) {
+        isAppInBackground = false
+        if (livePollingJob?.isActive != true) {
+            startConditionalLivePolling()
+        }
+        refreshTvSyncStatusOnResume()
+        if (isTvEdition) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val currentState = tvSyncState.value
+                val detectedIp = runCatching { TvSyncManager.detectLocalLanIpv4() }.getOrDefault("")
+                val ipChanged = detectedIp.isNotBlank() &&
+                    detectedIp != "127.0.0.1" &&
+                    currentState.localIpAddress.isNotBlank() &&
+                    detectedIp != currentState.localIpAddress
+                if (ipChanged && currentState.role == SyncRole.TV_HOST) {
+                    tvSyncManager.leaveSyncMode()
+                    delay(150L)
+                    startTvHostMode()
+                } else if (currentState.role != SyncRole.TV_HOST) {
+                    startTvHostMode()
+                }
+            }
+        }
+    }
+
     fun refreshTvSyncStatusOnResume() {
         if (tvSyncState.value.role == SyncRole.PHONE_CONTROLLER && tvSyncState.value.isSyncActive) {
             viewModelScope.launch {
@@ -2002,7 +2198,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val resolvedStream = existing?.copy(
             lastPositionMs = if (cmd.resumePositionMs > 0L) cmd.resumePositionMs else existing.lastPositionMs
         ) ?: StreamEntity(
-            id = providerStreamId.coerceAtLeast(1L),
+            id = 0L,
             playlistId = playlist.id,
             streamId = providerStreamId,
             categoryId = cmd.categoryId,

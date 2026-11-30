@@ -14,6 +14,7 @@ import com.example.data.model.FavoriteTeamEntity
 import com.example.data.model.GroupedVodStream
 import com.example.data.model.KickoffDaySnapshotEntity
 import com.example.data.model.ParentalSettingsEntity
+import com.example.data.model.PlaybackProgressEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.SyncDeltaRecordEntity
@@ -1251,5 +1252,20 @@ interface SyncDeltaDao {
     suspend fun pruneOldTombstones(cutoffTimestampMs: Long): Int
 }
 
+@Dao
+interface PlaybackProgressDao {
+    @Query("SELECT * FROM playback_progress WHERE progressKey = :progressKey LIMIT 1")
+    suspend fun getByKey(progressKey: String): PlaybackProgressEntity?
 
+    @Query("SELECT * FROM playback_progress WHERE playlistId = :playlistId ORDER BY updatedAtMs DESC")
+    suspend fun getByPlaylist(playlistId: Long): List<PlaybackProgressEntity>
 
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: PlaybackProgressEntity)
+
+    @Query("DELETE FROM playback_progress WHERE updatedAtMs < :cutoffMs")
+    suspend fun pruneOlderThan(cutoffMs: Long): Int
+
+    @Query("DELETE FROM playback_progress WHERE playlistId = :playlistId")
+    suspend fun deleteForPlaylist(playlistId: Long)
+}

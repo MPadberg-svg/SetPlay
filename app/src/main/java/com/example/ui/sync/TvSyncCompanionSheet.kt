@@ -116,6 +116,7 @@ import com.example.data.sync.SyncSessionLifecycleState
 import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
+import com.example.data.sync.VaultSyncPayload
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.ArenaFloodlightLime
@@ -633,7 +634,12 @@ fun TvSyncModalSheet(
     onRequestTakeControlLease: () -> Unit = {},
     onDisconnectAndForgetTv: () -> Unit = onLeaveSyncMode,
     onRevokePairedDevice: (deviceId: String) -> Unit = {},
-    onRotatePairingSession: () -> Unit = {}
+    onRotatePairingSession: () -> Unit = {},
+    isV2WebSocketActive: Boolean = false,
+    onRotatePin: () -> Unit = onRotatePairingSession,
+    pendingIncomingAccountImport: VaultSyncPayload? = null,
+    onConfirmIncomingAccountImport: () -> Unit = {},
+    onDismissIncomingAccountImport: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val effectiveEdition = if (defaultToTvHostTab) SetPlayEdition.TV else activeEdition
@@ -701,6 +707,11 @@ fun TvSyncModalSheet(
                     onDisconnectAndForgetTv = onDisconnectAndForgetTv,
                     onRevokePairedDevice = onRevokePairedDevice,
                     onRotatePairingSession = onRotatePairingSession,
+                    isV2WebSocketActive = isV2WebSocketActive,
+                    onRotatePin = onRotatePin,
+                    pendingIncomingAccountImport = pendingIncomingAccountImport,
+                    onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
+                    onDismissIncomingAccountImport = onDismissIncomingAccountImport,
                     enableInternalScroll = false
                 )
             }
@@ -743,7 +754,12 @@ fun TvSyncModalSheet(
                 onRequestTakeControlLease = onRequestTakeControlLease,
                 onDisconnectAndForgetTv = onDisconnectAndForgetTv,
                 onRevokePairedDevice = onRevokePairedDevice,
-                onRotatePairingSession = onRotatePairingSession
+                onRotatePairingSession = onRotatePairingSession,
+                isV2WebSocketActive = isV2WebSocketActive,
+                onRotatePin = onRotatePin,
+                pendingIncomingAccountImport = pendingIncomingAccountImport,
+                onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
+                onDismissIncomingAccountImport = onDismissIncomingAccountImport
             )
         }
     }
@@ -790,7 +806,12 @@ fun TvSyncSheetContent(
     onDisconnectAndForgetTv: () -> Unit = onLeaveSyncMode,
     onRevokePairedDevice: (deviceId: String) -> Unit = {},
     onRotatePairingSession: () -> Unit = {},
-    enableInternalScroll: Boolean = true
+    enableInternalScroll: Boolean = true,
+    isV2WebSocketActive: Boolean = false,
+    onRotatePin: () -> Unit = onRotatePairingSession,
+    pendingIncomingAccountImport: VaultSyncPayload? = null,
+    onConfirmIncomingAccountImport: () -> Unit = {},
+    onDismissIncomingAccountImport: () -> Unit = {}
 ) {
     val effectiveIsPlaying = if (tvStateSnapshot.stateVersion > 0L) {
         tvStateSnapshot.isPlaying
@@ -1562,7 +1583,7 @@ fun TvSyncSheetContent(
                             }
                             onPinInputChange(formatted)
                         },
-                        label = { Text("6-Character Pairing Code (XXX-XXX)", fontSize = 12.sp) },
+                        label = { Text("6-Digit Pairing PIN / Code (XXX-XXX)", fontSize = 12.sp) },
                         singleLine = true,
                         colors = OutlinedTextFieldDefaults.colors(
                             focusedBorderColor = AmberGold,
@@ -1626,21 +1647,25 @@ fun TvSyncSheetContent(
             }
         } else {
             // =====================================================================
-            // TV EDITION ONLY (`SetPlayEdition.TV`): ROTATING 90s CODE, FINGERPRINT,
-            // QR CODE & D-PAD FOCUSABLE PAIRED PHONES LIST (UP TO 5 DEVICES)
+            // TV EDITION ONLY (`SetPlayEdition.TV`): AUTHORITATIVE PAIRING CODE,
+            // QR CODE, ROTATE PIN & D-PAD FOCUSABLE PAIRED PHONES LIST
             // =====================================================================
-            var remainingSeconds by remember(activePairingSession?.expiresAtMs) {
+            val currentV2Session = activePairingSession
+            val isV2SessionActive = (isV2WebSocketActive || syncState.v2WsPort > 0) && currentV2Session != null
+            var remainingSeconds by remember(isV2SessionActive, currentV2Session?.expiresAtMs) {
                 mutableLongStateOf(
-                    activePairingSession?.let {
-                        ((it.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 90L)
-                    } ?: 90L
+                    if (isV2SessionActive && currentV2Session != null) {
+                        ((currentV2Session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 90L)
+                    } else {
+                        0L
+                    }
                 )
             }
 
-            LaunchedEffect(activePairingSession?.expiresAtMs) {
-                if (activePairingSession != null) {
+            LaunchedEffect(isV2SessionActive, currentV2Session?.expiresAtMs) {
+                if (isV2SessionActive && currentV2Session != null) {
                     while (isActive) {
-                        val rem = ((activePairingSession.expiresAtMs - System.currentTimeMillis()) / 1000L)
+                        val rem = ((currentV2Session.expiresAtMs - System.currentTimeMillis()) / 1000L)
                             .coerceAtLeast(0L)
                         remainingSeconds = rem
                         if (rem <= 0L) {
@@ -1652,9 +1677,115 @@ fun TvSyncSheetContent(
                 }
             }
 
-            val displayFormattedCode = activePairingSession?.formattedCode
-                ?: SyncCryptoEngine.formatCrockfordCode(syncState.pairingPin.ifBlank { "------" })
-            val displayFingerprint = activePairingSession?.fingerprint ?: "SYNC"
+            if (pendingIncomingAccountImport != null) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = KickoffOceanElevated),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.3.dp, AmberGold),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tv_incoming_account_import_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = "Confirm Account Import",
+                                tint = AmberGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Accept account from paired phone?",
+                                color = PaleGold,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                        Text(
+                            text = "${pendingIncomingAccountImport.playlistName.ifBlank { "Xtream Account" }} • ${pendingIncomingAccountImport.serverUrl}",
+                            color = Champagne,
+                            fontSize = 12.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Surface(
+                                color = KickoffTropicalTeal.copy(alpha = 0.22f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, KickoffTropicalTeal),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .tvFocusablePill(
+                                        accentColor = KickoffTropicalTeal,
+                                        shape = RoundedCornerShape(10.dp),
+                                        onClick = onConfirmIncomingAccountImport
+                                    )
+                                    .testTag("tv_confirm_account_import_btn")
+                            ) {
+                                Text(
+                                    text = "Approve",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                            Surface(
+                                color = Color.White.copy(alpha = 0.08f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .tvFocusablePill(
+                                        accentColor = AmberGold,
+                                        shape = RoundedCornerShape(10.dp),
+                                        onClick = onDismissIncomingAccountImport
+                                    )
+                                    .testTag("tv_dismiss_account_import_btn")
+                            ) {
+                                Text(
+                                    text = "Dismiss",
+                                    color = Champagne,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            val rawAuthoritativePin = syncState.pairingPin.trim()
+            val formattedHttpPin = if (rawAuthoritativePin.length == 6) {
+                "${rawAuthoritativePin.substring(0, 3)}-${rawAuthoritativePin.substring(3)}"
+            } else {
+                rawAuthoritativePin.ifBlank { "------" }
+            }
+            val displayFormattedCode = if (isV2SessionActive && currentV2Session != null) {
+                currentV2Session.formattedCode
+            } else {
+                formattedHttpPin
+            }
+            val qrPinOverride = if (isV2SessionActive && currentV2Session != null) {
+                currentV2Session.code
+            } else {
+                rawAuthoritativePin
+            }
+            val displayFingerprint = if (isV2SessionActive && currentV2Session != null) {
+                currentV2Session.fingerprint
+            } else {
+                ""
+            }
 
             Card(
                 colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
@@ -1680,7 +1811,11 @@ fun TvSyncSheetContent(
                             modifier = Modifier.size(22.dp)
                         )
                         Text(
-                            text = "Scan QR or Enter Rotating Pairing Code",
+                            text = if (isV2SessionActive) {
+                                "Scan QR or Enter Rotating Pairing Code"
+                            } else {
+                                "Scan QR or Enter 6-Digit Pairing PIN"
+                            },
                             color = PaleGold,
                             fontSize = 15.sp,
                             fontWeight = FontWeight.ExtraBold
@@ -1692,13 +1827,13 @@ fun TvSyncSheetContent(
                         payload = qrPayload,
                         ipOverride = syncState.localIpAddress,
                         portOverride = syncState.serverPort,
-                        pinOverride = syncState.pairingPin,
+                        pinOverride = qrPinOverride,
                         modifier = Modifier
                             .size(184.dp)
                             .testTag("tv_sync_qr_canvas")
                     )
 
-                    // Rotating 90-second Crockford Base32 Code ("XXX-XXX"), Countdown & 4-Char Fingerprint
+                    // Authoritative Pairing PIN (or Sync v2 Rotating Code when v2 WebSocket is active)
                     Surface(
                         color = DarkGraphite,
                         shape = RoundedCornerShape(14.dp),
@@ -1715,26 +1850,28 @@ fun TvSyncSheetContent(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = "EPHEMERAL PAIRING CODE",
+                                    text = if (isV2SessionActive) "EPHEMERAL PAIRING CODE" else "TV PAIRING PIN",
                                     color = Champagne,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     letterSpacing = 1.sp
                                 )
-                                Surface(
-                                    color = KickoffTropicalTeal.copy(alpha = 0.18f),
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(0.8.dp, KickoffTropicalTeal),
-                                    modifier = Modifier.testTag("tv_sync_countdown_label")
-                                ) {
-                                    Text(
-                                        text = "Rotates in ${remainingSeconds}s",
-                                        color = KickoffTropicalTeal,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        style = TabularNumeralTextStyle,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
+                                if (isV2SessionActive) {
+                                    Surface(
+                                        color = KickoffTropicalTeal.copy(alpha = 0.18f),
+                                        shape = RoundedCornerShape(50),
+                                        border = BorderStroke(0.8.dp, KickoffTropicalTeal),
+                                        modifier = Modifier.testTag("tv_sync_countdown_label")
+                                    ) {
+                                        Text(
+                                            text = "Rotates in ${remainingSeconds}s",
+                                            color = KickoffTropicalTeal,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            style = TabularNumeralTextStyle,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
                                 }
                             }
 
@@ -1756,30 +1893,32 @@ fun TvSyncSheetContent(
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Surface(
-                                    color = KickoffOceanElevated,
-                                    shape = RoundedCornerShape(8.dp),
-                                    border = BorderStroke(0.9.dp, PaleGold.copy(alpha = 0.6f)),
-                                    modifier = Modifier.testTag("tv_sync_fingerprint_badge")
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                if (isV2SessionActive && displayFingerprint.isNotEmpty()) {
+                                    Surface(
+                                        color = KickoffOceanElevated,
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(0.9.dp, PaleGold.copy(alpha = 0.6f)),
+                                        modifier = Modifier.testTag("tv_sync_fingerprint_badge")
                                     ) {
-                                        Icon(
-                                            imageVector = Icons.Default.Security,
-                                            contentDescription = "Visual Key Fingerprint",
-                                            tint = ArenaFloodlightLime,
-                                            modifier = Modifier.size(13.dp)
-                                        )
-                                        Text(
-                                            text = "Fingerprint: $displayFingerprint",
-                                            color = PaleGold,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            style = TabularNumeralTextStyle
-                                        )
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.Security,
+                                                contentDescription = "Visual Key Fingerprint",
+                                                tint = ArenaFloodlightLime,
+                                                modifier = Modifier.size(13.dp)
+                                            )
+                                            Text(
+                                                text = "Fingerprint: $displayFingerprint",
+                                                color = PaleGold,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                style = TabularNumeralTextStyle
+                                            )
+                                        }
                                     }
                                 }
 
@@ -1791,7 +1930,7 @@ fun TvSyncSheetContent(
                                         .tvFocusablePill(
                                             accentColor = AmberGold,
                                             shape = RoundedCornerShape(8.dp),
-                                            onClick = onRotatePairingSession
+                                            onClick = if (isV2SessionActive) onRotatePairingSession else onRotatePin
                                         )
                                         .testTag("tv_sync_rotate_code_btn")
                                 ) {
@@ -1802,12 +1941,12 @@ fun TvSyncSheetContent(
                                     ) {
                                         Icon(
                                             imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Rotate Code",
+                                            contentDescription = if (isV2SessionActive) "Rotate Code" else "Rotate PIN",
                                             tint = Champagne,
                                             modifier = Modifier.size(13.dp)
                                         )
                                         Text(
-                                            text = "New Code",
+                                            text = if (isV2SessionActive) "New Code" else "Rotate PIN",
                                             color = Champagne,
                                             fontSize = 11.sp,
                                             fontWeight = FontWeight.Bold
@@ -1830,7 +1969,11 @@ fun TvSyncSheetContent(
                     }
 
                     Text(
-                        text = "Open SetPlay on your phone → Tap the TV Sync icon → Scan this QR code or enter the XXX-XXX code above.",
+                        text = if (isV2SessionActive) {
+                            "Open SetPlay on your phone → Tap the TV Sync icon → Scan this QR code or enter the XXX-XXX code above."
+                        } else {
+                            "Open SetPlay on your phone → Tap the TV Sync icon → Scan this QR code or enter the 6-digit PIN above."
+                        },
                         color = Champagne,
                         fontSize = 11.5.sp
                     )

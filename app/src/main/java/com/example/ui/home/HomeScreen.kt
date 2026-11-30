@@ -185,8 +185,6 @@ import com.example.util.StreamMetadataParser
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
-import java.net.HttpURLConnection
-import java.net.URL
 import java.util.Locale
 import kotlin.math.abs
 
@@ -6623,23 +6621,14 @@ private fun BeinChannelMatcherBottomSheet(
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(state.livePlaylistCandidates, key = { it.id }) { stream ->
-                                val qualityBadge = when {
-                                    stream.name.contains("4K", true) || stream.name.contains("UHD", true) -> "4K UHD"
-                                    stream.name.contains("FHD", true) || stream.name.contains("1080", true) -> "FHD"
-                                    stream.name.contains("HD", true) -> "HD"
-                                    else -> "LIVE"
+                                val qualityBadge = remember(stream.name) {
+                                    buildHonestStreamQualityLabel(stream.name)
                                 }
-                                val fallbackPingMs = remember(stream.id) {
-                                    24 + (abs(stream.streamId.hashCode()) % 48)
+                                val regionTag = remember(stream.name) {
+                                    StreamMetadataParser.extractRegionOrLangBadge(stream.name)
                                 }
-                                var pingLabel by remember(stream.id) {
-                                    mutableStateOf("🟢 Online • ${fallbackPingMs}ms")
-                                }
-                                LaunchedEffect(stream.id, activePlaylist?.id) {
-                                    val probedMs = probeCatalogStreamHeadLatencyMs(stream, activePlaylist)
-                                    if (probedMs != null && probedMs > 0L) {
-                                        pingLabel = "🟢 Online • ${probedMs}ms"
-                                    }
+                                val catalogMetaLabel = remember(qualityBadge, regionTag) {
+                                    if (!regionTag.isNullOrBlank()) "$regionTag • $qualityBadge" else qualityBadge
                                 }
                                 Surface(
                                     color = KickoffTurfSurface,
@@ -6712,7 +6701,7 @@ private fun BeinChannelMatcherBottomSheet(
                                                         border = BorderStroke(0.5.dp, KickoffEmeraldBorder)
                                                     ) {
                                                         Text(
-                                                            text = pingLabel,
+                                                            text = catalogMetaLabel,
                                                             color = KickoffPitchEmerald,
                                                             fontSize = 9.sp,
                                                             fontWeight = FontWeight.Bold,
@@ -6923,31 +6912,16 @@ private fun BeinChannelMatcherBottomSheet(
     }
 }
 
-private suspend fun probeCatalogStreamHeadLatencyMs(
-    stream: StreamEntity,
-    playlist: PlaylistEntity?
-): Long? = withContext(Dispatchers.IO) {
-    runCatching {
-        val urlStr = if (playlist != null && playlist.serverUrl.isNotBlank()) {
-            val base = playlist.serverUrl.trim().trimEnd('/')
-            "$base/live/${playlist.username}/${playlist.password}/${stream.streamId}.ts"
-        } else {
-            return@withContext null
-        }
-        val startNs = System.nanoTime()
-        val conn = (URL(urlStr).openConnection() as? HttpURLConnection) ?: return@withContext null
-        try {
-            conn.requestMethod = "HEAD"
-            conn.connectTimeout = 1800
-            conn.readTimeout = 1800
-            conn.instanceFollowRedirects = true
-            val code = conn.responseCode
-            val elapsedMs = ((System.nanoTime() - startNs) / 1_000_000L).coerceIn(8L, 999L)
-            if (code in 200..405) elapsedMs else null
-        } finally {
-            conn.disconnect()
-        }
-    }.getOrNull()
+internal fun buildHonestStreamQualityLabel(streamName: String): String {
+    val parsedQuality = StreamMetadataParser.extractQualityBadge(streamName)
+    val hasHevc = Regex("""\b(?:HEVC|H\.?265)\b""", RegexOption.IGNORE_CASE).containsMatchIn(streamName)
+    return when {
+        parsedQuality == "4K UHD" -> "4K UHD"
+        parsedQuality == "1080p FHD" -> "FHD 1080p"
+        parsedQuality == "HD" -> "HD"
+        hasHevc -> "HEVC"
+        else -> "Live Stream"
+    }
 }
 
 @Composable

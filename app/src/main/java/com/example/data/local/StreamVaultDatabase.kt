@@ -11,6 +11,7 @@ import com.example.data.model.EpgProgramEntity
 import com.example.data.model.FavoriteTeamEntity
 import com.example.data.model.KickoffDaySnapshotEntity
 import com.example.data.model.ParentalSettingsEntity
+import com.example.data.model.PlaybackProgressEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.SyncDeltaRecordEntity
@@ -36,10 +37,11 @@ import com.example.data.model.VodGroupMemberEntity
         SyncSectionStateEntity::class,
         VodCollectionEntity::class,
         KickoffDaySnapshotEntity::class,
-        SyncDeltaRecordEntity::class
+        SyncDeltaRecordEntity::class,
+        PlaybackProgressEntity::class
     ],
-    version = 12,
-    exportSchema = false
+    version = 13,
+    exportSchema = true
 )
 abstract class StreamVaultDatabase : RoomDatabase() {
     abstract fun playlistDao(): PlaylistDao
@@ -53,6 +55,7 @@ abstract class StreamVaultDatabase : RoomDatabase() {
     abstract fun syncSectionStateDao(): SyncSectionStateDao
     abstract fun kickoffDaySnapshotDao(): KickoffDaySnapshotDao
     abstract fun syncDeltaDao(): SyncDeltaDao
+    abstract fun playbackProgressDao(): PlaybackProgressDao
 
     companion object {
         @Volatile
@@ -290,6 +293,28 @@ abstract class StreamVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_12_13: Migration = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `playback_progress` (
+                        `progressKey` TEXT NOT NULL,
+                        `playlistId` INTEGER NOT NULL,
+                        `streamId` INTEGER NOT NULL,
+                        `streamType` TEXT NOT NULL,
+                        `positionMs` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`progressKey`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_playback_progress_playlistId_updatedAtMs` ON `playback_progress` (`playlistId`, `updatedAtMs`)"
+                )
+            }
+        }
+
         private val walHardeningCallback = object : RoomDatabase.Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -299,30 +324,35 @@ abstract class StreamVaultDatabase : RoomDatabase() {
 
         @Suppress("DEPRECATION")
         fun getInstance(context: Context): StreamVaultDatabase {
-            com.example.data.repository.IptvRepository.initEpisodePreferences(context.applicationContext)
             return INSTANCE ?: synchronized(this) {
-                val instance = Room.databaseBuilder(
-                    context.applicationContext,
-                    StreamVaultDatabase::class.java,
-                    "streamvault_database.db"
-                )
-                    .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
-                    .addCallback(walHardeningCallback)
-                    .addMigrations(
-                        MIGRATION_3_4,
-                        MIGRATION_4_5,
-                        MIGRATION_5_6,
-                        MIGRATION_6_7,
-                        MIGRATION_7_8,
-                        MIGRATION_8_9,
-                        MIGRATION_9_10,
-                        MIGRATION_10_11,
-                        MIGRATION_11_12
+                INSTANCE ?: run {
+                    val appContext = context.applicationContext
+                    com.example.data.repository.IptvRepository.initEpisodePreferences(appContext)
+                    Room.databaseBuilder(
+                        appContext,
+                        StreamVaultDatabase::class.java,
+                        "streamvault_database.db"
                     )
-                    .fallbackToDestructiveMigration()
-                    .build()
-                INSTANCE = instance
-                instance
+                        .setJournalMode(RoomDatabase.JournalMode.WRITE_AHEAD_LOGGING)
+                        .addCallback(walHardeningCallback)
+                        .addMigrations(
+                            MIGRATION_3_4,
+                            MIGRATION_4_5,
+                            MIGRATION_5_6,
+                            MIGRATION_6_7,
+                            MIGRATION_7_8,
+                            MIGRATION_8_9,
+                            MIGRATION_9_10,
+                            MIGRATION_10_11,
+                            MIGRATION_11_12,
+                            MIGRATION_12_13
+                        )
+                        .fallbackToDestructiveMigrationFrom(1, 2)
+                        .build()
+                        .also { instance ->
+                            INSTANCE = instance
+                        }
+                }
             }
         }
     }

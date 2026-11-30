@@ -114,9 +114,11 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -153,6 +155,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -225,6 +228,8 @@ import com.example.ui.vod.VodTab
 import com.example.ui.vod.VodViewModel
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 import com.example.util.SecurityManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -266,9 +271,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
+        val editionPolicy = com.example.util.EditionResolver.resolvePolicy(this)
         val hasActiveStream = playerViewModel.uiState.value.currentStream != null &&
             playerViewModel.uiState.value.isPlaying
-        if (hasActiveStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (editionPolicy.allowSystemPip && hasActiveStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             try {
                 val params = PictureInPictureParams.Builder()
                     .setAspectRatio(Rational(16, 9))
@@ -311,6 +317,12 @@ fun executeTvCleanExit(
     runCatching { finishActivity() }
 }
 
+internal fun isRemotePlayBlockedByParentalLock(
+    streamIsLocked: Boolean,
+    categoryIsLocked: Boolean,
+    isParentalUnlocked: Boolean
+): Boolean = (streamIsLocked || categoryIsLocked) && !isParentalUnlocked
+
 @OptIn(UnstableApi::class)
 @ExperimentalMaterial3Api
 @Composable
@@ -332,6 +344,7 @@ fun MainAppContent(
     val tvSyncLifecycleState by mainViewModel.tvSyncManager.lifecycleState.collectAsStateWithLifecycle()
     val pairedPhoneDevices by mainViewModel.pairedDevices.collectAsStateWithLifecycle()
     val activeTvPairingSession by mainViewModel.activePairingSession.collectAsStateWithLifecycle()
+    val pendingIncomingAccountImport by mainViewModel.pendingIncomingAccountImport.collectAsStateWithLifecycle()
 
     val selectedMatchDay by mainViewModel.selectedMatchDay.collectAsStateWithLifecycle()
     val matchesByDay by mainViewModel.matchesByDay.collectAsStateWithLifecycle()
@@ -418,6 +431,7 @@ fun MainAppContent(
     }
 
     var isFullScreenPlayer by rememberSaveable { mutableStateOf(false) }
+    val effectiveFullScreenPlayer = isFullScreenPlayer && playerUiState.currentStream != null
     var showNavigationMenuSheet by remember { mutableStateOf(false) }
     var showTvSyncSheet by remember { mutableStateOf(false) }
     var openTvSyncSheetOnHostTab by remember { mutableStateOf(false) }
@@ -430,24 +444,76 @@ fun MainAppContent(
     val context = LocalContext.current
     val activity = context as? Activity
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     val editionOverride by mainViewModel.editionOverride.collectAsStateWithLifecycle()
     val activeEdition = remember(editionOverride, context) {
         com.example.util.EditionResolver.resolveEdition(context)
+    }
+    val editionPolicy = remember(activeEdition) {
+        com.example.util.EditionResolver.policyFor(activeEdition)
+    }
+
+    // DEF-13: Persist active AppScreen across process death & restore on Activity recreation
+    var savedScreenName by rememberSaveable { mutableStateOf(mainViewModel.currentScreen.value.name) }
+    var hasRestoredSavedScreen by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        val restoredScreen = runCatching { AppScreen.valueOf(savedScreenName) }.getOrNull()
+        if (restoredScreen != null && restoredScreen != mainViewModel.currentScreen.value) {
+            mainViewModel.setScreen(restoredScreen)
+        }
+        hasRestoredSavedScreen = true
+    }
+    LaunchedEffect(currentScreen, hasRestoredSavedScreen) {
+        if (hasRestoredSavedScreen) {
+            savedScreenName = currentScreen.name
+        }
     }
 
     var showTvExitDialog by remember { mutableStateOf(false) }
     var isFocusInTvLeftRail by remember { mutableStateOf(false) }
     val tvRailFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(activeEdition) {
-        if (activeEdition == com.example.util.SetPlayEdition.TV && tvSyncState.role != SyncRole.TV_HOST) {
+    val latestIsInSystemPip by rememberUpdatedState(isInSystemPipMode)
+    val latestActiveEdition by rememberUpdatedState(activeEdition)
+    DisposableEffect(lifecycleOwner, mainViewModel, playerViewModel, activity) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    val isInPip = latestIsInSystemPip ||
+                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true)
+                    val isChangingConfigs = activity?.isChangingConfigurations == true
+                    if (mainViewModel.shouldPauseOnStop(isInPip, isChangingConfigs)) {
+                        playerViewModel.pausePlayback()
+                    }
+                    mainViewModel.onAppBackgrounded(isInPip)
+                }
+                Lifecycle.Event.ON_START -> {
+                    mainViewModel.onAppForegrounded(latestActiveEdition == com.example.util.SetPlayEdition.TV)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
+
+    LaunchedEffect(editionPolicy) {
+        if (editionPolicy.enableTvHostAutoStart && tvSyncState.role != SyncRole.TV_HOST) {
             mainViewModel.startTvHostMode()
         }
     }
 
-    LaunchedEffect(isFullScreenPlayer) {
-        mainViewModel.isTvInFullScreenPlayback = isFullScreenPlayer
+    LaunchedEffect(playerUiState.currentStream) {
+        if (playerUiState.currentStream == null && isFullScreenPlayer) {
+            isFullScreenPlayer = false
+        }
+    }
+
+    LaunchedEffect(effectiveFullScreenPlayer) {
+        mainViewModel.isTvInFullScreenPlayback = effectiveFullScreenPlayer
     }
 
     DisposableEffect(mainViewModel.tvSyncManager, playerViewModel) {
@@ -504,21 +570,35 @@ fun MainAppContent(
                     com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
                 } else {
                     val (stream, playlist) = resolved
-                    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
-                        isFullScreenPlayer = true
-                        playerViewModel.playStream(stream, playlist)
-                        if (playCmd.preferredSubtitleLang.isNotBlank()) {
-                            playerViewModel.chooseSubtitleLanguageFromPrompt(playCmd.preferredSubtitleLang)
+                    val categoryIsLocked = mainViewModel.repository.isCategoryLocked(stream.categoryId)
+                    val parentalUnlockedNow = mainViewModel.isParentalUnlockedThisSession.value
+                    if (isRemotePlayBlockedByParentalLock(stream.isLocked, categoryIsLocked, parentalUnlockedNow)) {
+                        com.example.data.sync.SyncPlaybackErrorCode.PROVIDER_REJECTED
+                    } else {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+                            isFullScreenPlayer = true
+                            playerViewModel.playStream(stream, playlist)
+                            if (playCmd.preferredSubtitleLang.isNotBlank()) {
+                                playerViewModel.chooseSubtitleLanguageFromPrompt(playCmd.preferredSubtitleLang)
+                            }
                         }
-                    }
-                    val err = playerViewModel.uiState.value.error
-                    when {
-                        err.isNullOrBlank() -> com.example.data.sync.SyncPlaybackErrorCode.NONE
-                        err.contains("401") || err.contains("403") || err.contains("reject", ignoreCase = true) ->
-                            com.example.data.sync.SyncPlaybackErrorCode.PROVIDER_REJECTED
-                        err.contains("timeout", ignoreCase = true) ->
-                            com.example.data.sync.SyncPlaybackErrorCode.TIMEOUT
-                        else -> com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
+                        val settledState = withTimeoutOrNull(4_500L) {
+                            playerViewModel.uiState.first { state ->
+                                state.isPlaying || !state.error.isNullOrBlank()
+                            }
+                        }
+                        val err = settledState?.error ?: playerViewModel.uiState.value.error
+                        when {
+                            settledState == null -> com.example.data.sync.SyncPlaybackErrorCode.TIMEOUT
+                            settledState.isPlaying && err.isNullOrBlank() ->
+                                com.example.data.sync.SyncPlaybackErrorCode.NONE
+                            err.isNullOrBlank() -> com.example.data.sync.SyncPlaybackErrorCode.NONE
+                            err.contains("401") || err.contains("403") || err.contains("reject", ignoreCase = true) ->
+                                com.example.data.sync.SyncPlaybackErrorCode.PROVIDER_REJECTED
+                            err.contains("timeout", ignoreCase = true) ->
+                                com.example.data.sync.SyncPlaybackErrorCode.TIMEOUT
+                            else -> com.example.data.sync.SyncPlaybackErrorCode.STREAM_UNAVAILABLE
+                        }
                     }
                 }
             }
@@ -552,7 +632,8 @@ fun MainAppContent(
                             playerViewModel.chooseSubtitleLanguageFromPrompt(lang)
                         }
                         com.example.data.sync.SyncCommandType.CMD_NAVIGATE_EXPLICIT -> {
-                            if (payloadObj != null && !isFullScreenPlayer) {
+                            val isCurrentlyFullScreen = isFullScreenPlayer && playerViewModel.uiState.value.currentStream != null
+                            if (payloadObj != null && !isCurrentlyFullScreen) {
                                 val navCmd = com.example.data.sync.RemoteNavMirrorCommand.fromJson(payloadObj)
                                 syncManager.onNavMirrorReceived?.invoke(navCmd)
                             }
@@ -647,10 +728,14 @@ fun MainAppContent(
                 val resolved = mainViewModel.resolveOrBuildStreamForTvCommand(cmd)
                 if (resolved != null) {
                     val (stream, playlist) = resolved
-                    isFullScreenPlayer = true
-                    playerViewModel.playStream(stream, playlist)
-                    if (cmd.preferredSubtitleLang.isNotBlank()) {
-                        playerViewModel.chooseSubtitleLanguageFromPrompt(cmd.preferredSubtitleLang)
+                    val categoryIsLocked = mainViewModel.repository.isCategoryLocked(stream.categoryId)
+                    val parentalUnlockedNow = mainViewModel.isParentalUnlockedThisSession.value
+                    if (!isRemotePlayBlockedByParentalLock(stream.isLocked, categoryIsLocked, parentalUnlockedNow)) {
+                        isFullScreenPlayer = true
+                        playerViewModel.playStream(stream, playlist)
+                        if (cmd.preferredSubtitleLang.isNotBlank()) {
+                            playerViewModel.chooseSubtitleLanguageFromPrompt(cmd.preferredSubtitleLang)
+                        }
                     }
                 }
             }
@@ -690,7 +775,7 @@ fun MainAppContent(
     //   3) Pop subview -> 4) Focus Left Navigation Rail -> 5) Navigate Home -> 6) Show Clean Exit Dialog
     // - On SetPlayEdition.PHONE: minimize fullscreen player to Floating In-App PiP, or return to Home
     BackHandler(
-        enabled = isFullScreenPlayer ||
+        enabled = effectiveFullScreenPlayer ||
             currentScreen != AppScreen.HOME ||
             activeEdition == com.example.util.SetPlayEdition.TV
     ) {
@@ -706,7 +791,7 @@ fun MainAppContent(
             when (
                 resolveTvBackAction(
                     hasOpenOverlay = hasOpenOverlay,
-                    isFullScreenPlayer = isFullScreenPlayer,
+                    isFullScreenPlayer = effectiveFullScreenPlayer,
                     hasSubView = hasSubView,
                     isFocusInLeftRail = isFocusInTvLeftRail,
                     isOnHomeScreen = currentScreen == AppScreen.HOME
@@ -749,7 +834,7 @@ fun MainAppContent(
                 TvBackResolution.SYSTEM_BACK -> Unit
             }
         } else {
-            if (isFullScreenPlayer) {
+            if (effectiveFullScreenPlayer) {
                 isFullScreenPlayer = false
             } else if (currentScreen != AppScreen.HOME) {
                 mainViewModel.setScreen(AppScreen.HOME)
@@ -795,7 +880,7 @@ fun MainAppContent(
     }
 
     // Fullscreen Media3 Player Overlay
-    if (isFullScreenPlayer && playerUiState.currentStream != null && activePlaylist != null) {
+    if (effectiveFullScreenPlayer && activePlaylist != null) {
         PlayerScreen(
             viewModel = playerViewModel,
             playlist = activePlaylist!!,
@@ -1020,7 +1105,7 @@ fun MainAppContent(
                 }
 
                 // Floating Draggable In-App Picture-in-Picture (PiP) Video Window (Phone & Tablet touch edition only)
-                if (activeEdition == com.example.util.SetPlayEdition.PHONE && playerUiState.currentStream != null) {
+                if (editionPolicy.allowInAppPip && playerUiState.currentStream != null) {
                     FloatingInAppPipWindow(
                         playerViewModel = playerViewModel,
                         stream = playerUiState.currentStream!!,
@@ -1031,7 +1116,7 @@ fun MainAppContent(
                         onExpandFullScreen = { isFullScreenPlayer = true },
                         onTogglePlayPause = { playerViewModel.togglePlayPause() },
                         onEnterSystemPip = {
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
+                            if (editionPolicy.allowSystemPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
                                 try {
                                     val params = PictureInPictureParams.Builder()
                                         .setAspectRatio(Rational(16, 9))
@@ -1368,6 +1453,14 @@ fun MainAppContent(
             },
             onRotatePairingSession = {
                 mainViewModel.rotateTvPairingSession()
+            },
+            isV2WebSocketActive = tvSyncState.v2WsPort > 0 || mainViewModel.isTvSyncV2ServerActive(),
+            pendingIncomingAccountImport = pendingIncomingAccountImport,
+            onConfirmIncomingAccountImport = {
+                mainViewModel.confirmIncomingAccountImport()
+            },
+            onDismissIncomingAccountImport = {
+                mainViewModel.dismissIncomingAccountImport()
             },
             onLeaveSyncMode = {
                 mainViewModel.leaveTvSyncMode()

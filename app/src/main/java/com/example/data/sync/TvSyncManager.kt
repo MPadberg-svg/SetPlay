@@ -16,6 +16,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.isActive
@@ -24,14 +25,15 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.OutputStreamWriter
 import java.io.PrintWriter
 import java.net.Inet4Address
@@ -41,8 +43,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.Locale
-import java.util.Random
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -79,7 +82,8 @@ data class TvSyncSessionState(
     val savedTvHostPort: Int = 8765,
     val savedTvHostPin: String = "",
     val savedTvHostName: String = "",
-    val lastSyncStatusMessage: String = ""
+    val lastSyncStatusMessage: String = "",
+    val v2WsPort: Int = 0
 )
 
 data class VaultSyncPayload(
@@ -261,11 +265,16 @@ data class RemoteControlCommand(
  */
 class TvSyncManager(
     context: Context,
-    private val httpClient: OkHttpClient = defaultSyncHttpClient()
+    private val httpClient: OkHttpClient = defaultSyncHttpClient(),
+    private val clockMs: () -> Long = { System.currentTimeMillis() }
 ) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val secureRandom = SecureRandom()
+    private val pinAuthLock = Any()
+    private var consecutiveFailedPinAttempts: Int = 0
+    private var pinLockedUntilEpochMs: Long = 0L
 
     val pairingController: SyncPairingController = SyncPairingController(appContext)
 
@@ -300,6 +309,8 @@ class TvSyncManager(
     private var isNsdResolveInFlight = false
 
     // Sync v2 encrypted WebSocket server/client & sequenced command gate
+    @Volatile
+    var syncV2Enabled: Boolean = true
     private val v2TransportLock = Any()
     @Volatile
     private var v2WebSocketServer: LanWebSocketServer? = null
@@ -307,8 +318,29 @@ class TvSyncManager(
     private var v2WebSocketPort: Int = 0
     @Volatile
     private var v2WebSocketClient: LanWebSocketClient? = null
+    @Volatile
+    private var activeV2SharedKey: ByteArray? = null
+    private val unpairedV2SentinelKey: ByteArray by lazy {
+        ByteArray(32).also { secureRandom.nextBytes(it) }
+    }
+    var onV2PairingStateChanged: (() -> Unit)? = null
     private var v2ClientJobs: MutableList<Job> = mutableListOf()
     private var v2StateHeartbeatJob: Job? = null
+
+    private fun resolveActiveV2SharedKey(): ByteArray {
+        activeV2SharedKey?.takeIf { it.size == 32 }?.let { return it }
+        val activeDeviceId = pairingController.getActiveControllerDeviceId()
+        val matchedRecord = activeDeviceId?.let { pairingController.getPairedDevice(it) }
+            ?: pairingController.getPairedDevices().firstOrNull()
+        if (matchedRecord != null) {
+            val decoded = runCatching { SyncCryptoEngine.decodeKeyBase64(matchedRecord.sharedKeyBase64) }.getOrNull()
+            if (decoded != null && decoded.size == 32) {
+                activeV2SharedKey = decoded
+                return decoded
+            }
+        }
+        return unpairedV2SentinelKey
+    }
 
     val commandGate: SyncCommandGate = SyncCommandGate()
 
@@ -408,6 +440,41 @@ class TvSyncManager(
     var onControlCommandReceived: (suspend (RemoteControlCommand) -> Unit)? = null
     var tvPlaybackStatusProvider: (() -> TvSyncSessionState)? = null
 
+    private fun generateSecureSixDigitPin(excludingPin: String = ""): String {
+        var candidate: String
+        do {
+            candidate = String.format(Locale.US, "%06d", secureRandom.nextInt(900_000) + 100_000)
+        } while (candidate == excludingPin)
+        return candidate
+    }
+
+    private fun resetPinAuthRateLimiter() = synchronized(pinAuthLock) {
+        consecutiveFailedPinAttempts = 0
+        pinLockedUntilEpochMs = 0L
+    }
+
+    /**
+     * Rotates the TV Host 6-digit pairing PIN using [SecureRandom], persists the new PIN,
+     * updates [sessionState], and resets any active LAN PIN brute-force lockout.
+     */
+    fun rotateTvHostPin(): String {
+        val previousPin = _sessionState.value.pairingPin.trim()
+        val newPin = generateSecureSixDigitPin(excludingPin = previousPin)
+        prefs.edit().putString(KEY_PERSISTENT_TV_PIN, newPin).apply()
+        resetPinAuthRateLimiter()
+        _sessionState.update { current ->
+            current.copy(
+                pairingPin = newPin,
+                lastSyncStatusMessage = if (current.role == SyncRole.TV_HOST) {
+                    "TV Host pairing PIN rotated"
+                } else {
+                    current.lastSyncStatusMessage
+                }
+            )
+        }
+        return newPin
+    }
+
     /**
      * Starts the embedded HTTP/JSON TV Host Server on `preferredPort` (default 8765, with automatic
      * fallback port selection if busy) and registers `_setplay._tcp.` on Android NSD.
@@ -416,7 +483,10 @@ class TvSyncManager(
         preferredPort: Int = DEFAULT_PORT,
         customPin: String? = null
     ): TvSyncSessionState {
-        if (_sessionState.value.role == SyncRole.TV_HOST && serverSocket?.isClosed == false) {
+        if (_sessionState.value.role == SyncRole.TV_HOST &&
+            serverSocket?.isClosed == false &&
+            (!syncV2Enabled || v2WebSocketServer != null)
+        ) {
             return _sessionState.value
         }
 
@@ -424,9 +494,10 @@ class TvSyncManager(
             .takeIf { it.length == 6 && it.all(Char::isDigit) }
         val pin = customPin?.takeIf { it.length == 6 && it.all(Char::isDigit) }
             ?: persistedPin
-            ?: String.format(Locale.US, "%06d", Random().nextInt(900_000) + 100_000).also { generated ->
+            ?: generateSecureSixDigitPin().also { generated ->
                 prefs.edit().putString(KEY_PERSISTENT_TV_PIN, generated).apply()
             }
+        resetPinAuthRateLimiter()
 
         val generation = serverGeneration.incrementAndGet()
         val pendingState = _sessionState.updateAndGet { current ->
@@ -435,7 +506,7 @@ class TvSyncManager(
                 isSyncActive = true,
                 serverPort = preferredPort,
                 pairingPin = pin,
-                lastSyncStatusMessage = "Starting TV Host on port $preferredPort (PIN: $pin)"
+                lastSyncStatusMessage = "Starting TV Host on port $preferredPort"
             )
         }
 
@@ -470,6 +541,15 @@ class TvSyncManager(
 
             serverSocket = boundSocket
             val lanIp = detectLocalLanIpv4()
+            var boundV2WsPort = 0
+            if (syncV2Enabled) {
+                pairingController.getActivePairingSession()
+                    ?: pairingController.startOrRotatePairingSession()
+                boundV2WsPort = bindV2WebSocketEndpoint(
+                    sharedKeyProvider = { resolveActiveV2SharedKey() },
+                    preferredPort = boundPort + 1
+                ).getOrDefault(0)
+            }
             _sessionState.update { current ->
                 if (serverGeneration.get() != generation) {
                     current
@@ -479,10 +559,14 @@ class TvSyncManager(
                         isSyncActive = true,
                         localIpAddress = lanIp,
                         serverPort = boundPort,
-                        pairingPin = pin,
-                        lastSyncStatusMessage = "TV Host listening on $lanIp:$boundPort (PIN: $pin)"
+                        v2WsPort = boundV2WsPort,
+                        pairingPin = current.pairingPin.ifBlank { pin },
+                        lastSyncStatusMessage = "TV Host listening on $lanIp:$boundPort"
                     )
                 }
+            }
+            if (syncV2Enabled) {
+                onV2PairingStateChanged?.invoke()
             }
 
             registerNsdService(boundPort)
@@ -518,64 +602,153 @@ class TvSyncManager(
         socket.getOutputStream().flush()
     }
 
+    private sealed class HttpRequestReadResult {
+        data class Parsed(
+            val method: String,
+            val path: String,
+            val headers: Map<String, String>,
+            val bodyText: String
+        ) : HttpRequestReadResult()
+
+        object Empty : HttpRequestReadResult()
+        object PayloadTooLarge : HttpRequestReadResult()
+        data class BadRequest(val errorMessage: String) : HttpRequestReadResult()
+    }
+
+    /**
+     * Reads HTTP headers and body from a single [BufferedInputStream] using raw byte counts so
+     * multi-byte UTF-8 payloads (Arabic, French accents, emojis) never hang or truncate.
+     */
+    private fun readHttpRequestFromStream(input: BufferedInputStream): HttpRequestReadResult {
+        val headerBuffer = ByteArrayOutputStream(512)
+        var prev3 = -1
+        var prev2 = -1
+        var prev1 = -1
+        var headerComplete = false
+        while (headerBuffer.size() < MAX_HTTP_HEADER_BYTES) {
+            val b = input.read()
+            if (b == -1) {
+                break
+            }
+            headerBuffer.write(b)
+            if (prev3 == '\r'.code && prev2 == '\n'.code && prev1 == '\r'.code && b == '\n'.code) {
+                headerComplete = true
+                break
+            }
+            prev3 = prev2
+            prev2 = prev1
+            prev1 = b
+        }
+
+        if (headerBuffer.size() == 0) {
+            return HttpRequestReadResult.Empty
+        }
+        if (!headerComplete) {
+            return if (headerBuffer.size() >= MAX_HTTP_HEADER_BYTES) {
+                HttpRequestReadResult.PayloadTooLarge
+            } else {
+                HttpRequestReadResult.BadRequest("Incomplete HTTP headers")
+            }
+        }
+
+        val rawHeaderBytes = headerBuffer.toByteArray()
+        val headerText = String(rawHeaderBytes, 0, rawHeaderBytes.size - 4, Charsets.ISO_8859_1)
+        val lines = headerText.split("\r\n")
+        val requestLine = lines.firstOrNull()?.trim().orEmpty()
+        if (requestLine.isEmpty()) {
+            return HttpRequestReadResult.Empty
+        }
+
+        val parts = requestLine.split(" ")
+        val method = parts.getOrNull(0)?.uppercase(Locale.ROOT) ?: "GET"
+        val path = parts.getOrNull(1) ?: "/"
+
+        var declaredContentLength: Long = 0L
+        val headers = mutableMapOf<String, String>()
+        for (i in 1 until lines.size) {
+            val headerLine = lines[i]
+            val colonIdx = headerLine.indexOf(':')
+            if (colonIdx > 0) {
+                val key = headerLine.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
+                val value = headerLine.substring(colonIdx + 1).trim()
+                headers[key] = value
+                if (key == "content-length") {
+                    declaredContentLength = value.toLongOrNull() ?: -1L
+                }
+            }
+        }
+
+        if (declaredContentLength < 0L || declaredContentLength > MAX_HTTP_BODY_BYTES.toLong()) {
+            return HttpRequestReadResult.PayloadTooLarge
+        }
+
+        val contentLength = declaredContentLength.toInt()
+        val bodyText = if (contentLength > 0) {
+            val bodyBytes = ByteArray(contentLength)
+            var totalRead = 0
+            while (totalRead < contentLength) {
+                val read = input.read(bodyBytes, totalRead, contentLength - totalRead)
+                if (read == -1) {
+                    return HttpRequestReadResult.BadRequest("Incomplete HTTP body")
+                }
+                totalRead += read
+            }
+            String(bodyBytes, Charsets.UTF_8)
+        } else {
+            ""
+        }
+
+        return HttpRequestReadResult.Parsed(
+            method = method,
+            path = path,
+            headers = headers,
+            bodyText = bodyText
+        )
+    }
+
     private suspend fun handleIncomingHttpClient(socket: Socket) = withContext(Dispatchers.IO) {
         httpClientSemaphore.withPermit {
             try {
                 socket.soTimeout = 8_000
-                val reader = BufferedReader(InputStreamReader(socket.getInputStream(), Charsets.UTF_8))
-                val requestLine = reader.readLine() ?: return@withPermit
-                val parts = requestLine.split(" ")
-                val method = parts.getOrNull(0)?.uppercase(Locale.ROOT) ?: "GET"
-                val path = parts.getOrNull(1) ?: "/"
-
-                var declaredContentLength: Long = 0L
-                val headers = mutableMapOf<String, String>()
-                while (true) {
-                    val headerLine = reader.readLine() ?: break
-                    if (headerLine.isEmpty()) break
-                    val colonIdx = headerLine.indexOf(':')
-                    if (colonIdx > 0) {
-                        val key = headerLine.substring(0, colonIdx).trim().lowercase(Locale.ROOT)
-                        val value = headerLine.substring(colonIdx + 1).trim()
-                        headers[key] = value
-                        if (key == "content-length") {
-                            declaredContentLength = value.toLongOrNull() ?: -1L
+                val input = BufferedInputStream(socket.getInputStream())
+                when (val readResult = readHttpRequestFromStream(input)) {
+                    HttpRequestReadResult.Empty -> return@withPermit
+                    HttpRequestReadResult.PayloadTooLarge -> {
+                        writeHttpJsonResponse(
+                            socket = socket,
+                            statusCode = 413,
+                            statusText = "Payload Too Large",
+                            responseJson = JSONObject().put("error", "Payload Too Large")
+                        )
+                        return@withPermit
+                    }
+                    is HttpRequestReadResult.BadRequest -> {
+                        writeHttpJsonResponse(
+                            socket = socket,
+                            statusCode = 400,
+                            statusText = "Bad Request",
+                            responseJson = JSONObject().put("error", readResult.errorMessage)
+                        )
+                        return@withPermit
+                    }
+                    is HttpRequestReadResult.Parsed -> {
+                        val (statusCode, responseJson) = routeHttpRequest(
+                            method = readResult.method,
+                            path = readResult.path,
+                            bodyText = readResult.bodyText,
+                            headers = readResult.headers
+                        )
+                        val statusText = when (statusCode) {
+                            200 -> "OK"
+                            400 -> "Bad Request"
+                            403 -> "Forbidden"
+                            413 -> "Payload Too Large"
+                            429 -> "Too Many Requests"
+                            else -> "Bad Request"
                         }
+                        writeHttpJsonResponse(socket, statusCode, statusText, responseJson)
                     }
                 }
-
-                if (declaredContentLength < 0L || declaredContentLength > MAX_HTTP_BODY_BYTES.toLong()) {
-                    writeHttpJsonResponse(
-                        socket = socket,
-                        statusCode = 413,
-                        statusText = "Payload Too Large",
-                        responseJson = JSONObject().put("error", "Payload Too Large")
-                    )
-                    return@withPermit
-                }
-
-                val contentLength = declaredContentLength.toInt()
-                val bodyText = if (contentLength > 0) {
-                    val buffer = CharArray(contentLength)
-                    var totalRead = 0
-                    while (totalRead < contentLength) {
-                        val read = reader.read(buffer, totalRead, contentLength - totalRead)
-                        if (read == -1) break
-                        totalRead += read
-                    }
-                    String(buffer, 0, totalRead)
-                } else {
-                    ""
-                }
-
-                val (statusCode, responseJson) = routeHttpRequest(method, path, bodyText, headers)
-                val statusText = when (statusCode) {
-                    200 -> "OK"
-                    403 -> "Forbidden"
-                    413 -> "Payload Too Large"
-                    else -> "Bad Request"
-                }
-                writeHttpJsonResponse(socket, statusCode, statusText, responseJson)
             } catch (_: Exception) {
             } finally {
                 runCatching { socket.close() }
@@ -584,7 +757,6 @@ class TvSyncManager(
     }
 
     private fun extractPinFromRequest(
-        path: String,
         reqJson: JSONObject?,
         headers: Map<String, String>
     ): String {
@@ -592,26 +764,49 @@ class TvSyncManager(
         if (headerPin.isNotEmpty()) return headerPin
         val bodyPin = reqJson?.optString("pin", "")?.trim().orEmpty()
         if (bodyPin.isNotEmpty()) return bodyPin
-        val query = path.substringAfter("?", "")
-        if (query.isNotEmpty()) {
-            for (pair in query.split("&")) {
-                if (pair.startsWith("pin=", ignoreCase = true)) {
-                    return pair.substringAfter("=").trim()
-                }
-            }
-        }
         return ""
     }
 
     private fun isPinAuthorized(
-        path: String,
         reqJson: JSONObject?,
         headers: Map<String, String>
     ): Boolean {
         val currentPin = _sessionState.value.pairingPin.trim()
-        if (currentPin.isEmpty()) return true
-        val providedPin = extractPinFromRequest(path, reqJson, headers)
-        return providedPin == currentPin
+        if (currentPin.isBlank()) return false
+        val providedPin = extractPinFromRequest(reqJson, headers)
+        if (providedPin.isBlank()) return false
+        return MessageDigest.isEqual(
+            currentPin.toByteArray(Charsets.UTF_8),
+            providedPin.toByteArray(Charsets.UTF_8)
+        )
+    }
+
+    private fun authorizeLanPinRequest(
+        reqJson: JSONObject?,
+        headers: Map<String, String>,
+        unauthorizedMessage: String
+    ): Pair<Int, JSONObject>? = synchronized(pinAuthLock) {
+        val now = clockMs()
+        if (pinLockedUntilEpochMs > 0L) {
+            if (now < pinLockedUntilEpochMs) {
+                return@synchronized 429 to JSONObject().put("error", PIN_LOCKOUT_ERROR_MESSAGE)
+            }
+            pinLockedUntilEpochMs = 0L
+            consecutiveFailedPinAttempts = 0
+        }
+
+        if (isPinAuthorized(reqJson, headers)) {
+            consecutiveFailedPinAttempts = 0
+            pinLockedUntilEpochMs = 0L
+            return@synchronized null
+        }
+
+        consecutiveFailedPinAttempts += 1
+        if (consecutiveFailedPinAttempts >= MAX_FAILED_PIN_ATTEMPTS) {
+            pinLockedUntilEpochMs = now + PIN_LOCKOUT_DURATION_MS
+            return@synchronized 429 to JSONObject().put("error", PIN_LOCKOUT_ERROR_MESSAGE)
+        }
+        return@synchronized 403 to JSONObject().put("error", unauthorizedMessage)
     }
 
     private suspend fun routeHttpRequest(
@@ -623,9 +818,7 @@ class TvSyncManager(
         val cleanPath = path.substringBefore("?")
         return when {
             method == "GET" && cleanPath == "/api/sync/status" -> {
-                if (!isPinAuthorized(path, null, headers)) {
-                    return 403 to JSONObject().put("error", "Unauthorized: Invalid Pairing PIN")
-                }
+                authorizeLanPinRequest(null, headers, "Unauthorized: Invalid Pairing PIN")?.let { return it }
                 val liveStatus = tvPlaybackStatusProvider?.invoke() ?: _sessionState.value
                 val updatedStatus = _sessionState.updateAndGet { current ->
                     current.copy(
@@ -644,13 +837,12 @@ class TvSyncManager(
             method == "POST" && cleanPath == "/api/sync/pair" -> {
                 val reqJson = runCatching { JSONObject(bodyText) }.getOrNull()
                     ?: return 400 to JSONObject().put("error", "Invalid JSON")
-                if (!isPinAuthorized(path, reqJson, headers)) {
-                    return 403 to JSONObject().put("error", "Invalid 6-digit Pairing PIN")
-                }
+                authorizeLanPinRequest(reqJson, headers, "Invalid 6-digit Pairing PIN")?.let { return it }
 
                 val peerName = reqJson.optString("peerName", "SetPlay Phone").ifBlank { "SetPlay Phone" }
                 val incomingVault = VaultSyncPayload.fromJson(reqJson.optJSONObject("vault"))
                 val replyVault = onVaultPayloadReceived?.invoke(incomingVault) ?: incomingVault
+                val sanitizedReplyVault = replyVault.copy(password = "")
 
                 _sessionState.update { current ->
                     current.copy(
@@ -663,17 +855,88 @@ class TvSyncManager(
                 val resp = buildStatusJson(statusSnapshot).apply {
                     put("status", "paired")
                     put("hostName", getLocalDeviceName())
-                    put("vault", replyVault.toJson())
+                    put("vault", sanitizedReplyVault.toJson())
                 }
                 200 to resp
+            }
+
+            method == "POST" && cleanPath == "/api/sync/v2/pair" -> {
+                if (!syncV2Enabled) {
+                    return 404 to JSONObject().put("error", "Sync v2 is disabled on TV Host")
+                }
+                val reqJson = runCatching { JSONObject(bodyText) }.getOrNull()
+                    ?: return 400 to JSONObject().put("error", "Invalid JSON")
+                val candidateCode = reqJson.optString("code", "").trim()
+                val remoteDeviceId = reqJson.optString("deviceId", "").trim()
+                val remoteDeviceName = reqJson.optString("deviceName", "SetPlay Phone").ifBlank { "SetPlay Phone" }
+                val clientPublicKeyBase64 = reqJson.optString("clientPublicKeyBase64", "").trim()
+                if (candidateCode.isEmpty() || clientPublicKeyBase64.isEmpty()) {
+                    return 400 to JSONObject().put("error", "Missing pairing code or client public key")
+                }
+                val verification = runCatching {
+                    pairingController.verifyAndCompletePairing(
+                        candidateCode = candidateCode,
+                        remotePublicKeyBase64 = clientPublicKeyBase64,
+                        remoteDeviceId = remoteDeviceId,
+                        remoteDeviceName = remoteDeviceName
+                    )
+                }.getOrElse {
+                    return 400 to JSONObject().put("error", "Invalid ECDH public key material")
+                }
+
+                when (verification) {
+                    is PairingVerificationResult.Accepted -> {
+                        activeV2SharedKey = verification.sharedKeyBytes.copyOf()
+                        val wsPort = v2WebSocketPort.takeIf { it > 0 && v2WebSocketServer != null }
+                            ?: bindV2WebSocketEndpoint(
+                                sharedKeyProvider = { resolveActiveV2SharedKey() },
+                                preferredPort = _sessionState.value.serverPort + 1
+                            ).getOrDefault(0)
+                        _sessionState.update { current ->
+                            current.copy(
+                                isSyncActive = true,
+                                connectedPeerName = remoteDeviceName,
+                                v2WsPort = wsPort,
+                                lastSyncStatusMessage = "Paired with $remoteDeviceName (Encrypted Sync v2)"
+                            )
+                        }
+                        onV2PairingStateChanged?.invoke()
+                        // Strictly zero Xtream passwords or vault credentials in HTTP bootstrap response
+                        val resp = JSONObject().apply {
+                            put("tvPublicKeyBase64", verification.session.publicKeyBase64)
+                            put("wsPort", wsPort)
+                            put("tvName", getLocalDeviceName())
+                            put("fingerprint", verification.session.fingerprint)
+                            put("deviceId", localDeviceId)
+                        }
+                        200 to resp
+                    }
+                    is PairingVerificationResult.Expired -> {
+                        pairingController.startOrRotatePairingSession()
+                        onV2PairingStateChanged?.invoke()
+                        410 to JSONObject().put("error", "Pairing code expired. Enter the new code shown on TV.")
+                    }
+                    is PairingVerificationResult.InvalidCode -> {
+                        403 to JSONObject().put(
+                            "error",
+                            "Invalid pairing code (${verification.remainingAttempts} attempts remaining)"
+                        )
+                    }
+                    is PairingVerificationResult.LockedOut -> {
+                        onV2PairingStateChanged?.invoke()
+                        val retrySec = ((verification.retryAfterMs + 999L) / 1000L).coerceAtLeast(1L)
+                        429 to JSONObject().put(
+                            "error",
+                            "Too many failed pairing attempts. Try again in ${retrySec}s."
+                        )
+                    }
+                }
             }
 
             method == "POST" && cleanPath == "/api/sync/navigate" -> {
                 val reqJson = runCatching { JSONObject(bodyText) }.getOrNull()
                     ?: return 400 to JSONObject().put("error", "Invalid JSON")
-                if (!isPinAuthorized(path, reqJson, headers)) {
-                    return 403 to JSONObject().put("error", "Unauthorized: Invalid Pairing PIN")
-                }
+                authorizeLanPinRequest(reqJson, headers, "Unauthorized: Invalid Pairing PIN")?.let { return it }
                 val cmd = RemoteNavMirrorCommand.fromJson(reqJson)
                 _incomingNavCommands.tryEmit(cmd)
                 onNavMirrorReceived?.invoke(cmd)
@@ -683,9 +946,7 @@ class TvSyncManager(
             method == "POST" && cleanPath == "/api/sync/play" -> {
                 val reqJson = runCatching { JSONObject(bodyText) }.getOrNull()
                     ?: return 400 to JSONObject().put("error", "Invalid JSON")
-                if (!isPinAuthorized(path, reqJson, headers)) {
-                    return 403 to JSONObject().put("error", "Unauthorized: Invalid Pairing PIN")
-                }
+                authorizeLanPinRequest(reqJson, headers, "Unauthorized: Invalid Pairing PIN")?.let { return it }
                 val cmd = RemotePlayCommand.fromJson(reqJson)
                 val playState = _sessionState.updateAndGet { current ->
                     current.copy(
@@ -707,9 +968,7 @@ class TvSyncManager(
             method == "POST" && cleanPath == "/api/sync/control" -> {
                 val reqJson = runCatching { JSONObject(bodyText) }.getOrNull()
                     ?: return 400 to JSONObject().put("error", "Invalid JSON")
-                if (!isPinAuthorized(path, reqJson, headers)) {
-                    return 403 to JSONObject().put("error", "Unauthorized: Invalid Pairing PIN")
-                }
+                authorizeLanPinRequest(reqJson, headers, "Unauthorized: Invalid Pairing PIN")?.let { return it }
                 val cmd = RemoteControlCommand.fromJson(reqJson)
                 val preControlSnapshot = tvPlaybackStatusProvider?.invoke() ?: _sessionState.value
                 when (cmd.action.uppercase(Locale.ROOT)) {
@@ -796,6 +1055,139 @@ class TvSyncManager(
         return activeTargetPin.ifBlank {
             state.savedTvHostPin.ifBlank { state.pairingPin }
         }.trim()
+    }
+
+    /**
+     * Sync v2 Phone Controller ECDH pairing & encrypted WebSocket connect:
+     * 1. Generates an ephemeral ECDH P-256 keypair on the Phone.
+     * 2. POSTs `{ code, deviceId, deviceName, clientPublicKeyBase64 }` to `/api/sync/v2/pair`
+     *    (zero credentials over HTTP).
+     * 3. Verifies the TV key fingerprint, derives the identical 256-bit AES-GCM session key,
+     *    persists the encrypted [PairedDeviceRecord], and connects to the encrypted v2 WebSocket.
+     */
+    suspend fun pairAndConnectV2(
+        hostIp: String,
+        bootstrapPort: Int = DEFAULT_PORT,
+        pairingCode: String,
+        deviceName: String = getLocalDeviceName()
+    ): Result<TvSyncSessionState> = withContext(Dispatchers.IO) {
+        val cleanIp = hostIp.trim()
+        val cleanCode = SyncCryptoEngine.normalizeCrockfordCode(pairingCode)
+        if (cleanIp.isEmpty() || cleanCode.isEmpty() || bootstrapPort !in 1..65535) {
+            return@withContext Result.failure(
+                IllegalArgumentException("Please enter a valid TV IP address, port, and pairing code.")
+            )
+        }
+
+        try {
+            val clientKeyPair = SyncCryptoEngine.generateEcdhKeyPair()
+            val clientPubB64 = SyncCryptoEngine.encodePublicKeyBase64(clientKeyPair.public)
+            val reqBodyJson = JSONObject().apply {
+                put("code", cleanCode)
+                put("deviceId", localDeviceId)
+                put("deviceName", deviceName.trim().ifBlank { "SetPlay Phone" })
+                put("clientPublicKeyBase64", clientPubB64)
+            }
+            val request = Request.Builder()
+                .url("http://$cleanIp:$bootstrapPort/api/sync/v2/pair")
+                .post(reqBodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+
+            httpClient.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                val respJson = runCatching { JSONObject(bodyStr) }.getOrNull()
+                if (!response.isSuccessful || respJson == null) {
+                    val errMsg = respJson?.optString("error")?.takeIf { it.isNotEmpty() }
+                        ?: "Sync v2 pairing failed (HTTP ${response.code})"
+                    return@withContext Result.failure(IllegalStateException(errMsg))
+                }
+
+                val tvPubB64 = respJson.optString("tvPublicKeyBase64", "").trim()
+                val wsPort = respJson.optInt("wsPort", 0)
+                val tvName = respJson.optString("tvName", "Living Room TV").ifBlank { "Living Room TV" }
+                val fingerprint = respJson.optString("fingerprint", "").trim()
+                val tvDeviceId = respJson.optString("deviceId", "tv_$cleanIp").ifBlank { "tv_$cleanIp" }
+
+                if (tvPubB64.isEmpty() || wsPort !in 1..65535) {
+                    return@withContext Result.failure(
+                        IllegalStateException("TV Host returned incomplete Sync v2 pairing response")
+                    )
+                }
+                val computedFingerprint = SyncCryptoEngine.computeKeyFingerprint(tvPubB64)
+                if (fingerprint.isNotEmpty() && !computedFingerprint.equals(fingerprint, ignoreCase = true)) {
+                    return@withContext Result.failure(
+                        SecurityException("TV key fingerprint verification failed")
+                    )
+                }
+
+                val tvPublicKey = SyncCryptoEngine.decodePublicKeyBase64(tvPubB64)
+                val sharedKey = SyncCryptoEngine.deriveSharedAesKey(
+                    localPrivate = clientKeyPair.private,
+                    remotePublic = tvPublicKey,
+                    salt = cleanCode.toByteArray(Charsets.UTF_8)
+                )
+                activeV2SharedKey = sharedKey.copyOf()
+
+                val now = clockMs()
+                pairingController.savePairedDevice(
+                    PairedDeviceRecord(
+                        deviceId = tvDeviceId,
+                        deviceName = tvName,
+                        sharedKeyBase64 = SyncCryptoEngine.encodeKeyBase64(sharedKey),
+                        pairedAtMs = now,
+                        lastSeenMs = now
+                    )
+                )
+                pairingController.grantControlLease(tvDeviceId)
+
+                val wsUrl = "ws://$cleanIp:$wsPort/ws/sync/v2"
+                val wsClient = connectV2WebSocketClient(
+                    wsUrl = wsUrl,
+                    sharedKeyProvider = { resolveActiveV2SharedKey() }
+                )
+                val connected = withTimeoutOrNull(5_000L) {
+                    wsClient.connectionState.first { it == TransportConnectionState.CONNECTED }
+                } != null
+                if (!connected) {
+                    stopV2WebSocketTransport()
+                    return@withContext Result.failure(
+                        IllegalStateException("Timed out connecting to encrypted TV WebSocket on port $wsPort")
+                    )
+                }
+
+                activeTargetHostIp = cleanIp
+                activeTargetPort = bootstrapPort
+                activeTargetPin = cleanCode
+                saveLastPairedTvHost(cleanIp, bootstrapPort, cleanCode, tvName)
+
+                val localLanIp = detectLocalLanIpv4()
+                val newState = _sessionState.updateAndGet { current ->
+                    current.copy(
+                        role = SyncRole.PHONE_CONTROLLER,
+                        isSyncActive = true,
+                        localIpAddress = localLanIp,
+                        serverPort = bootstrapPort,
+                        v2WsPort = wsPort,
+                        pairingPin = cleanCode,
+                        connectedPeerName = tvName,
+                        savedTvHostIp = cleanIp,
+                        savedTvHostPort = bootstrapPort,
+                        savedTvHostPin = cleanCode,
+                        savedTvHostName = tvName,
+                        lastSyncStatusMessage = "Connected to $tvName via Encrypted Sync v2"
+                    )
+                }
+                _lifecycleState.value = if (_tvStateSnapshot.value.isPlaying) {
+                    SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                } else {
+                    SyncSessionLifecycleState.CONNECTED
+                }
+                onV2PairingStateChanged?.invoke()
+                Result.success(newState)
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
     }
 
     /**
@@ -1132,6 +1524,7 @@ class TvSyncManager(
         serverJob = null
         stopNsdDiscovery()
         stopV2WebSocketTransport()
+        activeV2SharedKey = null
         _sessionState.update { current ->
             TvSyncSessionState(
                 role = SyncRole.STANDALONE,
@@ -1156,6 +1549,7 @@ class TvSyncManager(
         serverGeneration.incrementAndGet()
         stopNsdDiscovery()
         stopV2WebSocketTransport()
+        activeV2SharedKey = null
         serverJob?.cancel()
         serverJob = null
         runCatching { serverSocket?.close() }
@@ -1776,12 +2170,15 @@ class TvSyncManager(
         runCatching { v2WebSocketServer?.disconnect() }
         v2WebSocketServer = null
         v2WebSocketPort = 0
+        _sessionState.update { current ->
+            if (current.v2WsPort != 0) current.copy(v2WsPort = 0) else current
+        }
         _lifecycleState.value = SyncSessionLifecycleState.DISCONNECTED
     }
 
     fun buildQrPairingPayloadV2(
         hostIp: String = _sessionState.value.localIpAddress.ifBlank { detectLocalLanIpv4() },
-        port: Int = v2WebSocketPort.takeIf { it > 0 } ?: _sessionState.value.serverPort,
+        port: Int = _sessionState.value.serverPort.takeIf { it > 0 } ?: v2WebSocketPort.takeIf { it > 0 } ?: DEFAULT_PORT,
         tvName: String = getLocalDeviceName()
     ): String {
         val session = pairingController.getActivePairingSession()
@@ -1944,6 +2341,10 @@ class TvSyncManager(
         const val V2_TV_HEARTBEAT_INTERVAL_MS = 5_000L
         const val NSD_SERVICE_TYPE = "_setplay._tcp."
         internal const val MAX_HTTP_BODY_BYTES = 256 * 1024
+        internal const val MAX_HTTP_HEADER_BYTES = 16 * 1024
+        internal const val MAX_FAILED_PIN_ATTEMPTS = 5
+        internal const val PIN_LOCKOUT_DURATION_MS = 60_000L
+        internal const val PIN_LOCKOUT_ERROR_MESSAGE = "Too many failed PIN attempts. Try again later."
         private const val MAX_CONCURRENT_HTTP_CLIENTS = 8
         private const val PREFS_NAME = "setplay_tv_sync_prefs"
         private const val KEY_LOCAL_DEVICE_ID = "sync_v2_local_device_id"

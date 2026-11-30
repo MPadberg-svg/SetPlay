@@ -39,8 +39,11 @@ object CatalogTaskOrchestrator {
     const val UNIQUE_RUNNER_NAME = "setplay_catalog_sync_queue"
     const val STALE_LEASE_TIMEOUT_MS = 45_000L
     const val HEARTBEAT_INTERVAL_MS = 5_000L
+    const val DEFAULT_MAX_AUTO_RETRIES = 3
     const val STATUS_QUEUED_WAITING = "Queued (waiting for active sync…)"
     const val STATUS_STARTING = "Starting sync…"
+    private const val PREFS_RETRY_COUNTS = "setplay_catalog_sync_retry_counts"
+    private val MANAGED_SECTIONS = listOf("LIVE", "SERIES", "MOVIE")
 
     private val orchestrationMutex = Mutex()
     private val sequenceCounter = AtomicLong(0L)
@@ -215,14 +218,133 @@ object CatalogTaskOrchestrator {
         playlistId: Long,
         sectionType: String
     ): Boolean {
+        val appContext = context.applicationContext
+        val normalizedSection = SyncTelemetry.normalizeSyncSectionType(sectionType)
+        setInterruptedRetryCount(appContext, playlistId, normalizedSection, 0)
         return enqueueSection(
-            context = context,
+            context = appContext,
             playlistId = playlistId,
             sectionType = sectionType,
             priority = TaskPriority.USER_RESUME,
             categoryId = null,
             forceFull = false
         )
+    }
+
+    internal fun getInterruptedRetryCount(
+        context: Context,
+        playlistId: Long,
+        sectionType: String
+    ): Int {
+        val normalizedSection = SyncTelemetry.normalizeSyncSectionType(sectionType)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_RETRY_COUNTS, Context.MODE_PRIVATE)
+        return prefs.getInt(retryCountKey(playlistId, normalizedSection), 0).coerceAtLeast(0)
+    }
+
+    private fun setInterruptedRetryCount(
+        context: Context,
+        playlistId: Long,
+        sectionType: String,
+        count: Int
+    ) {
+        val normalizedSection = SyncTelemetry.normalizeSyncSectionType(sectionType)
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_RETRY_COUNTS, Context.MODE_PRIVATE)
+        val key = retryCountKey(playlistId, normalizedSection)
+        if (count <= 0) {
+            prefs.edit().remove(key).apply()
+        } else {
+            prefs.edit().putInt(key, count).apply()
+        }
+    }
+
+    private fun retryCountKey(playlistId: Long, normalizedSection: String): String {
+        return "retry_${playlistId}_$normalizedSection"
+    }
+
+    /**
+     * Bounded auto-retry helper (DEF-11): transitions `INTERRUPTED` sections for [playlistId]
+     * whose retry count is below [maxAutoRetries] back to `PENDING` (incrementing retry count
+     * and obeying [CatalogTaskStateMachine]), then wakes the single WorkManager runner if any
+     * tasks were re-queued.
+     */
+    suspend fun requeueInterruptedTasksIfEligible(
+        playlistId: Long,
+        maxAutoRetries: Int = DEFAULT_MAX_AUTO_RETRIES
+    ): Int {
+        val appContext = lastAppContext ?: return 0
+        return requeueInterruptedTasksIfEligible(
+            context = appContext,
+            playlistId = playlistId,
+            maxAutoRetries = maxAutoRetries
+        )
+    }
+
+    suspend fun requeueInterruptedTasksIfEligible(
+        context: Context,
+        playlistId: Long,
+        maxAutoRetries: Int = DEFAULT_MAX_AUTO_RETRIES
+    ): Int = withContext(Dispatchers.IO) {
+        if (playlistId <= 0L || maxAutoRetries <= 0) return@withContext 0
+        val appContext = context.applicationContext
+        lastAppContext = appContext
+
+        var requeuedCount = 0
+        orchestrationMutex.withLock {
+            val now = System.currentTimeMillis()
+            val dao = StreamVaultDatabase.getInstance(appContext).syncSectionStateDao()
+
+            dao.recoverStaleRunningTasks(
+                staleBeforeMs = now - STALE_LEASE_TIMEOUT_MS,
+                nowMs = now
+            )
+
+            val hasAnyRunning = dao.getRunningTasks().isNotEmpty()
+            for (section in MANAGED_SECTIONS) {
+                val existing = dao.getSectionOnce(playlistId, section)
+                if (existing != null) {
+                    val currentStatus = CatalogTaskStateMachine.parseStatus(existing.status)
+                    if (currentStatus == SyncStatus.INTERRUPTED) {
+                        val currentRetries = getInterruptedRetryCount(appContext, playlistId, section)
+                        if (currentRetries < maxAutoRetries &&
+                            CatalogTaskStateMachine.requireValidTransition(
+                                currentStatus,
+                                SyncStatus.PENDING,
+                                "requeueInterruptedTasksIfEligible($playlistId,$section)"
+                            )
+                        ) {
+                            val summary = if (hasAnyRunning || requeuedCount > 0) {
+                                STATUS_QUEUED_WAITING
+                            } else {
+                                STATUS_STARTING
+                            }
+                            setInterruptedRetryCount(appContext, playlistId, section, currentRetries + 1)
+                            dao.upsert(
+                                existing.copy(
+                                    status = SyncStatus.PENDING.name,
+                                    stage = "PENDING",
+                                    isIndeterminate = true,
+                                    progressPercent = 0,
+                                    lastAttemptedSyncMs = now,
+                                    pendingUpdateAvailable = false,
+                                    pendingUpdateSummary = summary,
+                                    errorMessage = "",
+                                    queuePriority = TaskPriority.INITIAL_ACCOUNT_SYNC.rank,
+                                    queueSequence = nextMonotonicSeq(),
+                                    ownerWorkerId = "",
+                                    heartbeatMs = 0L
+                                )
+                            )
+                            requeuedCount += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        if (requeuedCount > 0) {
+            ensureRunnerActive(appContext, forceWakeIfIdle = false)
+        }
+        requeuedCount
     }
 
     /**
@@ -449,17 +571,40 @@ object CatalogTaskOrchestrator {
         }
     }
 
+    /**
+     * Pure enqueue policy resolver (REL-04): returns [ExistingWorkPolicy.KEEP] whenever the
+     * unique runner probe timed out/failed (`!runnerStateKnown`) OR a runner is `RUNNING`,
+     * and returns [ExistingWorkPolicy.REPLACE] ONLY when the probe confirmed no active runner
+     * AND [forceWakeIfIdle] is requested.
+     */
+    internal fun resolveEnqueuePolicyForRunnerProbe(
+        runnerStateKnown: Boolean,
+        alreadyRunning: Boolean,
+        forceWakeIfIdle: Boolean
+    ): ExistingWorkPolicy {
+        if (!runnerStateKnown || alreadyRunning) {
+            return ExistingWorkPolicy.KEEP
+        }
+        return if (forceWakeIfIdle) {
+            ExistingWorkPolicy.REPLACE
+        } else {
+            ExistingWorkPolicy.KEEP
+        }
+    }
+
     private fun ensureRunnerActiveInternal(
         appContext: Context,
         forceWakeIfIdle: Boolean
     ) {
         runCatching {
             val wm = WorkManager.getInstance(appContext)
-            val infos = runCatching {
+            val probeResult = runCatching {
                 wm.getWorkInfosForUniqueWork(UNIQUE_RUNNER_NAME).get(2L, TimeUnit.SECONDS)
-            }.getOrDefault(emptyList())
+            }
+            val runnerStateKnown = probeResult.isSuccess
+            val infos = probeResult.getOrNull().orEmpty()
 
-            val alreadyRunning = infos.any { info -> info.state == WorkInfo.State.RUNNING }
+            val alreadyRunning = runnerStateKnown && infos.any { info -> info.state == WorkInfo.State.RUNNING }
             if (alreadyRunning) {
                 return
             }
@@ -478,11 +623,11 @@ object CatalogTaskOrchestrator {
                 requestBuilder.setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             }
 
-            val policy = if (forceWakeIfIdle) {
-                ExistingWorkPolicy.REPLACE
-            } else {
-                ExistingWorkPolicy.KEEP
-            }
+            val policy = resolveEnqueuePolicyForRunnerProbe(
+                runnerStateKnown = runnerStateKnown,
+                alreadyRunning = alreadyRunning,
+                forceWakeIfIdle = forceWakeIfIdle
+            )
 
             wm.enqueueUniqueWork(UNIQUE_RUNNER_NAME, policy, requestBuilder.build())
         }.onFailure { err ->
@@ -564,6 +709,9 @@ object CatalogTaskOrchestrator {
             }
 
             val now = System.currentTimeMillis()
+            if (terminalStatus == SyncStatus.COMPLETED) {
+                setInterruptedRetryCount(appContext, playlistId, normalizedSection, 0)
+            }
             dao.upsert(
                 existing.copy(
                     status = terminalStatus.name,
@@ -648,6 +796,12 @@ object CatalogTaskOrchestrator {
                 StreamVaultDatabase.getInstance(appContext)
                     .syncSectionStateDao()
                     .clearPendingAndRunningForTest()
+            }
+            runCatching {
+                appContext.getSharedPreferences(PREFS_RETRY_COUNTS, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .commit()
             }
         }
     }

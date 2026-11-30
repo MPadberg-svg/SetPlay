@@ -1,8 +1,14 @@
 package com.example.data.sync
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.util.Log
+import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.data.local.StreamVaultDatabase
 import com.example.data.local.SyncSectionStateDao
@@ -30,7 +36,53 @@ class CatalogSyncWorker(
     params: WorkerParameters
 ) : CoroutineWorker(appContext, params) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        ensureNotificationChannel(applicationContext)
+        val notification = NotificationCompat.Builder(applicationContext, SYNC_NOTIFICATION_CHANNEL_ID)
+            .setContentTitle("SetPlay")
+            .setContentText("Syncing catalog in background…")
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setSilent(true)
+            .setOngoing(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(
+                SYNC_NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            )
+        } else {
+            ForegroundInfo(SYNC_NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun ensureNotificationChannel(context: Context) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            if (manager != null && manager.getNotificationChannel(SYNC_NOTIFICATION_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    SYNC_NOTIFICATION_CHANNEL_ID,
+                    SYNC_NOTIFICATION_CHANNEL_NAME,
+                    NotificationManager.IMPORTANCE_LOW
+                ).apply {
+                    setSound(null, null)
+                    enableVibration(false)
+                    setShowBadge(false)
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+    }
+
     override suspend fun doWork(): Result {
+        runCatching {
+            setForeground(getForegroundInfo())
+        }.onFailure { err ->
+            Log.w(TAG, "Unable to promote CatalogSyncWorker to foreground service: ${err.message}")
+        }
+
         val workerId = id.toString()
         val repository = IptvRepository.getInstance(applicationContext)
         val dao = StreamVaultDatabase.getInstance(applicationContext).syncSectionStateDao()
@@ -194,6 +246,10 @@ class CatalogSyncWorker(
 
     companion object {
         private const val TAG = "CatalogSyncWorker"
+
+        internal const val SYNC_NOTIFICATION_CHANNEL_ID = "setplay_catalog_sync"
+        internal const val SYNC_NOTIFICATION_CHANNEL_NAME = "Catalog Sync"
+        internal const val SYNC_NOTIFICATION_ID = 4017
 
         const val KEY_PLAYLIST_ID = "playlist_id"
         const val KEY_SECTION_TYPE = "section_type"

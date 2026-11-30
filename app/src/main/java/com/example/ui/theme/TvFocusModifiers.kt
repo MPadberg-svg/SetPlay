@@ -167,20 +167,25 @@ fun Modifier.tvFocusableAction(
                         true
                     }
                     KeyEventType.KeyUp -> {
-                        val now = System.currentTimeMillis()
-                        val heldDurationMs = if (okPressDownAtMs > 0L) now - okPressDownAtMs else 0L
-                        val wasLongPress = longPressConsumed
-                        okPressDownAtMs = 0L
-                        longPressConsumed = false
-                        if (!wasLongPress) {
-                            val longPressHandler = latestOnLongPress
-                            if (longPressHandler != null && heldDurationMs >= 500L) {
-                                longPressHandler()
-                            } else {
-                                latestOnClick()
+                        if (okPressDownAtMs <= 0L) {
+                            longPressConsumed = false
+                            true
+                        } else {
+                            val now = System.currentTimeMillis()
+                            val heldDurationMs = now - okPressDownAtMs
+                            val wasLongPress = longPressConsumed
+                            okPressDownAtMs = 0L
+                            longPressConsumed = false
+                            if (!wasLongPress) {
+                                val longPressHandler = latestOnLongPress
+                                if (longPressHandler != null && heldDurationMs >= 500L) {
+                                    longPressHandler()
+                                } else {
+                                    latestOnClick()
+                                }
                             }
+                            true
                         }
-                        true
                     }
                     else -> false
                 }
