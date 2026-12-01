@@ -3,6 +3,20 @@ main = "src/index.ts"
 compatibility_date = "2026-11-01"
 workers_dev = true
 
+# Free-tier Cloudflare Cron Trigger (every 2 minutes -> at most 720 invocations/day,
+# safely within Cloudflare's $0/month Free Plan limits: 5 crons, 100K req/day, 100K KV reads/day, 1K KV writes/day).
+[triggers]
+crons = ["*/2 * * * *"]
+
+# Optional: Bind a Cloudflare KV namespace (`KICKOFF_KV`) so the */2 cron writes pre-aggregated
+# `live:v1` and `health:v1` snapshots and GET /v1/live serves clients with ZERO upstream API calls.
+# Without KV configured, the Worker falls back gracefully to `caches.default` + non-empty guard.
+#   1. Run: npx wrangler kv namespace create KICKOFF_KV
+#   2. Uncomment the block below and paste the returned namespace ID:
+# [[kv_namespaces]]
+# binding = "KICKOFF_KV"
+# id = "REPLACE_WITH_YOUR_KV_NAMESPACE_ID"
+
 # Configure upstream provider API keys as encrypted Cloudflare Worker secrets (never commit values here):
 #   wrangler secret put API_FOOTBALL_KEY
 #   wrangler secret put FOOTBALL_DATA_KEY

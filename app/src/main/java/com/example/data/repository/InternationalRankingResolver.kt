@@ -56,8 +56,7 @@ data class RankedNationalTeam(
  *
  * Never hardcodes qualified national team names in filter logic. Instead:
  * 1. Syncs the FIFA Men's World Ranking table from the official FIFA Ranking API
- *    (`https://www.fifa.com/api/ranking-overview?locale=en` / `https://inside.fifa.com/api/ranking-overview?locale=en`)
- *    or Sofascore FIFA Rankings endpoint (`https://api.sofascore.com/api/v1/rankings/type/2`),
+ *    (`https://www.fifa.com/api/ranking-overview?locale=en` / `https://inside.fifa.com/api/ranking-overview?locale=en`),
  *    caching in `SharedPreferences` (`setplay_fifa_rankings_cache_v2`, 7-day TTL) and bootstrapping offline
  *    from `assets/fifa_confederation_rankings_seed.json`.
  * 2. Dynamically computes the qualified Top-N national teams per confederation:
@@ -118,16 +117,13 @@ class InternationalRankingResolver(
 
             val candidateEndpoints = listOf(
                 "https://www.fifa.com/api/ranking-overview?locale=en",
-                "https://inside.fifa.com/api/ranking-overview?locale=en",
-                "https://api.sofascore.com/api/v1/rankings/type/2"
+                "https://inside.fifa.com/api/ranking-overview?locale=en"
             )
 
             for (endpoint in candidateEndpoints) {
                 try {
                     val request = Request.Builder()
                         .url(endpoint)
-                        .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
-                        .header("Referer", FootballRepository.SOFASCORE_REFERER)
                         .header("Accept", "application/json")
                         .build()
 

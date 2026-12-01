@@ -138,8 +138,8 @@ data class UserCountryZone(
             SeasonTimeMode.AUTO -> {
                 when (countryCode) {
                     "MA" -> {
-                        // Morocco uses GMT+1 (Summer/Standard) year-round except during Ramadan (GMT+0)
-                        true
+                        // Morocco permanently abolished UTC+1 on 2026-09-20T00:00:00Z (IANA tzdata 2026c).
+                        epochMs < KickoffTimeEngine.MOROCCO_UTC0_EFFECTIVE_EPOCH_MS
                     }
                     "EG" -> {
                         // Egypt observes DST (GMT+3 EEST) from the last Friday of April to the last Thursday of October,
@@ -165,11 +165,11 @@ data class UserCountryZone(
     }
 
     /**
-     * Computes the exact automatic IANA UTC offset in minutes at [epochMs] using the zone's IANA [timeZoneId]
-     * (automatically honoring DST transitions, fixed-offset regions, and historical/future date rules).
+     * Computes the exact automatic IANA UTC offset in minutes at [epochMs] using [KickoffTimeEngine]
+     * (honoring tzdata 2026c overrides, DST transitions, fixed-offset regions, and historical/future date rules).
      */
     fun getAutoIanaOffsetMinutes(epochMs: Long = System.currentTimeMillis()): Int {
-        return TimeZone.getTimeZone(timeZoneId).getOffset(epochMs) / 60_000
+        return KickoffTimeEngine.resolveOffsetMillis(timeZoneId, epochMs) / 60_000
     }
 
     /**
@@ -180,6 +180,9 @@ data class UserCountryZone(
         mode: SeasonTimeMode = SeasonTimeMode.AUTO,
         epochMs: Long = System.currentTimeMillis()
     ): Int {
+        if (mode == SeasonTimeMode.AUTO) {
+            return KickoffTimeEngine.resolveOffsetMillis(timeZoneId, epochMs) / 60_000
+        }
         if (!hasSeasonalTimeChange) {
             return winterUtcOffsetMinutes
         }
@@ -198,7 +201,8 @@ data class UserCountryZone(
         epochMs: Long = System.currentTimeMillis(),
         manualOffsetMinutes: Int = 0
     ): Int {
-        return getAutoIanaOffsetMinutes(epochMs) + manualOffsetMinutes.coerceIn(-180, 180)
+        val clampedManual = manualOffsetMinutes.coerceIn(-180, 180)
+        return KickoffTimeEngine.resolveOffsetMillis(timeZoneId, epochMs, clampedManual) / 60_000
     }
 
     /**
@@ -259,6 +263,9 @@ data class UserCountryZone(
                 String.format(Locale.US, "Manual (%s%d:%02d)", sign, hours, remMins)
             }
         }
+        if (KickoffTimeEngine.isMoroccoPermanentUtc0(timeZoneId, epochMs)) {
+            return "Auto (Fixed)"
+        }
         val tz = TimeZone.getTimeZone(timeZoneId)
         return when {
             tz.inDaylightTime(Date(epochMs)) -> "Auto (DST active)"
@@ -268,19 +275,19 @@ data class UserCountryZone(
     }
 
     /**
-     * Formats [epochMs] in this zone's effective local time using automatic IANA offset + [manualOffsetMinutes].
+     * Formats [epochMs] in this zone's effective local time using [KickoffTimeEngine] + [manualOffsetMinutes].
      */
     fun formatLocalTime(
         epochMs: Long,
         manualOffsetMinutes: Int = 0,
         use24Hour: Boolean = true
     ): String {
-        val offsetMins = getEffectiveOffsetMinutes(epochMs, manualOffsetMinutes)
-        val customTz = buildCustomGmtTimeZone(offsetMins)
-        val pattern = if (use24Hour) "HH:mm" else "h:mm a"
-        return SimpleDateFormat(pattern, Locale.US).apply {
-            timeZone = customTz
-        }.format(Date(epochMs))
+        val clampedManual = manualOffsetMinutes.coerceIn(-180, 180)
+        return if (use24Hour) {
+            KickoffTimeEngine.formatLocalKickoffTime(epochMs, timeZoneId, clampedManual)
+        } else {
+            KickoffTimeEngine.formatLocalKickoffTime12Hour(epochMs, timeZoneId, clampedManual)
+        }
     }
 
     val winterGmtBadge: String
@@ -371,8 +378,8 @@ data class UserCountryZone(
         mode: SeasonTimeMode = SeasonTimeMode.AUTO,
         epochMs: Long = System.currentTimeMillis()
     ): TimeZone {
-        val isSummer = isSummerTimeActive(mode, epochMs)
-        return TimeZone.getTimeZone(getTimeZoneId(isSummer))
+        val offsetMins = getEffectiveOffsetMinutes(mode, epochMs)
+        return buildCustomGmtTimeZone(offsetMins)
     }
 
     private fun buildCustomGmtTimeZone(totalOffsetMinutes: Int): TimeZone {

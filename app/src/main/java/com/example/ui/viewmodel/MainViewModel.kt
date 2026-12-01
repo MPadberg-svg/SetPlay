@@ -641,14 +641,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     delay(stepMs)
                     remainingDelayMs -= stepMs
                     if (remainingDelayMs > 0L && stepMs == 60_000L) {
-                        val currentMap = _matchesByDay.value.toMutableMap()
-                        val currentToday = currentMap[MatchDayTab.TODAY].orEmpty()
-                        if (currentToday.any { it.status == MatchStatus.LIVE }) {
-                            val tickedToday = footballRepository.advanceClientSideLiveMatchClocks(currentToday)
-                            currentMap[MatchDayTab.TODAY] = tickedToday
-                            _todayMatches.value = tickedToday
-                            _matchesByDay.value = currentMap
+                        var tickedTodaySnapshot: List<FootballMatch>? = null
+                        _matchesByDay.update { latestMap ->
+                            val currentToday = latestMap[MatchDayTab.TODAY].orEmpty()
+                            if (currentToday.any { it.status == MatchStatus.LIVE }) {
+                                val tickedToday = footballRepository.advanceClientSideLiveMatchClocks(currentToday)
+                                tickedTodaySnapshot = tickedToday
+                                latestMap + (MatchDayTab.TODAY to tickedToday)
+                            } else {
+                                tickedTodaySnapshot = null
+                                latestMap
+                            }
                         }
+                        tickedTodaySnapshot?.let { _todayMatches.value = it }
                     }
                 }
 
@@ -666,10 +671,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 )
 
                 try {
-                    val updatedMap = _matchesByDay.value.toMutableMap()
+                    val polledUpdates = LinkedHashMap<MatchDayTab, List<FootballMatch>>()
 
                     if (shouldPollToday) {
-                        val existingToday = updatedMap[MatchDayTab.TODAY].orEmpty()
+                        val existingToday = _matchesByDay.value[MatchDayTab.TODAY].orEmpty()
                         val refreshedToday = footballRepository.pollLiveScoresAndMinutes(
                             dayTab = MatchDayTab.TODAY,
                             existingMatches = existingToday
@@ -681,28 +686,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (goalAlert != null) {
                             triggerGoalAlert(goalAlert)
                         }
-                        updatedMap[MatchDayTab.TODAY] = refreshedToday
-                        _todayMatches.value = refreshedToday
+                        polledUpdates[MatchDayTab.TODAY] = refreshedToday
                     }
 
                     if (shouldPollSelectedDay) {
-                        val existingSelected = updatedMap[currentActiveDay].orEmpty()
+                        val existingSelected = _matchesByDay.value[currentActiveDay].orEmpty()
                         val refreshedSelected = footballRepository.pollLiveScoresAndMinutes(
                             dayTab = currentActiveDay,
                             existingMatches = existingSelected
                         )
-                        updatedMap[currentActiveDay] = refreshedSelected
-                        if (currentActiveDay == MatchDayTab.TOMORROW) {
-                            _tomorrowMatches.value = refreshedSelected
-                        }
+                        polledUpdates[currentActiveDay] = refreshedSelected
                     }
 
-                    _matchesByDay.value = updatedMap
+                    val latestMapAfterPoll = if (polledUpdates.isNotEmpty()) {
+                        applyAtomicDayMatchesPatch(polledUpdates)
+                    } else {
+                        _matchesByDay.value
+                    }
 
                     // If the user has a match open in the 5-Tab Match Center, silently sync its live dossier too
                     val openDossier = _selectedMatchDossier.value
                     if (openDossier != null) {
-                        val updatedMatch = updatedMap.values.flatten().find { candidate ->
+                        val updatedMatch = latestMapAfterPoll.values.flatten().find { candidate ->
                             candidate.matchId == openDossier.match.matchId ||
                                 (candidate.homeTeamName.equals(openDossier.match.homeTeamName, ignoreCase = true) &&
                                     candidate.awayTeamName.equals(openDossier.match.awayTeamName, ignoreCase = true))
@@ -717,7 +722,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
 
                     val nowMs = System.currentTimeMillis()
-                    val liveCount = updatedMap[ currentActiveDay ].orEmpty().count {
+                    val liveCount = latestMapAfterPoll[currentActiveDay].orEmpty().count {
                         it.status == MatchStatus.LIVE || it.status == MatchStatus.HALFTIME
                     }
                     _liveScoreSyncState.value = LiveScoreSyncState(
@@ -738,6 +743,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    /**
+     * Atomically merges [updates] into [_matchesByDay] via [MutableStateFlow.update] so concurrent
+     * schedule refreshes for other tabs are never overwritten by lost-update races, while keeping
+     * [_todayMatches] and [_tomorrowMatches] synchronized from the merged map.
+     */
+    internal fun applyAtomicDayMatchesPatch(
+        updates: Map<MatchDayTab, List<FootballMatch>>
+    ): Map<MatchDayTab, List<FootballMatch>> {
+        if (updates.isEmpty()) return _matchesByDay.value
+        var mergedSnapshot: Map<MatchDayTab, List<FootballMatch>> = emptyMap()
+        _matchesByDay.update { latestMap ->
+            val merged = latestMap + updates
+            mergedSnapshot = merged
+            merged
+        }
+        _todayMatches.value = mergedSnapshot[MatchDayTab.TODAY].orEmpty()
+        _tomorrowMatches.value = mergedSnapshot[MatchDayTab.TOMORROW].orEmpty()
+        return mergedSnapshot
     }
 
     fun refreshFootballSchedules() {
@@ -761,11 +786,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }.awaitAll().toMap()
                 }
-                _matchesByDay.value = updatedMap
-                _todayMatches.value = updatedMap[MatchDayTab.TODAY].orEmpty()
-                _tomorrowMatches.value = updatedMap[MatchDayTab.TOMORROW].orEmpty()
+                val mergedMap = applyAtomicDayMatchesPatch(updatedMap)
                 val nowMs = System.currentTimeMillis()
-                val liveCount = updatedMap[_selectedMatchDay.value].orEmpty().count {
+                val liveCount = mergedMap[_selectedMatchDay.value].orEmpty().count {
                     it.status == MatchStatus.LIVE || it.status == MatchStatus.HALFTIME
                 }
                 _liveScoreSyncState.value = _liveScoreSyncState.value.copy(

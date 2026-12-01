@@ -13,6 +13,7 @@
 export interface Env {
   API_FOOTBALL_KEY?: string;
   FOOTBALL_DATA_KEY?: string;
+  KICKOFF_KV?: KVNamespace;
 }
 
 interface CanonicalLiveMatch {
@@ -47,6 +48,60 @@ const STATIC_SCHEDULE_URL =
   "https://MPadberg-svg.github.io/SetPlay/kickoff/schedule_window.json";
 const LIVE_CACHE_TTL_SECONDS = 45;
 const SCHEDULE_CACHE_TTL_SECONDS = 1800;
+const KV_LIVE_KEY = "live:v1";
+const KV_HEALTH_KEY = "health:v1";
+const KV_LIVE_FRESHNESS_MS = 10 * 60 * 1000; // 10 minutes
+const KV_HEALTH_WRITE_MIN_INTERVAL_MS = 10 * 60 * 1000; // <= 144 writes/day
+const KV_IDLE_LIVE_WRITE_MIN_INTERVAL_MS = 4 * 60 * 1000; // keeps total KV writes well under 1K/day free tier
+const API_FOOTBALL_DAILY_QUOTA_CAP = 85; // safely under 100/day free-tier limit
+
+const FOOTBALL_DATA_CODE_TO_TOURNAMENT: Record<string, string> = {
+  CL: "uefa_cl",
+  PL: "premier_league",
+  PD: "laliga",
+  SA: "serie_a",
+  BL1: "bundesliga",
+  FL1: "ligue_1",
+};
+
+interface ProviderRunStatus {
+  status: "healthy" | "degraded" | "rate_limited" | "budget_capped" | "unconfigured";
+  matchCount: number;
+  rateLimited?: boolean;
+}
+
+interface QuotaBudgetSnapshot {
+  utcDate: string;
+  apiFootballUsed: number;
+  apiFootballLimit: number;
+}
+
+interface StoredLivePayload {
+  schemaVersion: number;
+  generatedAtEpochMs: number;
+  sourceProvider: string;
+  stale: boolean;
+  etag: string;
+  providerStatus: Record<string, ProviderRunStatus>;
+  quotaBudget: QuotaBudgetSnapshot;
+  matches: CanonicalLiveMatch[];
+}
+
+interface StoredHealthPayload {
+  ok: boolean;
+  version: string;
+  kvBound: boolean;
+  generatedAtEpochMs: number;
+  etag: string;
+  providersConfigured: {
+    apiFootball: boolean;
+    footballData: boolean;
+  };
+  providerStatus: Record<string, ProviderRunStatus>;
+  quotaBudget: QuotaBudgetSnapshot;
+  liveMatchCount: number;
+  stale: boolean;
+}
 
 const COMPETITIONS: CompetitionDef[] = [
   {
@@ -149,23 +204,198 @@ for (const comp of COMPETITIONS) {
   }
 }
 
+const AMBIGUOUS_PREFIXES = new Set([
+  "inter",
+  "real",
+  "sporting",
+  "atletico",
+  "athletic",
+  "olympique",
+  "olympic",
+  "united",
+  "city",
+  "dynamo",
+  "dinamo",
+  "borussia",
+  "al hilal",
+  "al ahli",
+  "al ahly",
+  "al itti",
+  "al ittihad",
+  "al nasr",
+  "al nassr",
+  "al wahda",
+  "al ain",
+  "al shabab",
+  "club",
+  "racing",
+  "union",
+  "nacional",
+  "independiente",
+  "america",
+  "stade",
+  "as",
+  "fc",
+  "sc",
+  "ac",
+  "al",
+]);
+
 const CLUB_ALIASES: Record<string, string> = {
-  "al qadsiyah": "al qadsiah",
-  "al qadisiya": "al qadsiah",
-  qadsiyah: "al qadsiah",
-  qadisiya: "al qadsiah",
-  "al feiha": "al fayha",
-  feiha: "al fayha",
-  "al ittihad jeddah": "al ittihad",
-  ittihad: "al ittihad",
-  psg: "paris saint germain",
-  "paris sg": "paris saint germain",
-  internazionale: "inter milan",
-  "internazionale milano": "inter milan",
-  inter: "inter milan",
-  "man city": "manchester city",
-  "man united": "manchester united",
-  "man utd": "manchester united",
+  // Disambiguated Inter / Internacional
+  inter: "inter_milan",
+  "inter milan": "inter_milan",
+  "inter milano": "inter_milan",
+  internazionale: "inter_milan",
+  "internazionale milano": "inter_milan",
+  "fc internazionale": "inter_milan",
+  "fc internazionale milano": "inter_milan",
+  "inter miami": "inter_miami",
+  "inter miami cf": "inter_miami",
+  "sc internacional": "internacional_br",
+  "internacional porto alegre": "internacional_br",
+
+  // Disambiguated Al Hilal (KSA vs Sudan) & Al Ahly/Ahli (Egypt vs KSA)
+  "al hilal": "al_hilal_ksa",
+  "al hilal fc": "al_hilal_ksa",
+  "al hilal sfc": "al_hilal_ksa",
+  "al hilal riyadh": "al_hilal_ksa",
+  "al hilal saudi": "al_hilal_ksa",
+  hilal: "al_hilal_ksa",
+  "الهلال": "al_hilal_ksa",
+  "al hilal omdurman": "al_hilal_sudan",
+  "al hilal sudan": "al_hilal_sudan",
+  "hilal omdurman": "al_hilal_sudan",
+  "hilal sudan": "al_hilal_sudan",
+  "al ahly": "al_ahly_egypt",
+  "al ahly sc": "al_ahly_egypt",
+  "al ahly cairo": "al_ahly_egypt",
+  "al ahly egypt": "al_ahly_egypt",
+  ahly: "al_ahly_egypt",
+  "الأهلي": "al_ahly_egypt",
+  "الاهلي": "al_ahly_egypt",
+  "al ahli": "al_ahli_ksa",
+  "ahli": "al_ahli_ksa",
+  "al ahli jeddah": "al_ahli_ksa",
+  "al ahli saudi": "al_ahli_ksa",
+  "al ahli saudi fc": "al_ahli_ksa",
+  "ahli jeddah": "al_ahli_ksa",
+  "ahli saudi": "al_ahli_ksa",
+
+  // Morocco / Botola Pro & CAF
+  raja: "raja_casablanca",
+  "raja ca": "raja_casablanca",
+  "raja casablanca": "raja_casablanca",
+  "raja club athletic": "raja_casablanca",
+  "الرجاء": "raja_casablanca",
+  wydad: "wydad_casablanca",
+  "wydad ac": "wydad_casablanca",
+  "wydad casablanca": "wydad_casablanca",
+  "الوداد": "wydad_casablanca",
+  "rs berkane": "rs_berkane",
+  "rsb berkane": "rs_berkane",
+  "renaissance berkane": "rs_berkane",
+  berkane: "rs_berkane",
+  "نهضة بركان": "rs_berkane",
+  "far rabat": "as_far_rabat",
+  "as far": "as_far_rabat",
+  "as far rabat": "as_far_rabat",
+  far: "as_far_rabat",
+  "الجيش الملكي": "as_far_rabat",
+  "ittihad tanger": "ittihad_tanger",
+  "ir tanger": "ittihad_tanger",
+  zamalek: "zamalek",
+  "zamalek sc": "zamalek",
+  "esperance de tunis": "esperance_tunis",
+  "mamelodi sundowns": "mamelodi_sundowns",
+
+  // Saudi Pro League
+  "al nassr": "al_nassr_ksa",
+  "al nassr fc": "al_nassr_ksa",
+  "al nassr riyadh": "al_nassr_ksa",
+  nassr: "al_nassr_ksa",
+  "al ittihad": "al_ittihad_ksa",
+  "al ittihad club": "al_ittihad_ksa",
+  "al ittihad jeddah": "al_ittihad_ksa",
+  "ittihad jeddah": "al_ittihad_ksa",
+  ittihad: "al_ittihad_ksa",
+  "al qadsiah": "al_qadsiah",
+  "al qadsiyah": "al_qadsiah",
+  "al qadisiya": "al_qadsiah",
+  qadsiah: "al_qadsiah",
+  qadsiyah: "al_qadsiah",
+  qadisiya: "al_qadsiah",
+  "al fayha": "al_fayha",
+  "al feiha": "al_fayha",
+  fayha: "al_fayha",
+  feiha: "al_fayha",
+  "al khaleej": "al_khaleej",
+  "al khaleej club": "al_khaleej",
+  khaleej: "al_khaleej",
+  "al kholood": "al_kholood",
+  kholood: "al_kholood",
+  "al taawoun": "al_taawoun",
+  "al taawon": "al_taawoun",
+  taawoun: "al_taawoun",
+  taawon: "al_taawoun",
+  "al ettifaq": "al_ettifaq",
+  ettifaq: "al_ettifaq",
+  "al shabab": "al_shabab_ksa",
+  "al shabab riyadh": "al_shabab_ksa",
+  shabab: "al_shabab_ksa",
+  "al raed": "al_raed",
+  raed: "al_raed",
+  "al faisaly": "al_faisaly",
+  faisaly: "al_faisaly",
+  "al okhdood": "al_okhdood",
+  "al akhdoud": "al_okhdood",
+  "al orobah": "al_orobah",
+  damac: "damac",
+
+  // Core European & International
+  "real madrid": "real_madrid",
+  "real madrid cf": "real_madrid",
+  "real sociedad": "real_sociedad",
+  "real betis": "real_betis",
+  barcelona: "barcelona",
+  "fc barcelona": "barcelona",
+  barca: "barcelona",
+  "atletico madrid": "atletico_madrid",
+  "atletico de madrid": "atletico_madrid",
+  "club atletico de madrid": "atletico_madrid",
+  "athletic bilbao": "athletic_bilbao",
+  "athletic club": "athletic_bilbao",
+  psg: "paris_saint_germain",
+  "paris sg": "paris_saint_germain",
+  "paris saint germain": "paris_saint_germain",
+  "paris saint germain fc": "paris_saint_germain",
+  "man city": "manchester_city",
+  "manchester city": "manchester_city",
+  "man united": "manchester_united",
+  "man utd": "manchester_united",
+  "manchester united": "manchester_united",
+  spurs: "tottenham_hotspur",
+  tottenham: "tottenham_hotspur",
+  "tottenham hotspur": "tottenham_hotspur",
+  "ac milan": "ac_milan",
+  milan: "ac_milan",
+  bayern: "bayern_munich",
+  "bayern munich": "bayern_munich",
+  "bayern munchen": "bayern_munich",
+  "borussia dortmund": "borussia_dortmund",
+  dortmund: "borussia_dortmund",
+  bvb: "borussia_dortmund",
+  "bayer leverkusen": "bayer_leverkusen",
+  leverkusen: "bayer_leverkusen",
+  "rb leipzig": "rb_leipzig",
+  "sporting cp": "sporting_cp",
+  "sporting lisbon": "sporting_cp",
+  "sporting gijon": "sporting_gijon",
+  feyenoord: "feyenoord",
+  "feyenoord rotterdam": "feyenoord",
+  "olympique marseille": "marseille",
+  "olympique de marseille": "marseille",
+  "olympique lyonnais": "lyon",
 };
 
 const STRIP_TOKENS = new Set([
@@ -173,23 +403,57 @@ const STRIP_TOKENS = new Set([
   "cf",
   "sc",
   "ac",
-  "as",
-  "ca",
+  "afc",
+  "cfc",
+  "sfc",
+  "rc",
   "cd",
   "ud",
-  "rc",
-  "rcd",
   "sd",
   "fk",
   "sk",
+  "bk",
+  "ik",
   "sv",
-  "bsc",
+  "tsg",
+  "vfb",
+  "vfl",
+  "fsv",
+  "rb",
   "ssc",
+  "as",
+  "us",
+  "ss",
+  "ogc",
+  "osc",
+  "losc",
+  "aj",
+  "estac",
+  "rcd",
+  "ca",
+  "rs",
+  "sl",
+  "bc",
+  "acf",
+  "gnk",
+  "bsc",
+  "kv",
+  "krc",
   "club",
+  "sporting",
+  "athletic",
   "de",
+  "la",
+  "el",
+  "al",
+  "the",
   "football",
   "futbol",
   "calcio",
+  "1",
+  "04",
+  "05",
+  "1899",
 ]);
 
 function isUsableSecret(raw?: string): boolean {
@@ -200,20 +464,37 @@ function isUsableSecret(raw?: string): boolean {
   return upper !== "NULL" && !upper.startsWith("YOUR_") && !upper.startsWith("MY_");
 }
 
-function normalizeTeamName(raw: string): string {
-  const cleaned = raw
-    .normalize("NFD")
-    .replace(/[\u0300-\u036f]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
+function foldArabic(input: string): string {
+  return input
+    .replace(/[\u064B-\u065F\u0670]/g, "")
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ى/g, "ي")
+    .replace(/ة/g, "ه")
     .trim();
+}
+
+function normalizeTeamName(raw: string): string {
+  const hasArabic = /[\u0600-\u06FF]/.test(raw);
+  const base = hasArabic
+    ? raw.replace(/[\u064B-\u065F\u0670]/g, "")
+    : raw.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const cleaned = base
+    .toLowerCase()
+    .replace(/&/g, " and ")
+    .replace(/[^a-z0-9\u0600-\u06FF]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
   if (CLUB_ALIASES[cleaned]) return CLUB_ALIASES[cleaned];
-  const reduced = cleaned
-    .split(" ")
-    .filter((tok) => tok && !STRIP_TOKENS.has(tok))
-    .join(" ")
-    .trim() || cleaned;
-  return CLUB_ALIASES[reduced] ?? reduced;
+  const folded = foldArabic(cleaned);
+  if (CLUB_ALIASES[folded]) return CLUB_ALIASES[folded];
+  const reduced =
+    cleaned
+      .split(" ")
+      .filter((tok) => tok && !STRIP_TOKENS.has(tok))
+      .join(" ")
+      .trim() || cleaned;
+  return CLUB_ALIASES[reduced] ?? CLUB_ALIASES[foldArabic(reduced)] ?? reduced;
 }
 
 function buildCanonicalId(
@@ -255,6 +536,24 @@ function mapApiFootballStatus(
   return { status: "UPCOMING", badge: "" };
 }
 
+function extractApiFootballErrors(rawErrors: unknown): string[] {
+  if (!rawErrors) return [];
+  if (Array.isArray(rawErrors)) {
+    return rawErrors
+      .map((entry) => String(entry ?? "").trim())
+      .filter((msg) => msg.length > 0);
+  }
+  if (typeof rawErrors === "object") {
+    return Object.values(rawErrors as Record<string, unknown>)
+      .map((entry) => String(entry ?? "").trim())
+      .filter((msg) => msg.length > 0);
+  }
+  if (typeof rawErrors === "string" && rawErrors.trim().length > 0) {
+    return [rawErrors.trim()];
+  }
+  return [];
+}
+
 async function fetchLiveFromApiFootball(
   apiKey: string
 ): Promise<{ ok: boolean; rateLimited: boolean; matches: CanonicalLiveMatch[] }> {
@@ -271,7 +570,20 @@ async function fetchLiveFromApiFootball(
     if (!resp.ok) {
       return { ok: false, rateLimited: false, matches: [] };
     }
-    const payload = (await resp.json()) as { response?: Array<Record<string, any>> };
+    const payload = (await resp.json()) as {
+      errors?: unknown;
+      response?: Array<Record<string, any>>;
+    };
+    const errorMessages = extractApiFootballErrors(payload.errors);
+    if (errorMessages.length > 0) {
+      const lowerErr = errorMessages.join(" ").toLowerCase();
+      const rateLimited =
+        lowerErr.includes("limit") ||
+        lowerErr.includes("rate") ||
+        lowerErr.includes("quota") ||
+        lowerErr.includes("requests");
+      return { ok: false, rateLimited, matches: [] };
+    }
     const items = Array.isArray(payload.response) ? payload.response : [];
     const matches: CanonicalLiveMatch[] = [];
 
@@ -327,13 +639,22 @@ async function fetchLiveFromApiFootball(
   }
 }
 
-async function fetchLiveFromEspnFallback(): Promise<CanonicalLiveMatch[]> {
+async function fetchLiveFromEspnFallback(): Promise<{
+  ok: boolean;
+  matches: CanonicalLiveMatch[];
+}> {
   const todayCompact = new Date().toISOString().slice(0, 10).replace(/-/g, "");
   const settled = await Promise.allSettled(
-    COMPETITIONS.map(async (comp): Promise<CanonicalLiveMatch[]> => {
+    COMPETITIONS.map(async (comp): Promise<{ ok: boolean; matches: CanonicalLiveMatch[] }> => {
       const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${comp.espnSlug}/scoreboard?dates=${todayCompact}`;
-      const resp = await fetch(url, { headers: { Accept: "application/json" } });
-      if (!resp.ok) return [];
+      const resp = await fetch(url, {
+        headers: {
+          Accept: "application/json",
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        },
+      });
+      if (!resp.ok) return { ok: false, matches: [] };
       const payload = (await resp.json()) as { events?: Array<Record<string, any>> };
       const events = Array.isArray(payload.events) ? payload.events : [];
       const liveMatches: CanonicalLiveMatch[] = [];
@@ -394,32 +715,412 @@ async function fetchLiveFromEspnFallback(): Promise<CanonicalLiveMatch[]> {
           espnEventId: String(ev?.id ?? ""),
         });
       }
-      return liveMatches;
+      return { ok: true, matches: liveMatches };
     })
   );
 
+  let anySucceeded = false;
   const deduped = new Map<string, CanonicalLiveMatch>();
   for (const res of settled) {
-    if (res.status !== "fulfilled") continue;
-    for (const match of res.value) {
+    if (res.status !== "fulfilled" || !res.value.ok) continue;
+    anySucceeded = true;
+    for (const match of res.value.matches) {
       if (!deduped.has(match.canonicalId)) {
         deduped.set(match.canonicalId, match);
       }
     }
   }
-  return Array.from(deduped.values());
+  return { ok: anySucceeded, matches: Array.from(deduped.values()) };
 }
+
+function getUtcDateKey(nowMs: number = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+function apiFootballQuotaKvKey(nowMs: number = Date.now()): string {
+  return `quota:api_football:${getUtcDateKey(nowMs)}`;
+}
+
+async function readApiFootballDailyUsage(env: Env, nowMs: number): Promise<number> {
+  if (!env.KICKOFF_KV) return 0;
+  try {
+    const raw = await env.KICKOFF_KV.get(apiFootballQuotaKvKey(nowMs));
+    const parsed = Number.parseInt(String(raw ?? "0"), 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+async function consumeApiFootballDailyBudget(
+  env: Env,
+  nowMs: number
+): Promise<{ allowed: boolean; used: number; limit: number }> {
+  const limit = API_FOOTBALL_DAILY_QUOTA_CAP;
+  if (!env.KICKOFF_KV) {
+    return { allowed: true, used: 0, limit };
+  }
+  const key = apiFootballQuotaKvKey(nowMs);
+  const currentUsed = await readApiFootballDailyUsage(env, nowMs);
+  if (currentUsed >= limit) {
+    return { allowed: false, used: currentUsed, limit };
+  }
+  const nextUsed = currentUsed + 1;
+  try {
+    await env.KICKOFF_KV.put(key, String(nextUsed), { expirationTtl: 172800 });
+  } catch {
+    // Non-fatal if KV quota counter write temporarily fails
+  }
+  return { allowed: true, used: nextUsed, limit };
+}
+
+async function fetchLiveFromFootballData(
+  apiKey: string
+): Promise<{ ok: boolean; rateLimited: boolean; matches: CanonicalLiveMatch[] }> {
+  try {
+    const resp = await fetch(
+      "https://api.football-data.org/v4/matches?status=IN_PLAY,PAUSED",
+      {
+        headers: {
+          "X-Auth-Token": apiKey,
+          Accept: "application/json",
+        },
+      }
+    );
+    if (resp.status === 429) {
+      return { ok: false, rateLimited: true, matches: [] };
+    }
+    if (!resp.ok) {
+      return { ok: false, rateLimited: false, matches: [] };
+    }
+    const payload = (await resp.json()) as { matches?: Array<Record<string, any>> };
+    const items = Array.isArray(payload.matches) ? payload.matches : [];
+    const compById = new Map<string, CompetitionDef>(
+      COMPETITIONS.map((c) => [c.tournamentId, c])
+    );
+    const matches: CanonicalLiveMatch[] = [];
+
+    for (const item of items) {
+      const code = String(item?.competition?.code ?? "").toUpperCase();
+      const tournamentId = FOOTBALL_DATA_CODE_TO_TOURNAMENT[code];
+      if (!tournamentId) continue;
+      const comp = compById.get(tournamentId);
+      if (!comp) continue;
+
+      const homeName = String(item?.homeTeam?.shortName ?? item?.homeTeam?.name ?? "").trim();
+      const awayName = String(item?.awayTeam?.shortName ?? item?.awayTeam?.name ?? "").trim();
+      if (!homeName || !awayName) continue;
+
+      const parsedDate = Date.parse(String(item?.utcDate ?? ""));
+      const kickoffEpochMs = Number.isFinite(parsedDate) ? parsedDate : 0;
+      const rawStatus = String(item?.status ?? "").toUpperCase();
+      const isHalftime = rawStatus === "PAUSED";
+      const fullTime = item?.score?.fullTime ?? {};
+      const minute = typeof item?.minute === "number" && item.minute > 0 ? `${item.minute}'` : "";
+
+      matches.push({
+        canonicalId: buildCanonicalId(comp.tournamentId, kickoffEpochMs, homeName, awayName),
+        tournamentId: comp.tournamentId,
+        tournamentName: comp.tournamentName,
+        tournamentRegion: comp.tournamentRegion,
+        kickoffEpochMs,
+        status: isHalftime ? "HALFTIME" : "LIVE",
+        liveMinuteOrBadge: isHalftime ? "HT" : minute || "LIVE",
+        homeTeamId: String(item?.homeTeam?.id ?? ""),
+        homeTeamName: homeName,
+        homeTeamBadge: String(item?.homeTeam?.crest ?? ""),
+        homeScore: typeof fullTime?.home === "number" ? fullTime.home : null,
+        awayTeamId: String(item?.awayTeam?.id ?? ""),
+        awayTeamName: awayName,
+        awayTeamBadge: String(item?.awayTeam?.crest ?? ""),
+        awayScore: typeof fullTime?.away === "number" ? fullTime.away : null,
+        apiFootballFixtureId: "",
+        espnEventId: "",
+      });
+    }
+
+    return { ok: true, rateLimited: false, matches };
+  } catch {
+    return { ok: false, rateLimited: false, matches: [] };
+  }
+}
+
+async function aggregateMultiProviderLiveMatches(
+  env: Env,
+  nowMs: number
+): Promise<{
+  upstreamOk: boolean;
+  sourceProvider: string;
+  matches: CanonicalLiveMatch[];
+  providerStatus: Record<string, ProviderRunStatus>;
+  quotaBudget: QuotaBudgetSnapshot;
+}> {
+  const providerStatus: Record<string, ProviderRunStatus> = {};
+  const merged = new Map<string, CanonicalLiveMatch>();
+
+  // 1. Keyless ESPN primary fetch — API-Football shared-IP suspensions NEVER take down live.json
+  const espnResult = await fetchLiveFromEspnFallback();
+  providerStatus.espn_soccer = {
+    status: espnResult.ok ? "healthy" : "degraded",
+    matchCount: espnResult.matches.length,
+  };
+  for (const m of espnResult.matches) {
+    merged.set(m.canonicalId, m);
+  }
+
+  // 2. Optional Football-Data v4 live enrichment (never logs raw keys)
+  let footballDataOk = false;
+  if (isUsableSecret(env.FOOTBALL_DATA_KEY)) {
+    const fdResult = await fetchLiveFromFootballData(env.FOOTBALL_DATA_KEY!.trim());
+    footballDataOk = fdResult.ok;
+    providerStatus.football_data = {
+      status: fdResult.ok ? "healthy" : fdResult.rateLimited ? "rate_limited" : "degraded",
+      matchCount: fdResult.matches.length,
+      rateLimited: fdResult.rateLimited,
+    };
+    for (const m of fdResult.matches) {
+      const existing = merged.get(m.canonicalId);
+      if (!existing) {
+        merged.set(m.canonicalId, m);
+      } else {
+        merged.set(m.canonicalId, {
+          ...existing,
+          homeScore: m.homeScore ?? existing.homeScore,
+          awayScore: m.awayScore ?? existing.awayScore,
+          liveMinuteOrBadge:
+            existing.liveMinuteOrBadge && existing.liveMinuteOrBadge !== "LIVE"
+              ? existing.liveMinuteOrBadge
+              : m.liveMinuteOrBadge,
+        });
+      }
+    }
+  } else {
+    providerStatus.football_data = { status: "unconfigured", matchCount: 0 };
+  }
+
+  // 3. Optional API-Football v3 enrichment guarded by UTC-day KV quota cap (85/day)
+  let apiFootballOk = false;
+  let quotaUsed = await readApiFootballDailyUsage(env, nowMs);
+  if (isUsableSecret(env.API_FOOTBALL_KEY)) {
+    const budget = await consumeApiFootballDailyBudget(env, nowMs);
+    quotaUsed = budget.used;
+    if (!budget.allowed) {
+      providerStatus.api_football = {
+        status: "budget_capped",
+        matchCount: 0,
+        rateLimited: true,
+      };
+    } else {
+      const apiResult = await fetchLiveFromApiFootball(env.API_FOOTBALL_KEY!.trim());
+      apiFootballOk = apiResult.ok;
+      providerStatus.api_football = {
+        status: apiResult.ok ? "healthy" : apiResult.rateLimited ? "rate_limited" : "degraded",
+        matchCount: apiResult.matches.length,
+        rateLimited: apiResult.rateLimited,
+      };
+      for (const m of apiResult.matches) {
+        const existing = merged.get(m.canonicalId);
+        if (!existing) {
+          merged.set(m.canonicalId, m);
+        } else {
+          merged.set(m.canonicalId, {
+            ...m,
+            espnEventId: existing.espnEventId || m.espnEventId,
+            homeTeamBadge: m.homeTeamBadge || existing.homeTeamBadge,
+            awayTeamBadge: m.awayTeamBadge || existing.awayTeamBadge,
+          });
+        }
+      }
+    }
+  } else {
+    providerStatus.api_football = { status: "unconfigured", matchCount: 0 };
+  }
+
+  const upstreamOk = espnResult.ok || footballDataOk || apiFootballOk;
+  const sourceProvider = apiFootballOk
+    ? "multi_provider_kv"
+    : footballDataOk
+      ? "espn_football_data"
+      : "espn_soccer";
+
+  return {
+    upstreamOk,
+    sourceProvider,
+    matches: Array.from(merged.values()),
+    providerStatus,
+    quotaBudget: {
+      utcDate: getUtcDateKey(nowMs),
+      apiFootballUsed: quotaUsed,
+      apiFootballLimit: API_FOOTBALL_DAILY_QUOTA_CAP,
+    },
+  };
+}
+
+async function runScheduledAggregation(
+  _event: ScheduledEvent,
+  env: Env
+): Promise<void> {
+  if (!env.KICKOFF_KV) {
+    return;
+  }
+
+  const nowMs = Date.now();
+  const agg = await aggregateMultiProviderLiveMatches(env, nowMs);
+
+  let existingLive: StoredLivePayload | null = null;
+  try {
+    const rawExisting = await env.KICKOFF_KV.get(KV_LIVE_KEY);
+    if (rawExisting) {
+      existingLive = JSON.parse(rawExisting) as StoredLivePayload;
+    }
+  } catch {
+    existingLive = null;
+  }
+
+  // Non-empty guard: never overwrite non-empty last-good live:v1 with empty matches on degraded errors
+  let finalMatches = agg.matches;
+  let finalStale = !agg.upstreamOk;
+  let finalSourceProvider = agg.sourceProvider;
+  if (
+    finalMatches.length === 0 &&
+    !agg.upstreamOk &&
+    existingLive &&
+    Array.isArray(existingLive.matches) &&
+    existingLive.matches.length > 0
+  ) {
+    finalMatches = existingLive.matches;
+    finalStale = true;
+    finalSourceProvider = existingLive.sourceProvider || agg.sourceProvider;
+  }
+
+  const contentForEtag = JSON.stringify({
+    sourceProvider: finalSourceProvider,
+    stale: finalStale,
+    matches: finalMatches,
+  });
+  const liveEtag = await computeWeakEtag(contentForEtag);
+
+  const livePayload: StoredLivePayload = {
+    schemaVersion: 1,
+    generatedAtEpochMs: nowMs,
+    sourceProvider: finalSourceProvider,
+    stale: finalStale,
+    etag: liveEtag,
+    providerStatus: agg.providerStatus,
+    quotaBudget: agg.quotaBudget,
+    matches: finalMatches,
+  };
+
+  const prevLiveAgeMs = existingLive
+    ? nowMs - (existingLive.generatedAtEpochMs || 0)
+    : Number.POSITIVE_INFINITY;
+  const shouldWriteLive =
+    !existingLive ||
+    existingLive.etag !== liveEtag ||
+    finalMatches.length > 0 ||
+    prevLiveAgeMs >= KV_IDLE_LIVE_WRITE_MIN_INTERVAL_MS;
+
+  if (shouldWriteLive) {
+    await env.KICKOFF_KV.put(KV_LIVE_KEY, JSON.stringify(livePayload));
+  }
+
+  let existingHealth: StoredHealthPayload | null = null;
+  try {
+    const rawHealth = await env.KICKOFF_KV.get(KV_HEALTH_KEY);
+    if (rawHealth) {
+      existingHealth = JSON.parse(rawHealth) as StoredHealthPayload;
+    }
+  } catch {
+    existingHealth = null;
+  }
+
+  const healthBodySeed = JSON.stringify({
+    providerStatus: agg.providerStatus,
+    stale: finalStale,
+    liveMatchCount: finalMatches.length,
+    apiFootballUsed: agg.quotaBudget.apiFootballUsed,
+  });
+  const healthEtag = await computeWeakEtag(healthBodySeed);
+  const prevHealthAgeMs = existingHealth
+    ? nowMs - (existingHealth.generatedAtEpochMs || 0)
+    : Number.POSITIVE_INFINITY;
+
+  if (
+    !existingHealth ||
+    existingHealth.etag !== healthEtag ||
+    prevHealthAgeMs >= KV_HEALTH_WRITE_MIN_INTERVAL_MS
+  ) {
+    const healthPayload: StoredHealthPayload = {
+      ok: true,
+      version: "Va4",
+      kvBound: true,
+      generatedAtEpochMs: nowMs,
+      etag: healthEtag,
+      providersConfigured: {
+        apiFootball: isUsableSecret(env.API_FOOTBALL_KEY),
+        footballData: isUsableSecret(env.FOOTBALL_DATA_KEY),
+      },
+      providerStatus: agg.providerStatus,
+      quotaBudget: agg.quotaBudget,
+      liveMatchCount: finalMatches.length,
+      stale: finalStale,
+    };
+    await env.KICKOFF_KV.put(KV_HEALTH_KEY, JSON.stringify(healthPayload));
+  }
+}
+
+const LAST_GOOD_LIVE_TTL_SECONDS = 900;
 
 async function handleLiveRequest(
   request: Request,
   env: Env,
   ctx: ExecutionContext
 ): Promise<Response> {
+  const clientIfNoneMatch = request.headers.get("If-None-Match")?.trim();
+
+  // 1. KV-first zero-upstream-call fast path: serve pre-aggregated "live:v1" when < 10 min fresh
+  if (env.KICKOFF_KV) {
+    try {
+      const rawKvLive = await env.KICKOFF_KV.get(KV_LIVE_KEY);
+      if (rawKvLive) {
+        const kvPayload = JSON.parse(rawKvLive) as StoredLivePayload;
+        const ageMs = Date.now() - Number(kvPayload.generatedAtEpochMs ?? 0);
+        if (ageMs >= 0 && ageMs < KV_LIVE_FRESHNESS_MS) {
+          const kvEtag = kvPayload.etag || (await computeWeakEtag(rawKvLive));
+          if (clientIfNoneMatch && clientIfNoneMatch === kvEtag) {
+            return new Response(null, {
+              status: 304,
+              headers: {
+                ETag: kvEtag,
+                "Cache-Control": `public, max-age=${LIVE_CACHE_TTL_SECONDS}, s-maxage=${LIVE_CACHE_TTL_SECONDS}`,
+                "X-SetPlay-Edge-Cache": "KV-HIT-304",
+              },
+            });
+          }
+          return new Response(rawKvLive, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": `public, max-age=${LIVE_CACHE_TTL_SECONDS}, s-maxage=${LIVE_CACHE_TTL_SECONDS}`,
+              ETag: kvEtag,
+              "X-SetPlay-Edge-Cache": "KV-HIT",
+            },
+          });
+        }
+      }
+    } catch {
+      // Fall through cleanly to caches.default path if KV read fails
+    }
+  }
+
   const cache = caches.default;
   const cacheKey = new Request(new URL("/v1/live", request.url).toString(), {
     method: "GET",
   });
-  const clientIfNoneMatch = request.headers.get("If-None-Match")?.trim();
+  const lastGoodCacheKey = new Request(
+    new URL("/v1/live?last_good=1", request.url).toString(),
+    { method: "GET" }
+  );
 
   const cached = await cache.match(cacheKey);
   if (cached) {
@@ -441,25 +1142,70 @@ async function handleLiveRequest(
 
   let sourceProvider = "espn_soccer";
   let matches: CanonicalLiveMatch[] = [];
+  let upstreamOk = false;
 
   if (isUsableSecret(env.API_FOOTBALL_KEY)) {
     const apiResult = await fetchLiveFromApiFootball(env.API_FOOTBALL_KEY!.trim());
     if (apiResult.ok) {
       sourceProvider = "api_football";
       matches = apiResult.matches;
+      upstreamOk = true;
     } else {
-      matches = await fetchLiveFromEspnFallback();
+      const espnResult = await fetchLiveFromEspnFallback();
+      matches = espnResult.matches;
       sourceProvider = "espn_soccer";
+      upstreamOk = espnResult.ok;
     }
   } else {
-    matches = await fetchLiveFromEspnFallback();
+    const espnResult = await fetchLiveFromEspnFallback();
+    matches = espnResult.matches;
     sourceProvider = "espn_soccer";
+    upstreamOk = espnResult.ok;
+  }
+
+  // Empty-cache overwrite guard: if upstream fetch failed/degraded and returned zero matches,
+  // serve any existing last-good non-empty cached snapshot with "stale": true instead of
+  // overwriting caches.default with an empty array.
+  if (matches.length === 0 && !upstreamOk) {
+    const lastGoodCached = await cache.match(lastGoodCacheKey);
+    if (lastGoodCached) {
+      try {
+        const lastGoodJson = (await lastGoodCached.clone().json()) as {
+          schemaVersion?: number;
+          generatedAtEpochMs?: number;
+          sourceProvider?: string;
+          matches?: CanonicalLiveMatch[];
+        };
+        if (Array.isArray(lastGoodJson.matches) && lastGoodJson.matches.length > 0) {
+          const staleBody = JSON.stringify({
+            schemaVersion: lastGoodJson.schemaVersion ?? 1,
+            generatedAtEpochMs: lastGoodJson.generatedAtEpochMs ?? Date.now(),
+            sourceProvider: lastGoodJson.sourceProvider ?? sourceProvider,
+            stale: true,
+            matches: lastGoodJson.matches,
+          });
+          const staleEtag = await computeWeakEtag(staleBody);
+          return new Response(staleBody, {
+            status: 200,
+            headers: {
+              "Content-Type": "application/json; charset=utf-8",
+              "Cache-Control": "public, max-age=15, s-maxage=15",
+              ETag: staleEtag,
+              "X-SetPlay-Edge-Cache": "STALE-FALLBACK",
+            },
+          });
+        }
+      } catch {
+        // Fall through to degraded empty payload if last-good snapshot was unreadable
+      }
+    }
   }
 
   const body = JSON.stringify({
     schemaVersion: 1,
     generatedAtEpochMs: Date.now(),
     sourceProvider,
+    stale: !upstreamOk,
     matches,
   });
   const etag = await computeWeakEtag(body);
@@ -472,7 +1218,20 @@ async function handleLiveRequest(
   };
 
   const responseToCache = new Response(body, { status: 200, headers: responseHeaders });
-  ctx.waitUntil(cache.put(cacheKey, responseToCache.clone()));
+  if (upstreamOk || matches.length > 0) {
+    ctx.waitUntil(cache.put(cacheKey, responseToCache.clone()));
+  }
+  if (upstreamOk && matches.length > 0) {
+    const lastGoodResponse = new Response(body, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${LAST_GOOD_LIVE_TTL_SECONDS}, s-maxage=${LAST_GOOD_LIVE_TTL_SECONDS}`,
+        ETag: etag,
+      },
+    });
+    ctx.waitUntil(cache.put(lastGoodCacheKey, lastGoodResponse));
+  }
 
   if (clientIfNoneMatch && clientIfNoneMatch === etag) {
     return new Response(null, {
@@ -550,7 +1309,75 @@ async function handleScheduleRequest(
   return response;
 }
 
+async function handleHealthRequest(request: Request, env: Env): Promise<Response> {
+  const clientIfNoneMatch = request.headers.get("If-None-Match")?.trim();
+
+  if (env.KICKOFF_KV) {
+    try {
+      const rawKvHealth = await env.KICKOFF_KV.get(KV_HEALTH_KEY);
+      if (rawKvHealth) {
+        const parsed = JSON.parse(rawKvHealth) as StoredHealthPayload;
+        const etag = parsed.etag || (await computeWeakEtag(rawKvHealth));
+        if (clientIfNoneMatch && clientIfNoneMatch === etag) {
+          return new Response(null, {
+            status: 304,
+            headers: {
+              ETag: etag,
+              "Cache-Control": "public, max-age=30, s-maxage=30",
+              "X-SetPlay-Edge-Cache": "KV-HIT-304",
+            },
+          });
+        }
+        return new Response(rawKvHealth, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Cache-Control": "public, max-age=30, s-maxage=30",
+            ETag: etag,
+            "X-SetPlay-Edge-Cache": "KV-HIT",
+          },
+        });
+      }
+    } catch {
+      // Fall through cleanly to direct readiness payload
+    }
+  }
+
+  return new Response(
+    JSON.stringify({
+      ok: true,
+      version: "Va4",
+      kvBound: Boolean(env.KICKOFF_KV),
+      providersConfigured: {
+        apiFootball: isUsableSecret(env.API_FOOTBALL_KEY),
+        footballData: isUsableSecret(env.FOOTBALL_DATA_KEY),
+      },
+      quotaBudget: {
+        utcDate: getUtcDateKey(Date.now()),
+        apiFootballUsed: await readApiFootballDailyUsage(env, Date.now()),
+        apiFootballLimit: API_FOOTBALL_DAILY_QUOTA_CAP,
+      },
+      timestampMs: Date.now(),
+    }),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    }
+  );
+}
+
 export default {
+  async scheduled(
+    event: ScheduledEvent,
+    env: Env,
+    ctx: ExecutionContext
+  ): Promise<void> {
+    ctx.waitUntil(runScheduledAggregation(event, env));
+  },
+
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     if (request.method !== "GET") {
       return new Response(JSON.stringify({ ok: false, error: "Method Not Allowed" }), {
@@ -565,24 +1392,7 @@ export default {
     const url = new URL(request.url);
     switch (url.pathname) {
       case "/v1/health":
-        return new Response(
-          JSON.stringify({
-            ok: true,
-            version: "Va3",
-            providersConfigured: {
-              apiFootball: isUsableSecret(env.API_FOOTBALL_KEY),
-              footballData: isUsableSecret(env.FOOTBALL_DATA_KEY),
-            },
-            timestampMs: Date.now(),
-          }),
-          {
-            status: 200,
-            headers: {
-              "Content-Type": "application/json; charset=utf-8",
-              "Cache-Control": "no-store",
-            },
-          }
-        );
+        return handleHealthRequest(request, env);
 
       case "/v1/live":
         return handleLiveRequest(request, env, ctx);

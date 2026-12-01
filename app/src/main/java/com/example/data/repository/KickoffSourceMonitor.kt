@@ -14,7 +14,10 @@ import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -131,6 +134,19 @@ data class ApiKeyValidationResult(
 )
 
 /**
+ * Immutable pipeline diagnostics summary rendered in Display & Data -> Advanced Data Sources
+ * on both Phone and Android TV.
+ */
+data class KickoffPipelineDiagnosticsSummary(
+    val staticIndexAgeHours: Long?,
+    val isStaticIndexStale: Boolean,
+    val coveredTournamentCount: Int,
+    val totalTournamentCount: Int,
+    val isEdgeWorkerConfigured: Boolean,
+    val isDeviceTzDataStale: Boolean
+)
+
+/**
  * Monitors, validates, and manages all 6 Kickoff data sources and API keys:
  * - Stores user-supplied replacement API keys encrypted at rest via [SecurityManager] in `SharedPreferences` (`setplay_kickoff_sources_v1`).
  * - Passively tracks runtime HTTP responses (`200`, `401`/`403`, `429`, network failures) and remaining quotas without extra API overhead.
@@ -145,12 +161,14 @@ class KickoffSourceMonitor(
         .build()
 ) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val quotaLedgerLock = Any()
 
     private data class ProviderCircuitState(
         val consecutiveFailureCount: Int = 0,
         val circuitState: CircuitState = CircuitState.CLOSED,
         val openUntilEpochMs: Long = 0L,
-        val exponentialTripCount: Int = 0
+        val exponentialTripCount: Int = 0,
+        val halfOpenProbeInFlight: Boolean = false
     )
 
     private val circuitStates = ConcurrentHashMap<KickoffProviderId, ProviderCircuitState>()
@@ -171,12 +189,19 @@ class KickoffSourceMonitor(
      * Thread-safe circuit breaker gate for upstream provider requests:
      * - CLOSED: allowed (`true`).
      * - OPEN & `nowMs < openUntilEpochMs`: blocked (`false`).
-     * - OPEN & `nowMs >= openUntilEpochMs`: transitions to HALF_OPEN and allows a single recovery probe (`true`).
+     * - OPEN & `nowMs >= openUntilEpochMs`: atomically transitions to HALF_OPEN with
+     *   `halfOpenProbeInFlight = true` and allows ONLY THAT ONE caller (`true`).
+     * - HALF_OPEN & `halfOpenProbeInFlight == true`: blocked (`false`) for all other concurrent callers
+     *   until `recordRuntimeResponse(...)` completes the probe.
      */
     fun isProviderAllowed(
         provider: KickoffProviderId,
         nowMs: Long = System.currentTimeMillis()
     ): Boolean {
+        // T-035: Sofascore is permanently retired (no public API) — never issue runtime calls.
+        if (provider == KickoffProviderId.SOFASCORE_LIVE) {
+            return false
+        }
         var allowed = true
         circuitStates.compute(provider) { _, existing ->
             val current = existing ?: ProviderCircuitState()
@@ -188,15 +213,23 @@ class KickoffSourceMonitor(
                 CircuitState.OPEN -> {
                     if (nowMs >= current.openUntilEpochMs) {
                         allowed = true
-                        current.copy(circuitState = CircuitState.HALF_OPEN)
+                        current.copy(
+                            circuitState = CircuitState.HALF_OPEN,
+                            halfOpenProbeInFlight = true
+                        )
                     } else {
                         allowed = false
                         current
                     }
                 }
                 CircuitState.HALF_OPEN -> {
-                    allowed = true
-                    current
+                    if (!current.halfOpenProbeInFlight) {
+                        allowed = true
+                        current.copy(halfOpenProbeInFlight = true)
+                    } else {
+                        allowed = false
+                        current
+                    }
                 }
             }
         }
@@ -206,6 +239,86 @@ class KickoffSourceMonitor(
     internal fun getCircuitState(provider: KickoffProviderId): CircuitState {
         return circuitStates[provider]?.circuitState ?: CircuitState.CLOSED
     }
+
+    /**
+     * Formats [nowMs] into a deterministic UTC calendar date key (`YYYY-MM-DD`) so daily provider
+     * quota counters align with upstream 00:00 UTC quota resets regardless of device local timezone.
+     */
+    fun currentUtcDateKey(nowMs: Long = System.currentTimeMillis()): String {
+        return formatUtcDateKey(nowMs)
+    }
+
+    /**
+     * Increments and persists the daily request count for [provider] in SharedPreferences
+     * (`setplay_kickoff_sources_v1`), automatically resetting to `1` whenever the persisted UTC
+     * date key rolls over past 00:00 UTC. Survives Android process restarts.
+     */
+    fun recordProviderRequestCount(
+        provider: KickoffProviderId,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int = synchronized(quotaLedgerLock) {
+        val todayUtcKey = currentUtcDateKey(nowMs)
+        val datePrefKey = quotaDatePrefKey(provider)
+        val countPrefKey = quotaCountPrefKey(provider)
+        val persistedDate = prefs.getString(datePrefKey, null)
+        val nextCount = if (persistedDate == todayUtcKey) {
+            prefs.getInt(countPrefKey, 0).coerceAtLeast(0) + 1
+        } else {
+            1
+        }
+        prefs.edit()
+            .putString(datePrefKey, todayUtcKey)
+            .putInt(countPrefKey, nextCount)
+            .apply()
+        nextCount
+    }
+
+    /**
+     * Returns the persisted daily request count for [provider] for the UTC day of [nowMs],
+     * returning `0` immediately if the UTC calendar date has rolled over since the last recorded call.
+     */
+    fun getProviderDailyRequestCount(
+        provider: KickoffProviderId,
+        nowMs: Long = System.currentTimeMillis()
+    ): Int = synchronized(quotaLedgerLock) {
+        val todayUtcKey = currentUtcDateKey(nowMs)
+        val persistedDate = prefs.getString(quotaDatePrefKey(provider), null)
+        if (persistedDate != todayUtcKey) {
+            return@synchronized 0
+        }
+        prefs.getInt(quotaCountPrefKey(provider), 0).coerceAtLeast(0)
+    }
+
+    /**
+     * Returns `true` when [provider] has made strictly fewer than [dailyLimit] recorded requests
+     * during the current UTC day (`00:00`–`23:59` UTC).
+     */
+    fun isWithinDailyQuotaBudget(
+        provider: KickoffProviderId,
+        dailyLimit: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (dailyLimit <= 0) return false
+        return getProviderDailyRequestCount(provider, nowMs) < dailyLimit
+    }
+
+    /**
+     * Builds an immutable [KickoffPipelineDiagnosticsSummary] flagging [isStaticIndexStale]
+     * whenever `staticGeneratedAtMs <= 0L || (nowMs - staticGeneratedAtMs) > 12h`.
+     */
+    fun buildPipelineDiagnosticsSummary(
+        staticGeneratedAtMs: Long,
+        coveredCount: Int,
+        totalCount: Int,
+        isEdgeConfigured: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): KickoffPipelineDiagnosticsSummary = Companion.buildPipelineDiagnosticsSummary(
+        staticGeneratedAtMs = staticGeneratedAtMs,
+        coveredCount = coveredCount,
+        totalCount = totalCount,
+        isEdgeConfigured = isEdgeConfigured,
+        nowMs = nowMs
+    )
 
     private fun resetCircuitBreaker(provider: KickoffProviderId) {
         circuitStates[provider] = ProviderCircuitState()
@@ -225,7 +338,8 @@ class KickoffSourceMonitor(
                 isAccountSuspended -> {
                     current.copy(
                         circuitState = CircuitState.OPEN,
-                        openUntilEpochMs = Long.MAX_VALUE
+                        openUntilEpochMs = Long.MAX_VALUE,
+                        halfOpenProbeInFlight = false
                     )
                 }
                 httpCode == 429 || (remainingQuota != null && remainingQuota <= 0) -> {
@@ -236,7 +350,8 @@ class KickoffSourceMonitor(
                     }
                     current.copy(
                         circuitState = CircuitState.OPEN,
-                        openUntilEpochMs = nowMs + cooldownMs
+                        openUntilEpochMs = nowMs + cooldownMs,
+                        halfOpenProbeInFlight = false
                     )
                 }
                 httpCode in 200..299 -> {
@@ -244,7 +359,8 @@ class KickoffSourceMonitor(
                         consecutiveFailureCount = 0,
                         circuitState = CircuitState.CLOSED,
                         openUntilEpochMs = 0L,
-                        exponentialTripCount = 0
+                        exponentialTripCount = 0,
+                        halfOpenProbeInFlight = false
                     )
                 }
                 httpCode == 401 || httpCode == 403 -> {
@@ -255,7 +371,8 @@ class KickoffSourceMonitor(
                     }
                     current.copy(
                         circuitState = CircuitState.OPEN,
-                        openUntilEpochMs = openUntil
+                        openUntilEpochMs = openUntil,
+                        halfOpenProbeInFlight = false
                     )
                 }
                 httpCode <= 0 || httpCode >= 500 -> {
@@ -273,16 +390,18 @@ class KickoffSourceMonitor(
                             consecutiveFailureCount = nextFailures,
                             circuitState = CircuitState.OPEN,
                             openUntilEpochMs = nowMs + backoffMs,
-                            exponentialTripCount = nextTrip
+                            exponentialTripCount = nextTrip,
+                            halfOpenProbeInFlight = false
                         )
                     } else {
                         current.copy(
                             consecutiveFailureCount = nextFailures,
-                            circuitState = CircuitState.CLOSED
+                            circuitState = CircuitState.CLOSED,
+                            halfOpenProbeInFlight = false
                         )
                     }
                 }
-                else -> current
+                else -> current.copy(halfOpenProbeInFlight = false)
             }
         }
     }
@@ -290,6 +409,9 @@ class KickoffSourceMonitor(
     internal fun loadPersistedStates() {
         var anyHealed = false
         val healedStates = _sourceHealthFlow.value.map { state ->
+            if (state.provider == KickoffProviderId.SOFASCORE_LIVE) {
+                return@map buildRetiredSofascoreState(lastCheckedEpochMs = state.lastCheckedEpochMs)
+            }
             val persistedDetail = prefs.getString("persisted_detail_${state.provider.id}", null)
             val persistedStatusName = prefs.getString("persisted_status_${state.provider.id}", null)
             val persistedStatus = persistedStatusName?.let { name ->
@@ -462,10 +584,14 @@ class KickoffSourceMonitor(
         retryAfterSeconds: Long? = null,
         nowMs: Long = System.currentTimeMillis()
     ) {
-        // Ignore HTTP 400/404 from keyless multi-slug public endpoints (unsupported league/team slugs)
+        // Ignore HTTP 400/404 from keyless multi-slug public endpoints (unsupported league/team slugs),
+        // while releasing any HALF_OPEN in-flight probe so the breaker never stays wedged.
         if ((provider == KickoffProviderId.ESPN_SOCCER || provider == KickoffProviderId.THESPORTSDB) &&
             (httpCode == 400 || httpCode == 404)
         ) {
+            circuitStates.computeIfPresent(provider) { _, current ->
+                if (current.halfOpenProbeInFlight) current.copy(halfOpenProbeInFlight = false) else current
+            }
             return
         }
 
@@ -978,6 +1104,10 @@ class KickoffSourceMonitor(
         provider: KickoffProviderId,
         nowEpochMs: Long
     ): KickoffSourceHealthState {
+        // T-035: Sofascore is retired — never send HTTP probes to api.sofascore.com.
+        if (provider == KickoffProviderId.SOFASCORE_LIVE) {
+            return buildRetiredSofascoreState(lastCheckedEpochMs = nowEpochMs)
+        }
         val customKey = readDecryptedCustomKey(provider)
         val activeKey = resolveActiveApiKey(provider)
         val isCustom = customKey.isNotBlank()
@@ -1009,17 +1139,11 @@ class KickoffSourceMonitor(
             )
         }
 
-        // Keyless public feed probe
+        // Keyless public feed probe (Sofascore excluded — retired)
         val probeRequest = when (provider) {
             KickoffProviderId.ESPN_SOCCER -> Request.Builder()
                 .url("https://site.api.espn.com/apis/site/v2/sports/soccer/eng.1/scoreboard")
                 .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
-                .header("Accept", "application/json")
-                .build()
-            KickoffProviderId.SOFASCORE_LIVE -> Request.Builder()
-                .url("https://api.sofascore.com/api/v1/sport/football/events/live")
-                .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
-                .header("Referer", FootballRepository.SOFASCORE_REFERER)
                 .header("Accept", "application/json")
                 .build()
             KickoffProviderId.THESPORTSDB -> Request.Builder()
@@ -1119,6 +1243,9 @@ class KickoffSourceMonitor(
 
     private fun buildInitialHealthStates(): List<KickoffSourceHealthState> {
         return KickoffProviderId.entries.map { provider ->
+            if (provider == KickoffProviderId.SOFASCORE_LIVE) {
+                return@map buildRetiredSofascoreState(lastCheckedEpochMs = 0L)
+            }
             val customKey = readDecryptedCustomKey(provider)
             val activeKey = resolveActiveApiKey(provider)
             val isConfigured = !provider.requiresApiKey || activeKey.isNotBlank()
@@ -1216,7 +1343,12 @@ class KickoffSourceMonitor(
         const val PREFS_NAME = "setplay_kickoff_sources_v1"
         const val API_FOOTBALL_SUSPENDED_DETAIL =
             "Account suspended by provider — enter your own API-Football key or rely on active fallbacks"
+        const val SOFASCORE_RETIRED_DETAIL =
+            "Retired (provider terms — no public API)"
+        private const val STATIC_INDEX_STALE_THRESHOLD_MS = 12L * 3_600_000L
         private const val KEY_PREFIX = "custom_api_key_"
+        private const val QUOTA_DATE_PREFIX = "quota_utc_date_"
+        private const val QUOTA_COUNT_PREFIX = "quota_utc_count_"
         private const val CIRCUIT_FAILURE_THRESHOLD = 3
         private const val CIRCUIT_BACKOFF_STEP1_MS = 60_000L
         private const val CIRCUIT_BACKOFF_STEP2_MS = 5L * 60_000L
@@ -1226,8 +1358,57 @@ class KickoffSourceMonitor(
 
         internal val activeCustomKeyCache = ConcurrentHashMap<KickoffProviderId, String>()
 
+        fun buildRetiredSofascoreState(lastCheckedEpochMs: Long = 0L): KickoffSourceHealthState =
+            KickoffSourceHealthState(
+                provider = KickoffProviderId.SOFASCORE_LIVE,
+                status = SourceHealthStatus.UNCONFIGURED,
+                statusDetail = SOFASCORE_RETIRED_DETAIL,
+                remainingQuotaLabel = "Retired",
+                isUsingCustomKey = false,
+                maskedKeyPreview = "Disabled",
+                lastCheckedEpochMs = lastCheckedEpochMs,
+                isEnabled = false
+            )
+
+        fun buildPipelineDiagnosticsSummary(
+            staticGeneratedAtMs: Long,
+            coveredCount: Int,
+            totalCount: Int,
+            isEdgeConfigured: Boolean,
+            nowMs: Long = System.currentTimeMillis()
+        ): KickoffPipelineDiagnosticsSummary {
+            val safeTotal = totalCount.coerceAtLeast(0)
+            val safeCovered = if (safeTotal > 0) coveredCount.coerceIn(0, safeTotal) else coveredCount.coerceAtLeast(0)
+            val ageHours = if (staticGeneratedAtMs > 0L) {
+                (nowMs - staticGeneratedAtMs).coerceAtLeast(0L) / 3_600_000L
+            } else {
+                null
+            }
+            val isStale = staticGeneratedAtMs <= 0L || (nowMs - staticGeneratedAtMs) > STATIC_INDEX_STALE_THRESHOLD_MS
+            return KickoffPipelineDiagnosticsSummary(
+                staticIndexAgeHours = ageHours,
+                isStaticIndexStale = isStale,
+                coveredTournamentCount = safeCovered,
+                totalTournamentCount = safeTotal,
+                isEdgeWorkerConfigured = isEdgeConfigured,
+                isDeviceTzDataStale = KickoffTimeEngine.isDeviceTzDataStale()
+            )
+        }
+
         private fun prefKeyForProvider(provider: KickoffProviderId): String =
             "$KEY_PREFIX${provider.id}"
+
+        private fun quotaDatePrefKey(provider: KickoffProviderId): String =
+            "$QUOTA_DATE_PREFIX${provider.id}"
+
+        private fun quotaCountPrefKey(provider: KickoffProviderId): String =
+            "$QUOTA_COUNT_PREFIX${provider.id}"
+
+        fun formatUtcDateKey(nowMs: Long = System.currentTimeMillis()): String {
+            val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+            formatter.timeZone = TimeZone.getTimeZone("UTC")
+            return formatter.format(Date(nowMs))
+        }
 
         fun isCleanedKeyUsable(raw: String): Boolean {
             val trimmed = raw.trim()
@@ -1283,7 +1464,7 @@ class KickoffSourceMonitor(
                 KickoffProviderId.FOOTBALL_DATA_ORG -> "10 req/min sliding window"
                 KickoffProviderId.SPORT_API_AI -> "2,000 req/day"
                 KickoffProviderId.ESPN_SOCCER -> "Unlimited Public Scoreboard"
-                KickoffProviderId.SOFASCORE_LIVE -> "Browser-Header Protected Feed"
+                KickoffProviderId.SOFASCORE_LIVE -> "Retired"
                 KickoffProviderId.THESPORTSDB -> "30 req/min shared limiter"
                 KickoffProviderId.SCORES_365 -> "Public Fallback Scoreboard"
             }

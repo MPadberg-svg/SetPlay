@@ -97,8 +97,20 @@ data class MissingPlayerItem(
     val statusBadge: String       // "OUT" or "DOUBTFUL"
 )
 
+enum class LineupAvailability {
+    OFFICIAL,
+    UNCONFIRMED,
+    UNAVAILABLE
+}
+
+enum class ChannelConfidence {
+    CONFIRMED,
+    INFERRED,
+    USER_PLAYLIST
+}
+
 data class MatchLineupsData(
-    val isConfirmed: Boolean,     // true = "CONFIRMED XI", false = "PROBABLE XI"
+    val isConfirmed: Boolean,     // true = "CONFIRMED XI", false = "UNCONFIRMED" or "UNAVAILABLE"
     val homeFormation: String,    // e.g. "4-3-3"
     val awayFormation: String,    // e.g. "4-2-3-1"
     val homeCoach: String,
@@ -108,11 +120,18 @@ data class MatchLineupsData(
     val homeBench: List<PitchPlayerNode>,
     val awayBench: List<PitchPlayerNode>,
     val missingPlayers: List<MissingPlayerItem>,
-    val homeAvgRating: Double = 7.0,
-    val awayAvgRating: Double = 7.0,
-    val lineupStatusHeadline: String = "Official lineups expected 1 hour before kick-off",
-    val lineupStatusSubtext: String = "Probable Starting XI based on recent club selections. Official team sheets are published 60 minutes prior to kick-off.",
-    val ratingSourceLabel: String = "Sofascore • Season Form Index"
+    val homeAvgRating: Double = 0.0,
+    val awayAvgRating: Double = 0.0,
+    val lineupStatusHeadline: String = "Lineups not published yet",
+    val lineupStatusSubtext: String = "Official starting XIs typically arrive 45-60 minutes before kickoff.",
+    val ratingSourceLabel: String = "",
+    val availability: LineupAvailability = if (isConfirmed) {
+        LineupAvailability.OFFICIAL
+    } else if (homeStartingXI.isNotEmpty() || awayStartingXI.isNotEmpty()) {
+        LineupAvailability.UNCONFIRMED
+    } else {
+        LineupAvailability.UNAVAILABLE
+    }
 )
 
 data class MomentumMinutePoint(
@@ -173,9 +192,10 @@ data class MenaBroadcastChannelInfo(
     val channelName: String,          // Exact MENA channel name e.g. "beIN Sports 1 HD", "Arryadia TNT"
     val providerGroup: String,        // e.g. "beIN Sports MENA", "SNRT / Arryadia (Morocco)"
     val qualityBadge: String,         // "4K UHD", "FHD 1080p", "HD", "TNT"
-    val commentaryInfo: String,       // e.g. "Arabic Commentary • MENA Feed"
-    val satelliteInfo: String,        // e.g. "Es'hailSat 25.5°E / Nilesat 7°W"
-    val isPrimaryBroadcaster: Boolean
+    val commentaryInfo: String,       // Blank when unverified
+    val satelliteInfo: String,        // Blank when unverified
+    val isPrimaryBroadcaster: Boolean,
+    val confidence: ChannelConfidence = ChannelConfidence.INFERRED
 )
 
 data class MatchFullDossier(
@@ -373,65 +393,14 @@ class MatchCenterEnricher(
     )
 
     /**
-     * Queries Sofascore's public JSON API for event lineups, real-time player ratings (`statistics.rating`),
-     * official player headshot IDs (`https://api.sofascore.com/api/v1/player/{id}/image`), official
-     * country TV broadcast channels (`https://api.sofascore.com/api/v1/tv/event/{id}/country-channels`),
-     * attack momentum wave (`https://api.sofascore.com/api/v1/event/{id}/graph`), and
-     * shot map (`https://api.sofascore.com/api/v1/event/{id}/shotmap`).
-     * Gracefully returns null if Cloudflare blocks or the event isn't found.
+     * Retired (T-035): Sofascore runtime HTTP calls are permanently disabled per provider terms
+     * (no public API). Match Center relies on API-Football (when keyed), ESPN summary rosters,
+     * TheSportsDB, and honest empty states without sending spoofed headers to api.sofascore.com.
      */
-    private fun fetchSofascoreEventLineupsAndTv(
+    internal fun fetchSofascoreEventLineupsAndTv(
         match: FootballMatch,
         countryZone: UserCountryZone
     ): SofascoreEventBundle? {
-        val dateParam = runCatching {
-            val cal = java.util.Calendar.getInstance(java.util.TimeZone.getTimeZone("Africa/Casablanca"))
-            cal.add(java.util.Calendar.DAY_OF_YEAR, match.dayTab.dayOffset)
-            java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).apply {
-                timeZone = java.util.TimeZone.getTimeZone("Africa/Casablanca")
-            }.format(cal.time)
-        }.getOrDefault("")
-        if (dateParam.isBlank()) return null
-
-        val scheduleUrl = "https://api.sofascore.com/api/v1/sport/football/scheduled-events/$dateParam"
-        val scheduleJson = fetchJsonWithBrowserHeaders(scheduleUrl) ?: return null
-        val events = scheduleJson.optJSONArray("events") ?: return null
-        for (i in 0 until events.length()) {
-            val ev = events.optJSONObject(i) ?: continue
-            val hName = ev.optJSONObject("homeTeam")?.optString("name", "").orEmpty()
-            val aName = ev.optJSONObject("awayTeam")?.optString("name", "").orEmpty()
-            if (hName.isNotBlank() && aName.isNotBlank() &&
-                FootballRepository.areSameClubNames(hName, match.homeTeamName) &&
-                FootballRepository.areSameClubNames(aName, match.awayTeamName)
-            ) {
-                val eventId = ev.optLong("id", 0L)
-                if (eventId > 0L) {
-                    val lineupsJson = runCatching {
-                        fetchJsonWithBrowserHeaders("https://api.sofascore.com/api/v1/event/$eventId/lineups")
-                    }.getOrNull()
-                    val tvJson = runCatching {
-                        fetchJsonWithBrowserHeaders("https://api.sofascore.com/api/v1/tv/event/$eventId/country-channels")
-                    }.getOrNull()
-                    val graphJson = runCatching {
-                        fetchJsonWithBrowserHeaders("https://api.sofascore.com/api/v1/event/$eventId/graph")
-                    }.getOrNull()
-                    val shotmapJson = runCatching {
-                        fetchJsonWithBrowserHeaders("https://api.sofascore.com/api/v1/event/$eventId/shotmap")
-                    }.getOrNull()
-                    val tvChannels = if (tvJson != null) {
-                        FootballRepository.parseSofascoreCountryChannelsJson(tvJson.toString(), countryZone)
-                    } else {
-                        emptyList()
-                    }
-                    return SofascoreEventBundle(
-                        lineupsJson = lineupsJson,
-                        tvChannels = tvChannels,
-                        graphJson = graphJson,
-                        shotmapJson = shotmapJson
-                    )
-                }
-            }
-        }
         return null
     }
 
@@ -476,9 +445,9 @@ class MatchCenterEnricher(
             val photo = p.optString("strCutout", "").takeIf { it.startsWith("http") }
                 ?: p.optString("strThumb", "").takeIf { it.startsWith("http") }
                 ?: p.optString("strRender", "").takeIf { it.startsWith("http") }
-                ?: resolveCuratedOrCachedPlayerPhoto(pName)
+                ?: resolveCuratedOrCachedPlayerPhoto(pName, scopeKey = cleanTeam)
             if (photo.isNotBlank()) {
-                cachePlayerPhoto(pName, photo)
+                cachePlayerPhoto(pName, photo, scopeKey = cleanTeam)
             }
             parsed.add(
                 RawPlayerEntry(
@@ -546,7 +515,8 @@ class MatchCenterEnricher(
 
     internal fun resolvePlayerPhotoFromSquad(
         playerName: String,
-        squad: List<RawPlayerEntry>
+        squad: List<RawPlayerEntry>,
+        teamScope: String = ""
     ): String {
         if (playerName.isBlank() || squad.isEmpty()) return ""
         val targetNorm = normalizePlayerNameForMatch(playerName)
@@ -560,7 +530,7 @@ class MatchCenterEnricher(
         withPhotos.firstOrNull { entry ->
             normalizePlayerNameForMatch(entry.name) == targetNorm
         }?.let { matched ->
-            cachePlayerPhoto(playerName, matched.photoUrl)
+            cachePlayerPhoto(playerName, matched.photoUrl, scopeKey = teamScope)
             return matched.photoUrl
         }
 
@@ -574,7 +544,7 @@ class MatchCenterEnricher(
             }
             if (initialMatches.size == 1) {
                 val matched = initialMatches.first()
-                cachePlayerPhoto(playerName, matched.photoUrl)
+                cachePlayerPhoto(playerName, matched.photoUrl, scopeKey = teamScope)
                 return matched.photoUrl
             }
         }
@@ -587,7 +557,7 @@ class MatchCenterEnricher(
             }
             if (lastNameMatches.size == 1) {
                 val matched = lastNameMatches.first()
-                cachePlayerPhoto(playerName, matched.photoUrl)
+                cachePlayerPhoto(playerName, matched.photoUrl, scopeKey = teamScope)
                 return matched.photoUrl
             }
         }
@@ -599,7 +569,7 @@ class MatchCenterEnricher(
         }
         if (containmentMatches.size == 1) {
             val matched = containmentMatches.first()
-            cachePlayerPhoto(playerName, matched.photoUrl)
+            cachePlayerPhoto(playerName, matched.photoUrl, scopeKey = teamScope)
             return matched.photoUrl
         }
 
@@ -672,6 +642,7 @@ class MatchCenterEnricher(
         suspend fun resolveNodePhoto(
             node: PitchPlayerNode,
             teamSquad: List<RawPlayerEntry>,
+            teamScope: String,
             fallbackCounter: AtomicInteger,
             maxSearchBudget: Int
         ): PitchPlayerNode {
@@ -681,7 +652,7 @@ class MatchCenterEnricher(
             }
 
             // 2. Match against single-call team squad cutout (`lookup_all_players.php?id={idTeam}` — TheSportsDB)
-            val squadPhoto = resolvePlayerPhotoFromSquad(node.name, teamSquad)
+            val squadPhoto = resolvePlayerPhotoFromSquad(node.name, teamSquad, teamScope = teamScope)
             if (squadPhoto.isNotBlank()) {
                 return node.copy(photoUrl = squadPhoto)
             }
@@ -691,8 +662,8 @@ class MatchCenterEnricher(
                 return node
             }
 
-            // 4. Check cached reliable non-Sofascore player photo
-            val cached = resolveCuratedOrCachedPlayerPhoto(node.name)
+            // 4. Check team-scoped cached reliable non-Sofascore player photo
+            val cached = resolveCuratedOrCachedPlayerPhoto(node.name, scopeKey = teamScope)
             if (cached.isNotBlank() && !cached.contains("api.sofascore.com", ignoreCase = true)) {
                 return node.copy(photoUrl = cached)
             }
@@ -703,32 +674,35 @@ class MatchCenterEnricher(
                     sportsDbPhotoFetcher(node.name)
                 }
                 if (fetched.isNotBlank()) {
+                    cachePlayerPhoto(node.name, fetched, scopeKey = teamScope)
                     return node.copy(photoUrl = fetched)
                 }
             }
 
-            // 6. Last resort: Sofascore cutout URL (often 403-blocked) only if nothing higher-priority resolved
-            val finalUrl = node.photoUrl
-                .ifBlank { cached }
-                .ifBlank { resolveSofascoreFallbackPlayerPhoto(node.name) }
+            // 6. Keep only explicitly provided node photoUrl or scoped cache (never guess by substring)
+            val finalUrl = node.photoUrl.ifBlank { cached }
             return if (finalUrl.isNotBlank()) node.copy(photoUrl = finalUrl) else node
         }
 
         // Prioritize Starting XI completely BEFORE bench players so starters never starve for rate-limit permits
         val homeStartersDeferred = lineups.homeStartingXI.map { node ->
-            async { resolveNodePhoto(node, tsdbHomeSquad, homeStarterCalls, starterPhotoSearchBudget) }
+            val scope = node.playerId.substringBeforeLast("_", missingDelimiterValue = "home")
+            async { resolveNodePhoto(node, tsdbHomeSquad, scope, homeStarterCalls, starterPhotoSearchBudget) }
         }
         val awayStartersDeferred = lineups.awayStartingXI.map { node ->
-            async { resolveNodePhoto(node, tsdbAwaySquad, awayStarterCalls, starterPhotoSearchBudget) }
+            val scope = node.playerId.substringBeforeLast("_", missingDelimiterValue = "away")
+            async { resolveNodePhoto(node, tsdbAwaySquad, scope, awayStarterCalls, starterPhotoSearchBudget) }
         }
         val enrichedHomeStarters = homeStartersDeferred.map { it.await() }
         val enrichedAwayStarters = awayStartersDeferred.map { it.await() }
 
         val homeBenchDeferred = lineups.homeBench.map { node ->
-            async { resolveNodePhoto(node, tsdbHomeSquad, homeBenchCalls, benchPhotoSearchBudget) }
+            val scope = node.playerId.substringBeforeLast("_", missingDelimiterValue = "home")
+            async { resolveNodePhoto(node, tsdbHomeSquad, scope, homeBenchCalls, benchPhotoSearchBudget) }
         }
         val awayBenchDeferred = lineups.awayBench.map { node ->
-            async { resolveNodePhoto(node, tsdbAwaySquad, awayBenchCalls, benchPhotoSearchBudget) }
+            val scope = node.playerId.substringBeforeLast("_", missingDelimiterValue = "away")
+            async { resolveNodePhoto(node, tsdbAwaySquad, scope, awayBenchCalls, benchPhotoSearchBudget) }
         }
         val enrichedHomeBench = homeBenchDeferred.map { it.await() }
         val enrichedAwayBench = awayBenchDeferred.map { it.await() }
@@ -741,10 +715,11 @@ class MatchCenterEnricher(
         )
     }
 
-    internal fun fetchPlayerPhotoFromSportsDb(playerName: String): String {
+    internal fun fetchPlayerPhotoFromSportsDb(playerName: String, scopeKey: String = ""): String {
         val cleanKey = normalizePlayerNameForMatch(playerName)
         if (cleanKey.isBlank() || cleanKey.startsWith("player ") || cleanKey.contains("#")) return ""
-        playerPhotoCache[cleanKey]?.takeIf { it.isNotBlank() }?.let { return it }
+        val cached = resolveCuratedOrCachedPlayerPhoto(playerName, scopeKey = scopeKey)
+        if (cached.isNotBlank()) return cached
 
         val encoded = java.net.URLEncoder.encode(playerName.trim(), "UTF-8")
         val json = runCatching {
@@ -762,7 +737,7 @@ class MatchCenterEnricher(
                     ?: p.optString("strRender", "").takeIf { it.startsWith("http") }
                     ?: ""
                 if (photo.isNotBlank()) {
-                    cachePlayerPhoto(playerName, photo)
+                    cachePlayerPhoto(playerName, photo, scopeKey = scopeKey)
                     return photo
                 }
             }
@@ -772,11 +747,13 @@ class MatchCenterEnricher(
     }
 
     private fun fetchJsonWithBrowserHeaders(urlStr: String): JSONObject? {
+        if (urlStr.contains("sofascore.com", ignoreCase = true)) {
+            return null
+        }
         val url = urlStr.toHttpUrlOrNull() ?: return null
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
-            .header("Referer", FootballRepository.SOFASCORE_REFERER)
             .header("Accept", "application/json")
             .build()
         httpClient.newCall(req).execute().use { resp ->
@@ -1161,7 +1138,10 @@ class MatchCenterEnricher(
         val gridCoord: String = ""
     )
 
-    internal fun parseSofascoreSideEntries(sideObj: JSONObject?): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
+    internal fun parseSofascoreSideEntries(
+        sideObj: JSONObject?,
+        teamScope: String = ""
+    ): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
         val starters = mutableListOf<RawPlayerEntry>()
         val bench = mutableListOf<RawPlayerEntry>()
         val playersArr = sideObj?.optJSONArray("players") ?: return starters to bench
@@ -1191,13 +1171,14 @@ class MatchCenterEnricher(
             val duelsWon = statsObj?.optInt("duelWon", 0)?.coerceAtLeast(0) ?: 0
             val saves = statsObj?.optInt("saves", 0)?.coerceAtLeast(0) ?: 0
 
+            val cacheScope = if (playerId > 0L) "sofa:$playerId" else teamScope
             val sofascoreImg = buildSofascorePlayerPhotoUrl(playerId)
             val scores365Img = build365ScoresAthletePhotoUrl(athlete365Id)
             val resolvedPhoto = sofascoreImg
                 .ifBlank { scores365Img }
-                .ifBlank { resolveCuratedOrCachedPlayerPhoto(pName) }
+                .ifBlank { resolveCuratedOrCachedPlayerPhoto(pName, scopeKey = cacheScope) }
             if (resolvedPhoto.isNotBlank()) {
-                playerPhotoCache[pName.lowercase(Locale.ROOT)] = resolvedPhoto
+                cachePlayerPhoto(pName, resolvedPhoto, scopeKey = cacheScope)
             }
             val entry = RawPlayerEntry(
                 name = pName,
@@ -1236,6 +1217,7 @@ class MatchCenterEnricher(
         val starters = mutableListOf<RawPlayerEntry>()
         val bench = mutableListOf<RawPlayerEntry>()
         val rosterArr = rosterObj?.optJSONArray("roster") ?: return starters to bench
+        val teamScope = teamName.trim().lowercase(Locale.ROOT)
 
         for (i in 0 until rosterArr.length()) {
             val item = rosterArr.optJSONObject(i) ?: continue
@@ -1257,7 +1239,7 @@ class MatchCenterEnricher(
                 ?.optString("href", "")
                 ?.takeIf { it.startsWith("http") }
                 .orEmpty()
-            val resolvedPhoto = resolveCuratedOrCachedPlayerPhoto(pName).ifBlank { espnHeadshot }
+            val resolvedPhoto = resolveCuratedOrCachedPlayerPhoto(pName, scopeKey = teamScope).ifBlank { espnHeadshot }
 
             var goals = 0
             var assists = 0
@@ -1366,7 +1348,7 @@ class MatchCenterEnricher(
         }
     }
 
-    private fun buildLineupsForMatch(
+    internal fun buildLineupsForMatch(
         match: FootballMatch,
         apiFootballFixtureJson: JSONObject? = null,
         tsdbLineupJson: JSONObject?,
@@ -1379,8 +1361,8 @@ class MatchCenterEnricher(
         awayGoals: Int,
         isPlayedOrLive: Boolean = match.status != MatchStatus.UPCOMING
     ): MatchLineupsData {
-        val homeProfile = getClubSquadTemplate(match.homeTeamName, isHome = true, seed = seed)
-        val awayProfile = getClubSquadTemplate(match.awayTeamName, isHome = false, seed = seed + 17)
+        val homeScope = match.homeTeamName.trim().lowercase(Locale.ROOT)
+        val awayScope = match.awayTeamName.trim().lowercase(Locale.ROOT)
 
         // 0a. Check if 1-call API-Football v3 fixture JSON returned official `lineups` + `media.api-sports.io` player headshots
         val apiFootballLineups = parseApiFootballLineups(
@@ -1388,8 +1370,6 @@ class MatchCenterEnricher(
             apiFootballFixtureJson = apiFootballFixtureJson,
             tsdbHomeSquad = tsdbHomeSquad,
             tsdbAwaySquad = tsdbAwaySquad,
-            homeProfile = homeProfile,
-            awayProfile = awayProfile,
             homeGoals = homeGoals,
             awayGoals = awayGoals,
             seed = seed,
@@ -1399,17 +1379,19 @@ class MatchCenterEnricher(
             return apiFootballLineups
         }
 
-        // 0b. Check if Sofascore API returned lineups and real-time player ratings
+        // 0b. Check if Sofascore API returned matchday lineups and real-time player ratings
         if (sofascoreLineupsJson != null) {
-            val sofaConfirmed = sofascoreLineupsJson.optBoolean("confirmed", isPlayedOrLive)
+            val sofaConfirmed = sofascoreLineupsJson.optBoolean("confirmed", false)
             val homeSideObj = sofascoreLineupsJson.optJSONObject("home")
             val awaySideObj = sofascoreLineupsJson.optJSONObject("away")
-            val (sofaHomeStarters, sofaHomeBench) = parseSofascoreSideEntries(homeSideObj)
-            val (sofaAwayStarters, sofaAwayBench) = parseSofascoreSideEntries(awaySideObj)
+            val (sofaHomeStarters, sofaHomeBench) = parseSofascoreSideEntries(homeSideObj, teamScope = homeScope)
+            val (sofaAwayStarters, sofaAwayBench) = parseSofascoreSideEntries(awaySideObj, teamScope = awayScope)
 
             if (sofaHomeStarters.size >= 11 && sofaAwayStarters.size >= 11) {
-                val homeFormation = homeSideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: homeProfile.formation
-                val awayFormation = awaySideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: awayProfile.formation
+                val homeFormation = homeSideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+                val awayFormation = awaySideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+                val homeCoach = homeSideObj?.optJSONObject("manager")?.optString("name", "").orEmpty().trim()
+                val awayCoach = awaySideObj?.optJSONObject("manager")?.optString("name", "").orEmpty().trim()
                 val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "home_${match.matchId}",
                     formation = homeFormation,
@@ -1433,25 +1415,26 @@ class MatchCenterEnricher(
                     rawAwayStarting,
                     isPlayedOrLive = isPlayedOrLive
                 )
+                val hasRealRatings = (homeStarting + awayStarting).any { it.rating > 0.0 }
                 val (headline, subtext, ratingSource) = buildLineupStatusMetadata(
                     match = match,
-                    isConfirmed = sofaConfirmed || isPlayedOrLive,
-                    hasSofascoreRatings = true,
+                    isConfirmed = sofaConfirmed,
+                    hasSofascoreRatings = hasRealRatings,
                     isPlayedOrLive = isPlayedOrLive
                 )
                 return MatchLineupsData(
-                    isConfirmed = sofaConfirmed || isPlayedOrLive,
+                    isConfirmed = sofaConfirmed,
+                    availability = if (sofaConfirmed) LineupAvailability.OFFICIAL else LineupAvailability.UNCONFIRMED,
                     homeFormation = homeFormation,
                     awayFormation = awayFormation,
-                    homeCoach = homeProfile.coachName,
-                    awayCoach = awayProfile.coachName,
+                    homeCoach = homeCoach,
+                    awayCoach = awayCoach,
                     homeStartingXI = homeStarting,
                     awayStartingXI = awayStarting,
                     homeBench = sofaHomeBench.take(9).mapIndexed { idx, entry ->
                         val benchPhoto = entry.photoUrl
-                            .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad) }
-                            .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                            .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                            .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad, teamScope = homeScope) }
+                            .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = homeScope) }
                         PitchPlayerNode(
                             playerId = "h_sub_$idx",
                             name = entry.name,
@@ -1461,7 +1444,7 @@ class MatchCenterEnricher(
                             rowIndex = 5,
                             colIndex = idx,
                             colCountInRow = sofaHomeBench.size.coerceAtMost(9),
-                            rating = entry.sofascoreRating ?: if (isPlayedOrLive) 6.7 else 0.0,
+                            rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                             goals = if (isPlayedOrLive) entry.goals else 0,
                             assists = if (isPlayedOrLive) entry.assists else 0,
                             photoUrl = benchPhoto,
@@ -1479,9 +1462,8 @@ class MatchCenterEnricher(
                     },
                     awayBench = sofaAwayBench.take(9).mapIndexed { idx, entry ->
                         val benchPhoto = entry.photoUrl
-                            .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad) }
-                            .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                            .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                            .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad, teamScope = awayScope) }
+                            .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = awayScope) }
                         PitchPlayerNode(
                             playerId = "a_sub_$idx",
                             name = entry.name,
@@ -1491,7 +1473,7 @@ class MatchCenterEnricher(
                             rowIndex = 5,
                             colIndex = idx,
                             colCountInRow = sofaAwayBench.size.coerceAtMost(9),
-                            rating = entry.sofascoreRating ?: if (isPlayedOrLive) 6.7 else 0.0,
+                            rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                             goals = if (isPlayedOrLive) entry.goals else 0,
                             assists = if (isPlayedOrLive) entry.assists else 0,
                             photoUrl = benchPhoto,
@@ -1512,7 +1494,7 @@ class MatchCenterEnricher(
                     awayAvgRating = awayAvg,
                     lineupStatusHeadline = headline,
                     lineupStatusSubtext = subtext,
-                    ratingSourceLabel = ratingSource
+                    ratingSourceLabel = if (hasRealRatings) ratingSource else ""
                 )
             }
         }
@@ -1530,18 +1512,18 @@ class MatchCenterEnricher(
 
             val (espnHomeStarters, espnHomeBench) = parseEspnRosterEntries(
                 rosterObj = homeRosterObj,
-                defaultGoalkeeper = homeProfile.startingXI.firstOrNull(),
+                defaultGoalkeeper = null,
                 teamName = match.homeTeamName
             )
             val (espnAwayStarters, espnAwayBench) = parseEspnRosterEntries(
                 rosterObj = awayRosterObj,
-                defaultGoalkeeper = awayProfile.startingXI.firstOrNull(),
+                defaultGoalkeeper = null,
                 teamName = match.awayTeamName
             )
 
             if (espnHomeStarters.size >= 11 && espnAwayStarters.size >= 11) {
-                val homeFormation = homeRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: homeProfile.formation
-                val awayFormation = awayRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: awayProfile.formation
+                val homeFormation = homeRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+                val awayFormation = awayRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
 
                 val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "home_${match.matchId}",
@@ -1568,10 +1550,9 @@ class MatchCenterEnricher(
                 )
 
                 val homeBenchNodes = espnHomeBench.take(9).mapIndexed { idx, entry ->
-                    val benchPhoto = resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad)
+                    val benchPhoto = resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad, teamScope = homeScope)
                         .ifBlank { entry.photoUrl }
-                        .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                        .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                        .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = homeScope) }
                     PitchPlayerNode(
                         playerId = "h_sub_$idx",
                         name = entry.name,
@@ -1581,7 +1562,7 @@ class MatchCenterEnricher(
                         rowIndex = 5,
                         colIndex = idx,
                         colCountInRow = espnHomeBench.size.coerceAtMost(9),
-                        rating = if (!isPlayedOrLive) 0.0 else if (entry.goals > 0) 7.6 else if (entry.subbedOnMin != null) 6.9 else 6.6,
+                        rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                         goals = if (isPlayedOrLive) entry.goals else 0,
                         assists = if (isPlayedOrLive) entry.assists else 0,
                         hasYellowCard = isPlayedOrLive && entry.yellowCard,
@@ -1591,10 +1572,9 @@ class MatchCenterEnricher(
                     )
                 }
                 val awayBenchNodes = espnAwayBench.take(9).mapIndexed { idx, entry ->
-                    val benchPhoto = resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad)
+                    val benchPhoto = resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad, teamScope = awayScope)
                         .ifBlank { entry.photoUrl }
-                        .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                        .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                        .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = awayScope) }
                     PitchPlayerNode(
                         playerId = "a_sub_$idx",
                         name = entry.name,
@@ -1604,7 +1584,7 @@ class MatchCenterEnricher(
                         rowIndex = 5,
                         colIndex = idx,
                         colCountInRow = espnAwayBench.size.coerceAtMost(9),
-                        rating = if (!isPlayedOrLive) 0.0 else if (entry.goals > 0) 7.6 else if (entry.subbedOnMin != null) 6.9 else 6.6,
+                        rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                         goals = if (isPlayedOrLive) entry.goals else 0,
                         assists = if (isPlayedOrLive) entry.assists else 0,
                         hasYellowCard = isPlayedOrLive && entry.yellowCard,
@@ -1614,7 +1594,7 @@ class MatchCenterEnricher(
                     )
                 }
 
-                val (headline, subtext, ratingSource) = buildLineupStatusMetadata(
+                val (headline, subtext, _) = buildLineupStatusMetadata(
                     match = match,
                     isConfirmed = true,
                     hasSofascoreRatings = false,
@@ -1623,168 +1603,86 @@ class MatchCenterEnricher(
 
                 return MatchLineupsData(
                     isConfirmed = true,
+                    availability = LineupAvailability.OFFICIAL,
                     homeFormation = homeFormation,
                     awayFormation = awayFormation,
-                    homeCoach = homeProfile.coachName,
-                    awayCoach = awayProfile.coachName,
+                    homeCoach = "",
+                    awayCoach = "",
                     homeStartingXI = homeStarting,
                     awayStartingXI = awayStarting,
-                    homeBench = homeBenchNodes.ifEmpty {
-                        homeProfile.bench.mapIndexed { idx, (name, num, pos) ->
-                            val photo = resolvePlayerPhotoFromSquad(name, tsdbHomeSquad)
-                                .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                                .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                            PitchPlayerNode(
-                                playerId = "h_sub_$idx",
-                                name = name,
-                                shortName = extractShortPlayerName(name),
-                                jerseyNumber = num,
-                                positionCode = pos,
-                                rowIndex = 5,
-                                colIndex = idx,
-                                colCountInRow = homeProfile.bench.size,
-                                rating = if (isPlayedOrLive) 6.5 else 0.0,
-                                photoUrl = photo
-                            )
-                        }
-                    },
-                    awayBench = awayBenchNodes.ifEmpty {
-                        awayProfile.bench.mapIndexed { idx, (name, num, pos) ->
-                            val photo = resolvePlayerPhotoFromSquad(name, tsdbAwaySquad)
-                                .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                                .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                            PitchPlayerNode(
-                                playerId = "a_sub_$idx",
-                                name = name,
-                                shortName = extractShortPlayerName(name),
-                                jerseyNumber = num,
-                                positionCode = pos,
-                                rowIndex = 5,
-                                colIndex = idx,
-                                colCountInRow = awayProfile.bench.size,
-                                rating = if (isPlayedOrLive) 6.5 else 0.0,
-                                photoUrl = photo
-                            )
-                        }
-                    },
+                    homeBench = homeBenchNodes,
+                    awayBench = awayBenchNodes,
                     missingPlayers = emptyList(),
                     homeAvgRating = homeAvg,
                     awayAvgRating = awayAvg,
                     lineupStatusHeadline = headline,
                     lineupStatusSubtext = subtext,
-                    ratingSourceLabel = ratingSource
+                    ratingSourceLabel = ""
                 )
             }
         }
 
-        // 2. Check if TheSportsDB returned custom player names + cutouts in `lineup` array
+        // 2. Check if TheSportsDB returned an actual event matchday lineup in `lineup` array
         val tsdbHomeEntries = mutableListOf<RawPlayerEntry>()
         val tsdbAwayEntries = mutableListOf<RawPlayerEntry>()
+        val tsdbHomeBenchEntries = mutableListOf<RawPlayerEntry>()
+        val tsdbAwayBenchEntries = mutableListOf<RawPlayerEntry>()
         val lineupArr = tsdbLineupJson?.optJSONArray("lineup")
         if (lineupArr != null && lineupArr.length() >= 11) {
             for (i in 0 until lineupArr.length()) {
                 val obj = lineupArr.optJSONObject(i) ?: continue
                 val pName = obj.optString("strPlayer", "").trim()
+                if (pName.isBlank()) continue
                 val squadNum = obj.optString("intSquadNumber", "0").toIntOrNull() ?: (i + 1)
                 val isSub = obj.optString("strSubstitute", "No").equals("Yes", ignoreCase = true)
                 val teamName = obj.optString("strTeam", "")
                 val pos = obj.optString("strPosition", "M")
+                val isHomeMatch = FootballRepository.areSameClubNames(teamName, match.homeTeamName) ||
+                    teamName.contains(match.homeTeamName.take(4), ignoreCase = true)
+                val isAwayMatch = FootballRepository.areSameClubNames(teamName, match.awayTeamName) ||
+                    teamName.contains(match.awayTeamName.take(4), ignoreCase = true)
+                val scope = if (isHomeMatch) homeScope else awayScope
                 val cutout = obj.optString("strCutout", "").takeIf { it.startsWith("http") }
                     ?: obj.optString("strThumb", "").takeIf { it.startsWith("http") }
                     ?: obj.optString("strRender", "").takeIf { it.startsWith("http") }
-                    ?: resolveCuratedOrCachedPlayerPhoto(pName)
-                if (!isSub && pName.isNotBlank()) {
-                    val entry = RawPlayerEntry(name = pName, jersey = squadNum, positionAbbr = pos, photoUrl = cutout)
-                    if (FootballRepository.areSameClubNames(teamName, match.homeTeamName) ||
-                        teamName.contains(match.homeTeamName.take(4), ignoreCase = true)
-                    ) {
-                        tsdbHomeEntries.add(entry)
-                    } else if (FootballRepository.areSameClubNames(teamName, match.awayTeamName) ||
-                        teamName.contains(match.awayTeamName.take(4), ignoreCase = true)
-                    ) {
-                        tsdbAwayEntries.add(entry)
-                    }
+                    ?: resolveCuratedOrCachedPlayerPhoto(pName, scopeKey = scope)
+                val entry = RawPlayerEntry(name = pName, jersey = squadNum, positionAbbr = pos, photoUrl = cutout)
+                if (isHomeMatch) {
+                    if (isSub) tsdbHomeBenchEntries.add(entry) else tsdbHomeEntries.add(entry)
+                } else if (isAwayMatch) {
+                    if (isSub) tsdbAwayBenchEntries.add(entry) else tsdbAwayEntries.add(entry)
                 }
             }
         }
 
-        val (squadHomeStarters, squadHomeBench) = selectStartingElevenAndBenchFromSquad(tsdbHomeSquad)
-        val (squadAwayStarters, squadAwayBench) = selectStartingElevenAndBenchFromSquad(tsdbAwaySquad)
-
-        val homeEntries = when {
-            tsdbHomeEntries.size >= 11 -> tsdbHomeEntries.take(11)
-            squadHomeStarters.size >= 11 -> squadHomeStarters.take(11)
-            else -> homeProfile.startingXI.mapIndexed { idx, (name, num) ->
-                val photo = resolvePlayerPhotoFromSquad(name, tsdbHomeSquad)
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                RawPlayerEntry(
-                    name = name,
-                    jersey = num,
-                    positionAbbr = if (idx == 0) "GK" else "P",
-                    photoUrl = photo,
-                    isCaptain = idx == 6
-                )
-            }
-        }
-
-        val awayEntries = when {
-            tsdbAwayEntries.size >= 11 -> tsdbAwayEntries.take(11)
-            squadAwayStarters.size >= 11 -> squadAwayStarters.take(11)
-            else -> awayProfile.startingXI.mapIndexed { idx, (name, num) ->
-                val photo = resolvePlayerPhotoFromSquad(name, tsdbAwaySquad)
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                RawPlayerEntry(
-                    name = name,
-                    jersey = num,
-                    positionAbbr = if (idx == 0) "GK" else "P",
-                    photoUrl = photo,
-                    isCaptain = idx == 6
-                )
-            }
-        }
-
-        val rawHomeStarting = if (homeEntries.isEmpty()) {
-            emptyList()
-        } else {
-            mapFormationToPitchNodesFromEntries(
+        if (tsdbHomeEntries.size >= 11 && tsdbAwayEntries.size >= 11) {
+            val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                 teamKey = "home_${match.matchId}",
-                formation = homeProfile.formation,
-                entries = homeEntries,
+                formation = "4-3-3",
+                entries = tsdbHomeEntries.take(11),
                 teamSquad = tsdbHomeSquad,
                 goalsScored = homeGoals,
                 seed = seed,
                 isPlayedOrLive = isPlayedOrLive
             )
-        }
-
-        val rawAwayStarting = if (awayEntries.isEmpty()) {
-            emptyList()
-        } else {
-            mapFormationToPitchNodesFromEntries(
+            val rawAwayStarting = mapFormationToPitchNodesFromEntries(
                 teamKey = "away_${match.matchId}",
-                formation = awayProfile.formation,
-                entries = awayEntries,
+                formation = "4-3-3",
+                entries = tsdbAwayEntries.take(11),
                 teamSquad = tsdbAwaySquad,
                 goalsScored = awayGoals,
                 seed = seed + 31,
                 isPlayedOrLive = isPlayedOrLive
             )
-        }
-
-        val (homeStarting, awayStarting, homeAvg, awayAvg) = finalizeMvpAndTeamRatings(
-            rawHomeStarting,
-            rawAwayStarting,
-            isPlayedOrLive = isPlayedOrLive
-        )
-
-        val homeBench = if (squadHomeBench.isNotEmpty()) {
-            squadHomeBench.mapIndexed { idx, entry ->
+            val (homeStarting, awayStarting, homeAvg, awayAvg) = finalizeMvpAndTeamRatings(
+                rawHomeStarting,
+                rawAwayStarting,
+                isPlayedOrLive = isPlayedOrLive
+            )
+            val homeBench = tsdbHomeBenchEntries.take(9).mapIndexed { idx, entry ->
                 val photo = entry.photoUrl
-                    .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad) }
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                    .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbHomeSquad, teamScope = homeScope) }
+                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = homeScope) }
                 PitchPlayerNode(
                     playerId = "h_sub_$idx",
                     name = entry.name,
@@ -1793,39 +1691,16 @@ class MatchCenterEnricher(
                     positionCode = entry.positionAbbr,
                     rowIndex = 5,
                     colIndex = idx,
-                    colCountInRow = squadHomeBench.size,
-                    rating = if (isPlayedOrLive) 6.6 else 0.0,
-                    subbedOnMinute = if (isPlayedOrLive) entry.subbedOnMin else null,
-                    photoUrl = photo
-                )
-            }
-        } else {
-            homeProfile.bench.mapIndexed { idx, (name, num, pos) ->
-                val photo = resolvePlayerPhotoFromSquad(name, tsdbHomeSquad)
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                PitchPlayerNode(
-                    playerId = "h_sub_$idx",
-                    name = name,
-                    shortName = extractShortPlayerName(name),
-                    jerseyNumber = num,
-                    positionCode = pos,
-                    rowIndex = 5,
-                    colIndex = idx,
-                    colCountInRow = homeProfile.bench.size,
-                    rating = if (isPlayedOrLive) 6.6 else 0.0,
+                    colCountInRow = tsdbHomeBenchEntries.size.coerceAtMost(9),
+                    rating = 0.0,
                     subbedOnMinute = null,
                     photoUrl = photo
                 )
             }
-        }
-
-        val awayBench = if (squadAwayBench.isNotEmpty()) {
-            squadAwayBench.mapIndexed { idx, entry ->
+            val awayBench = tsdbAwayBenchEntries.take(9).mapIndexed { idx, entry ->
                 val photo = entry.photoUrl
-                    .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad) }
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
+                    .ifBlank { resolvePlayerPhotoFromSquad(entry.name, tsdbAwaySquad, teamScope = awayScope) }
+                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = awayScope) }
                 PitchPlayerNode(
                     playerId = "a_sub_$idx",
                     name = entry.name,
@@ -1834,59 +1709,56 @@ class MatchCenterEnricher(
                     positionCode = entry.positionAbbr,
                     rowIndex = 5,
                     colIndex = idx,
-                    colCountInRow = squadAwayBench.size,
-                    rating = if (isPlayedOrLive) 6.6 else 0.0,
-                    subbedOnMinute = if (isPlayedOrLive) entry.subbedOnMin else null,
-                    photoUrl = photo
-                )
-            }
-        } else {
-            awayProfile.bench.mapIndexed { idx, (name, num, pos) ->
-                val photo = resolvePlayerPhotoFromSquad(name, tsdbAwaySquad)
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(name) }
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(name) }
-                PitchPlayerNode(
-                    playerId = "a_sub_$idx",
-                    name = name,
-                    shortName = extractShortPlayerName(name),
-                    jerseyNumber = num,
-                    positionCode = pos,
-                    rowIndex = 5,
-                    colIndex = idx,
-                    colCountInRow = awayProfile.bench.size,
-                    rating = if (isPlayedOrLive) 6.6 else 0.0,
+                    colCountInRow = tsdbAwayBenchEntries.size.coerceAtMost(9),
+                    rating = 0.0,
                     subbedOnMinute = null,
                     photoUrl = photo
                 )
             }
+            val (headline, subtext, _) = buildLineupStatusMetadata(
+                match = match,
+                isConfirmed = true,
+                hasSofascoreRatings = false,
+                isPlayedOrLive = isPlayedOrLive
+            )
+            return MatchLineupsData(
+                isConfirmed = true,
+                availability = LineupAvailability.OFFICIAL,
+                homeFormation = "4-3-3",
+                awayFormation = "4-3-3",
+                homeCoach = "",
+                awayCoach = "",
+                homeStartingXI = homeStarting,
+                awayStartingXI = awayStarting,
+                homeBench = homeBench,
+                awayBench = awayBench,
+                missingPlayers = emptyList(),
+                homeAvgRating = homeAvg,
+                awayAvgRating = awayAvg,
+                lineupStatusHeadline = headline,
+                lineupStatusSubtext = subtext,
+                ratingSourceLabel = ""
+            )
         }
 
-        val missing = emptyList<MissingPlayerItem>()
-
-        val isConfirmed = tsdbHomeEntries.size >= 11 || isPlayedOrLive
-        val (headline, subtext, ratingSource) = buildLineupStatusMetadata(
-            match = match,
-            isConfirmed = isConfirmed,
-            hasSofascoreRatings = false,
-            isPlayedOrLive = isPlayedOrLive
-        )
-
+        // Honest empty state: NEVER fabricate club squad templates or claim confirmed lineups without upstream data
         return MatchLineupsData(
-            isConfirmed = isConfirmed,
-            homeFormation = homeProfile.formation,
-            awayFormation = awayProfile.formation,
-            homeCoach = homeProfile.coachName,
-            awayCoach = awayProfile.coachName,
-            homeStartingXI = homeStarting,
-            awayStartingXI = awayStarting,
-            homeBench = homeBench,
-            awayBench = awayBench,
-            missingPlayers = missing,
-            homeAvgRating = homeAvg,
-            awayAvgRating = awayAvg,
-            lineupStatusHeadline = headline,
-            lineupStatusSubtext = subtext,
-            ratingSourceLabel = ratingSource
+            isConfirmed = false,
+            availability = LineupAvailability.UNAVAILABLE,
+            homeFormation = "",
+            awayFormation = "",
+            homeCoach = "",
+            awayCoach = "",
+            homeStartingXI = emptyList(),
+            awayStartingXI = emptyList(),
+            homeBench = emptyList(),
+            awayBench = emptyList(),
+            missingPlayers = emptyList(),
+            homeAvgRating = 0.0,
+            awayAvgRating = 0.0,
+            lineupStatusHeadline = "Lineups not published yet",
+            lineupStatusSubtext = "Official starting XIs typically arrive 45-60 minutes before kickoff.",
+            ratingSourceLabel = ""
         )
     }
 
@@ -1903,19 +1775,18 @@ class MatchCenterEnricher(
         isPlayedOrLive: Boolean = true
     ): FinalizedLineupRatings {
         val allNodes = homeXI + awayXI
-        val mvpPlayerId = if (isPlayedOrLive) {
-            allNodes.maxByOrNull { it.rating + (it.goals * 0.25) + (it.assists * 0.1) }?.playerId
+        val ratedNodes = allNodes.filter { it.rating > 0.0 }
+        val mvpPlayerId = if (isPlayedOrLive && ratedNodes.isNotEmpty()) {
+            ratedNodes.maxByOrNull { it.rating + (it.goals * 0.25) + (it.assists * 0.1) }?.playerId
         } else null
-        val updatedHome = homeXI.mapIndexed { idx, node ->
+        val updatedHome = homeXI.map { node ->
             node.copy(
-                isMvp = isPlayedOrLive && node.playerId == mvpPlayerId,
-                isCaptain = node.isCaptain || (idx == 6 && homeXI.none { it.isCaptain })
+                isMvp = isPlayedOrLive && mvpPlayerId != null && node.playerId == mvpPlayerId
             )
         }
-        val updatedAway = awayXI.mapIndexed { idx, node ->
+        val updatedAway = awayXI.map { node ->
             node.copy(
-                isMvp = isPlayedOrLive && node.playerId == mvpPlayerId,
-                isCaptain = node.isCaptain || (idx == 6 && awayXI.none { it.isCaptain })
+                isMvp = isPlayedOrLive && mvpPlayerId != null && node.playerId == mvpPlayerId
             )
         }
         val ratedHome = updatedHome.filter { it.rating > 0.0 }
@@ -2534,26 +2405,25 @@ class MatchCenterEnricher(
             val subbedOffMin = if (isPlayedOrLive) entry.subbedOffMin else null
 
             val clampedRating = when {
-                entry.sofascoreRating != null -> entry.sofascoreRating.coerceIn(6.0, 9.8)
-                isPlayedOrLive -> (6.8 + ((seed + slotIdx * 7) % 12) * 0.1 + (playerGoals * 0.8) + (playerAssists * 0.4)).coerceIn(6.3, 9.6)
+                entry.sofascoreRating != null && entry.sofascoreRating > 0.0 ->
+                    entry.sofascoreRating.coerceIn(1.0, 10.0)
                 else -> 0.0
             }
 
-            // Strict Cutout Priority:
-            // 1. media.api-sports.io -> 2. thesportsdb.com squad cutout -> 3. a.espncdn.com / imagecache.365scores.com -> 4. cached non-sofascore -> 5. api.sofascore.com (last resort)
+            // Strict Cutout Priority (scoped per teamKey, never substring-guessed):
+            // 1. media.api-sports.io -> 2. thesportsdb.com squad cutout -> 3. a.espncdn.com / imagecache.365scores.com -> 4. team-scoped cached non-sofascore -> 5. explicit entry photoUrl
             val resolvedPhoto = when {
                 isTopTierCutoutPhoto(entry.photoUrl) -> entry.photoUrl
                 else -> {
-                    val squadCutout = resolvePlayerPhotoFromSquad(entry.name, teamSquad)
+                    val squadCutout = resolvePlayerPhotoFromSquad(entry.name, teamSquad, teamScope = teamKey)
                     val reliableExisting = entry.photoUrl.takeIf { isReliableNonSofascorePhoto(it) }.orEmpty()
-                    val cachedReliable = resolveCuratedOrCachedPlayerPhoto(entry.name)
+                    val cachedReliable = resolveCuratedOrCachedPlayerPhoto(entry.name, scopeKey = teamKey)
                         .takeIf { it.isNotBlank() && !it.contains("api.sofascore.com", ignoreCase = true) }
                         .orEmpty()
                     squadCutout
                         .ifBlank { reliableExisting }
                         .ifBlank { cachedReliable }
                         .ifBlank { entry.photoUrl }
-                        .ifBlank { resolveSofascoreFallbackPlayerPhoto(entry.name) }
                 }
             }
 
@@ -2607,8 +2477,6 @@ class MatchCenterEnricher(
         apiFootballFixtureJson: JSONObject?,
         tsdbHomeSquad: List<RawPlayerEntry>,
         tsdbAwaySquad: List<RawPlayerEntry>,
-        homeProfile: ClubSquadTemplate,
-        awayProfile: ClubSquadTemplate,
         homeGoals: Int,
         awayGoals: Int,
         seed: Int,
@@ -2714,7 +2582,11 @@ class MatchCenterEnricher(
             }
         }
 
-        fun parseSideEntries(lineupObj: JSONObject?, squadFallback: List<RawPlayerEntry>): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
+        fun parseSideEntries(
+            lineupObj: JSONObject?,
+            squadFallback: List<RawPlayerEntry>,
+            teamScope: String
+        ): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
             val startersWithGrid = mutableListOf<Pair<Int, RawPlayerEntry>>()
             val bench = mutableListOf<RawPlayerEntry>()
             val startArr = lineupObj?.optJSONArray("startXI")
@@ -2744,16 +2616,16 @@ class MatchCenterEnricher(
                     (idx + 1) * 100
                 }
                 val tel = (if (pId > 0) telemetryById[pId] else null) ?: telemetryByName[normalizePlayerNameForMatch(pName)]
+                val cacheScope = if (pId > 0) "apif:$pId" else teamScope
                 val officialApiSportsPhoto = tel?.photoUrl?.takeIf { it.isNotBlank() }
                     ?: buildApiSportsPlayerPhotoUrl(pId.toLong())
                 val sofascoreCutoutFallback = buildSofascorePlayerPhotoUrl(sofaId)
-                    .ifBlank { resolveSofascoreFallbackPlayerPhoto(pName) }
                 val resolvedPhoto = officialApiSportsPhoto
-                    .ifBlank { resolvePlayerPhotoFromSquad(pName, squadFallback) }
-                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(pName) }
+                    .ifBlank { resolvePlayerPhotoFromSquad(pName, squadFallback, teamScope = teamScope) }
+                    .ifBlank { resolveCuratedOrCachedPlayerPhoto(pName, scopeKey = cacheScope) }
                     .ifBlank { sofascoreCutoutFallback }
                 if (resolvedPhoto.isNotBlank()) {
-                    cachePlayerPhoto(pName, resolvedPhoto)
+                    cachePlayerPhoto(pName, resolvedPhoto, scopeKey = cacheScope)
                 }
                 return gridSortKey to RawPlayerEntry(
                     name = pName,
@@ -2794,14 +2666,16 @@ class MatchCenterEnricher(
             return orderedStarters to bench
         }
 
-        val (homeStarters, homeBenchRaw) = parseSideEntries(homeLineupObj, tsdbHomeSquad)
-        val (awayStarters, awayBenchRaw) = parseSideEntries(awayLineupObj, tsdbAwaySquad)
+        val homeScope = match.homeTeamName.trim().lowercase(Locale.ROOT)
+        val awayScope = match.awayTeamName.trim().lowercase(Locale.ROOT)
+        val (homeStarters, homeBenchRaw) = parseSideEntries(homeLineupObj, tsdbHomeSquad, homeScope)
+        val (awayStarters, awayBenchRaw) = parseSideEntries(awayLineupObj, tsdbAwaySquad, awayScope)
         if (homeStarters.size < 11 || awayStarters.size < 11) return null
 
-        val homeFormation = homeLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: homeProfile.formation
-        val awayFormation = awayLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: awayProfile.formation
-        val homeCoach = homeLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" } ?: homeProfile.coachName
-        val awayCoach = awayLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" } ?: awayProfile.coachName
+        val homeFormation = homeLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+        val awayFormation = awayLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+        val homeCoach = homeLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
+        val awayCoach = awayLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
 
         val rawHomeStarting = mapFormationToPitchNodesFromEntries(
             teamKey = "home_${match.matchId}",
@@ -2836,6 +2710,7 @@ class MatchCenterEnricher(
 
         return MatchLineupsData(
             isConfirmed = true,
+            availability = LineupAvailability.OFFICIAL,
             homeFormation = homeFormation,
             awayFormation = awayFormation,
             homeCoach = homeCoach,
@@ -2852,7 +2727,7 @@ class MatchCenterEnricher(
                     rowIndex = 5,
                     colIndex = idx,
                     colCountInRow = homeBenchRaw.size.coerceAtMost(9),
-                    rating = entry.sofascoreRating ?: 6.7,
+                    rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                     goals = if (isPlayedOrLive) entry.goals else 0,
                     assists = if (isPlayedOrLive) entry.assists else 0,
                     hasYellowCard = isPlayedOrLive && entry.yellowCard,
@@ -2880,7 +2755,7 @@ class MatchCenterEnricher(
                     rowIndex = 5,
                     colIndex = idx,
                     colCountInRow = awayBenchRaw.size.coerceAtMost(9),
-                    rating = entry.sofascoreRating ?: 6.7,
+                    rating = entry.sofascoreRating?.takeIf { it > 0.0 }?.coerceIn(1.0, 10.0) ?: 0.0,
                     goals = if (isPlayedOrLive) entry.goals else 0,
                     assists = if (isPlayedOrLive) entry.assists else 0,
                     hasYellowCard = isPlayedOrLive && entry.yellowCard,
@@ -2903,7 +2778,7 @@ class MatchCenterEnricher(
             awayAvgRating = awayAvg,
             lineupStatusHeadline = headline,
             lineupStatusSubtext = subtext,
-            ratingSourceLabel = "API-Football v3 • Official Match Sheet & Cutouts"
+            ratingSourceLabel = if (telemetryById.isNotEmpty()) "API-Football v3 • Official Match Sheet & Ratings" else "API-Football v3 • Official Match Sheet"
         )
     }
 
@@ -3454,48 +3329,7 @@ class MatchCenterEnricher(
             val parsed = parseSofascoreMomentumGraphJson(sofascoreGraphJson.toString())
             if (parsed.isNotEmpty()) return parsed
         }
-        if (!isPlayedOrLive) return emptyList()
-        if (timelineEvents.isEmpty() && stats.isEmpty() && (match.homeScore == null && match.awayScore == null)) {
-            return emptyList()
-        }
-
-        val maxMin = when (match.status) {
-            MatchStatus.FINISHED -> 90
-            MatchStatus.HALFTIME -> 45
-            MatchStatus.LIVE -> {
-                val m = Regex("(\\d{1,3})").find(match.liveMinuteOrBadge.replace(Regex("\\b[12]H\\b", RegexOption.IGNORE_CASE), ""))
-                    ?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 60
-                m.coerceIn(15, 95)
-            }
-            else -> 0
-        }
-        if (maxMin <= 0) return emptyList()
-
-        val possRatio = stats.find { it.statLabel.contains("Possession", ignoreCase = true) }?.homeRatio ?: 0.5f
-        val baselineBias = ((possRatio - 0.5f) * 70f).coerceIn(-35f, 35f)
-        val seed = abs((match.homeTeamName + match.awayTeamName).hashCode())
-
-        val points = mutableListOf<MomentumMinutePoint>()
-        for (m in 1..maxMin) {
-            var impulse = baselineBias + kotlin.math.sin((m + (seed % 17)) * 0.32).toFloat() * 18f
-            for (ev in timelineEvents) {
-                val dist = abs(ev.minute - m)
-                if (dist <= 3) {
-                    val sign = if (ev.teamSide == MatchTeamSide.HOME) 1f else -1f
-                    val weight = when (ev.eventType) {
-                        MatchEventType.GOAL, MatchEventType.PENALTY_GOAL -> 62f
-                        MatchEventType.RED_CARD -> -38f
-                        MatchEventType.YELLOW_CARD -> -14f
-                        else -> 12f
-                    }
-                    val decay = (4 - dist) / 4f
-                    impulse += sign * weight * decay
-                }
-            }
-            val clamped = impulse.coerceIn(-100f, 100f)
-            points.add(MomentumMinutePoint(minute = m, value = if (abs(clamped) < 3f) 4f else clamped))
-        }
-        return points
+        return emptyList()
     }
 
     /**
@@ -3887,7 +3721,7 @@ class MatchCenterEnricher(
                         losses = losses,
                         goalDiffFormatted = gdStr,
                         points = points,
-                        formLast5 = if (rank <= 4) listOf("W", "W", "D", "W", "W") else listOf("W", "D", "L", "W", "D"),
+                        formLast5 = emptyList(),
                         isHomeTeam = isHome,
                         isAwayTeam = isAway,
                         zoneLabel = if (rank <= 4) "Qualification / Champions Zone" else null
@@ -3930,7 +3764,7 @@ class MatchCenterEnricher(
                         losses = losses,
                         goalDiffFormatted = if (gd > 0) "+$gd" else gd.toString(),
                         points = points,
-                        formLast5 = formRaw.take(5).ifEmpty { listOf("W", "D", "W", "D", "L") },
+                        formLast5 = formRaw.take(5),
                         isHomeTeam = isHome,
                         isAwayTeam = isAway,
                         zoneLabel = row.optString("strDescription", "").takeIf { it.isNotBlank() && it != "null" }
@@ -3947,705 +3781,125 @@ class MatchCenterEnricher(
     }
 
     /**
-     * Builds the MENA-only Real TV Channel Guide for Tab 5, including exact channel numbers,
-     * quality tiers, Arabic/French commentators, and satellite feed info.
+     * Builds the broadcast channel guide for Tab 5 with honest provenance tagging
+     * ([ChannelConfidence.USER_PLAYLIST], [ChannelConfidence.CONFIRMED], or [ChannelConfidence.INFERRED]).
+     * Never fabricates commentator names, satellite orbital positions, or unverified broadcast feeds.
      */
-    private fun buildMenaBroadcastGuide(
+    internal fun buildMenaBroadcastGuide(
         match: FootballMatch,
         seed: Int,
         countryZone: UserCountryZone = UserZoneRegistry.getZoneByCode(UserZoneRegistry.DEFAULT_COUNTRY_CODE),
         sofascoreTvChannels: List<String> = emptyList()
     ): List<MenaBroadcastChannelInfo> {
-        val commentators = listOf(
-            "Arabic • Issam Chawali",
-            "Arabic • Hafid Derradji",
-            "Arabic • Khalil Al-Balushi",
-            "Arabic • Jawad Bada",
-            "Arabic • Raouf Khليف (Khaleef)",
-            "Arabic • Ali Saeed Al-Kaabi"
-        )
-        val primaryCommentator = if (countryZone.macroRegion == BroadcastMacroRegion.MENA) {
-            when (match.tournamentId) {
-                "botola_pro" -> "Arabic / Darija • Soufiane Rachidi (SNRT)"
-                "caf_cl" -> "Arabic • Jawad Bada (beIN MENA)"
-                else -> commentators[seed % commentators.size]
-            }
-        } else {
-            countryZone.commentaryLanguageLabel
+        val normalizeKey: (String) -> String = { raw ->
+            raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         }
+        val playlistKeys = match.userPlaylistChannels
+            .map(normalizeKey)
+            .filter { it.isNotBlank() }
+            .toSet()
+        val confirmedKeys = (sofascoreTvChannels + match.sourceTvChannels)
+            .map(normalizeKey)
+            .filter { it.isNotBlank() }
+            .toSet()
 
-        val allMenaChannels = (sofascoreTvChannels + listOf(match.beinChannel) + match.fallbackMenaChannels)
+        val allOrderedChannels = (
+            match.userPlaylistChannels +
+                sofascoreTvChannels +
+                match.sourceTvChannels +
+                listOf(match.beinChannel) +
+                match.fallbackMenaChannels
+            )
             .map { it.trim() }
             .filter { it.isNotBlank() }
-            .distinct()
+            .distinctBy { normalizeKey(it) }
 
-        return allMenaChannels.mapIndexed { index, chName ->
-            val lower = chName.lowercase(Locale.ROOT)
-            val provider = when {
+        return allOrderedChannels.mapIndexed { index, chName ->
+            val key = normalizeKey(chName)
+            val lower = key
+            val confidence = when {
+                key in playlistKeys -> ChannelConfidence.USER_PLAYLIST
+                key in confirmedKeys -> ChannelConfidence.CONFIRMED
+                else -> ChannelConfidence.INFERRED
+            }
+            val detectedProvider = when {
                 lower.contains("arryadia") || lower.contains("snrt") || lower.contains("al aoula") || lower.contains("tamazight") ->
-                    "SNRT / Arryadia (Morocco Official)"
+                    "SNRT / Arryadia"
                 lower.contains("ssc") || lower.contains("thmanyah") || lower.contains("shahid") ->
-                    "SSC Sports / Thmanyah (MENA)"
+                    "SSC Sports / Thmanyah"
                 lower.contains("ad sport") || lower.contains("abu dhabi") || lower.contains("starz") ->
-                    "Abu Dhabi Sports / STARZPLAY (MENA)"
+                    "Abu Dhabi Sports / STARZPLAY"
                 lower.contains("alkass") || lower.contains("kass") ->
-                    "Alkass Sports Channels (MENA)"
+                    "Alkass Sports"
                 lower.contains("on time") || lower.contains("ontime") ->
-                    "ON Time Sports (MENA)"
+                    "ON Time Sports"
                 lower.contains("dubai sport") ->
-                    "Dubai Sports (MENA)"
-                countryZone.macroRegion != BroadcastMacroRegion.MENA && !lower.contains("bein") ->
-                    UserZoneRegistry.detectProviderNameForChannel(chName, countryZone)
+                    "Dubai Sports"
                 else ->
                     UserZoneRegistry.detectProviderNameForChannel(chName, countryZone)
+            }
+            val provider = when (confidence) {
+                ChannelConfidence.INFERRED -> "Typical broadcaster"
+                ChannelConfidence.USER_PLAYLIST -> detectedProvider
+                ChannelConfidence.CONFIRMED -> detectedProvider
             }
             val quality = when {
                 lower.contains("4k") || lower.contains("uhd") || lower.contains("ultra") -> "4K UHD"
-                lower.contains("max") -> "FHD Max"
-                lower.contains("extra") || lower.contains("xtra") -> "FHD Extra"
-                lower.contains("tnt") && countryZone.countryCode == "MA" -> "FHD TNT"
-                lower.contains("hd") || lower.contains("premium") -> "FHD 1080p"
-                else -> "FHD 1080p"
-            }
-            val satellite = when {
-                lower.contains("arryadia") || lower.contains("snrt") || lower.contains("al aoula") || lower.contains("tamazight") ->
-                    "Nilesat 7°W / Eutelsat 21B / Morocco Terrestrial TNT"
-                lower.contains("ssc") || lower.contains("thmanyah") ->
-                    "Badr 26°E (Arabsat) • MENA Footprint"
-                lower.contains("ad sport") || lower.contains("starz") ->
-                    "Nilesat 7°W / Yahsat 52.5°E • MENA"
-                countryZone.macroRegion != BroadcastMacroRegion.MENA && !lower.contains("bein") ->
-                    "${countryZone.satelliteOrPlatformInfo} • Prefix: ${countryZone.iptvCategoryPrefixes.joinToString(" / ")}"
-                else ->
-                    "${countryZone.satelliteOrPlatformInfo} • Prefix: ${countryZone.iptvCategoryPrefixes.joinToString(" / ")}"
-            }
-            val commentary = when {
-                lower.contains("english") -> "English • International World Feed"
-                lower.contains("french") -> "French • Commentary Feed"
-                index == 0 -> primaryCommentator
-                else -> countryZone.commentaryLanguageLabel
+                lower.contains("max") -> "Max"
+                lower.contains("extra") || lower.contains("xtra") -> "Extra"
+                lower.contains("tnt") -> "TNT"
+                lower.contains("fhd") -> "FHD"
+                lower.contains("hd") -> "HD"
+                else -> ""
             }
             MenaBroadcastChannelInfo(
                 channelName = chName,
                 providerGroup = provider,
                 qualityBadge = quality,
-                commentaryInfo = commentary,
-                satelliteInfo = satellite,
-                isPrimaryBroadcaster = index == 0
+                commentaryInfo = "",
+                satelliteInfo = "",
+                isPrimaryBroadcaster = index == 0,
+                confidence = confidence
             )
         }
     }
 
-    private data class ClubSquadTemplate(
-        val formation: String,
-        val coachName: String,
-        val startingXI: List<Pair<String, Int>>,
-        val bench: List<Triple<String, Int, String>>,
-        val missingPlayerName: String
-    )
-
     private val playerPhotoCache = ConcurrentHashMap<String, String>()
 
-    private fun cachePlayerPhoto(playerName: String, url: String) {
+    private fun normalizePhotoCacheScope(scopeKey: String): String =
+        scopeKey.trim().lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+
+    internal fun cachePlayerPhoto(playerName: String, url: String, scopeKey: String = "") {
         if (url.isBlank()) return
+        val scopePrefix = normalizePhotoCacheScope(scopeKey).ifBlank { "global" }
         val rawLower = playerName.trim().lowercase(Locale.ROOT)
         if (rawLower.isNotBlank()) {
-            playerPhotoCache[rawLower] = url
+            playerPhotoCache["$scopePrefix:$rawLower"] = url
         }
         val normKey = normalizePlayerNameForMatch(playerName)
         if (normKey.isNotBlank()) {
-            playerPhotoCache[normKey] = url
+            playerPhotoCache["$scopePrefix:$normKey"] = url
         }
     }
 
-    internal fun resolveCuratedOrCachedPlayerPhoto(playerName: String): String {
+    internal fun resolveCuratedOrCachedPlayerPhoto(playerName: String, scopeKey: String = ""): String {
         val clean = playerName.trim().lowercase(Locale.ROOT)
         if (clean.isBlank()) return ""
-        playerPhotoCache[clean]?.takeIf { it.isNotBlank() }?.let { return it }
+        val scopePrefix = normalizePhotoCacheScope(scopeKey).ifBlank { "global" }
+        playerPhotoCache["$scopePrefix:$clean"]?.takeIf { it.isNotBlank() }?.let { return it }
         val normKey = normalizePlayerNameForMatch(playerName)
         if (normKey.isNotBlank()) {
-            playerPhotoCache[normKey]?.takeIf { it.isNotBlank() }?.let { return it }
+            playerPhotoCache["$scopePrefix:$normKey"]?.takeIf { it.isNotBlank() }?.let { return it }
         }
         return ""
     }
 
     /**
-     * Resolves a verified Sofascore player image endpoint (`https://api.sofascore.com/api/v1/player/{id}/image`)
-     * only as a fallback when TheSportsDB team squad cutouts (`lookup_all_players.php`) have not yet been cached.
-     * Loaded in Coil using browser `User-Agent` and `Referer: https://www.sofascore.com/`.
+     * Substring-based hardcoded Sofascore portrait fallback table was intentionally removed (T-029)
+     * to prevent misattributing portraits across namesakes (e.g. "Fred", "Pepe", "Nunez").
+     * Portraits are resolved exclusively from real provider IDs or scoped team rosters.
      */
-    private fun resolveSofascoreFallbackPlayerPhoto(playerName: String): String {
-        val norm = normalizePlayerNameForMatch(playerName)
-        if (norm.isBlank()) return ""
-        val sofascoreId = when {
-            norm.contains("hakimi") -> 814594L
-            norm.contains("donnarumma") -> 824509L
-            norm.contains("dembele") -> 818244L
-            norm.contains("vitinha") -> 901988L
-            norm.contains("marquinhos") -> 155995L
-            norm.contains("barcola") -> 1096387L
-            norm.contains("joao neves") -> 1190811L
-            norm.contains("nuno mendes") -> 990683L
-            norm.contains("pacho") -> 1014796L
-            norm.contains("zaire") -> 1142672L
-            norm.contains("asensio") -> 372342L
-            norm.contains("luiz junior") -> 1094575L
-            norm.contains("baena") -> 944625L
-            norm.contains("ayoze") -> 352116L
-            norm.contains("parejo") -> 32418L
-            norm.contains("pepe") -> 845679L
-            norm.contains("livakovic") -> 190773L
-            norm.contains("skriniar") -> 189875L
-            norm.contains("amrabat") -> 361420L
-            norm.contains("fred") -> 187539L
-            norm.contains("tadic") -> 36723L
-            norm.contains("dzeko") -> 16169L
-            norm.contains("en-nesyri") || norm.contains("ennesyri") -> 845185L
-            norm.contains("saint-maximin") -> 352440L
-            norm.contains("szymanski") -> 858893L
-            norm.contains("djiku") -> 252957L
-            norm.contains("osayi") -> 804731L
-            norm.contains("muldur") -> 886821L
-            norm.contains("salah") -> 159665L
-            norm.contains("van dijk") -> 151545L
-            norm.contains("luis diaz") -> 883068L
-            norm.contains("szoboszlai") -> 869856L
-            norm.contains("mac allister") -> 894839L
-            norm.contains("gravenberch") -> 924497L
-            norm.contains("alexander-arnold") -> 795064L
-            norm.contains("robertson") -> 247481L
-            norm.contains("konate") -> 869611L
-            norm.contains("nunez") -> 924871L
-            norm.contains("kelleher") -> 826189L
-            norm.contains("mbappe") -> 826643L
-            norm.contains("vinicius") -> 868812L
-            norm.contains("bellingham") -> 991011L
-            norm.contains("courtois") -> 70988L
-            norm.contains("valverde") -> 831808L
-            norm.contains("yamal") -> 1402912L
-            norm.contains("lewandowski") -> 41789L
-            norm.contains("raphinha") -> 831005L
-            norm.contains("pedri") -> 992587L
-            norm.contains("haaland") -> 839956L
-            else -> null
-        } ?: return ""
-        return "https://api.sofascore.com/api/v1/player/$sofascoreId/image"
-    }
-
-    private fun getClubSquadTemplate(
-        teamName: String,
-        isHome: Boolean,
-        seed: Int
-    ): ClubSquadTemplate {
-        val lower = teamName.lowercase(Locale.ROOT)
-        return when {
-            lower.contains("fenerbahce") || lower.contains("fenerbahçe") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "José Mourinho",
-                startingXI = listOf(
-                    "Dominik Livaković" to 40,
-                    "Mert Müldür" to 18, "Milan Škriniar" to 37, "Alexander Djiku" to 6, "Bright Osayi-Samuel" to 21,
-                    "Sofyan Amrabat" to 34, "Fred" to 13,
-                    "Allan Saint-Maximin" to 97, "Sebastian Szymański" to 53, "Dušan Tadić" to 10,
-                    "Youssef En-Nesyri" to 19
-                ),
-                bench = listOf(
-                    Triple("Edin Džeko", 9, "ST"),
-                    Triple("Anderson Talisca", 94, "CAM"),
-                    Triple("İrfan Can Kahveci", 17, "RW"),
-                    Triple("Filip Kostić", 22, "LM"),
-                    Triple("Çağlar Söyüncü", 4, "CB")
-                ),
-                missingPlayerName = "Jayden Oosterwolde"
-            )
-            lower.contains("galatasaray") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Okan Buruk",
-                startingXI = listOf(
-                    "Fernando Muslera" to 1,
-                    "Ismail Jakobs" to 4, "Abdülkerim Bardakcı" to 42, "Davinson Sánchez" to 6, "Kaan Ayhan" to 23,
-                    "Lucas Torreira" to 34, "Gabriel Sara" to 20,
-                    "Yunus Akgün" to 11, "Dries Mertens" to 10, "Barış Alper Yılmaz" to 53,
-                    "Victor Osimhen" to 45
-                ),
-                bench = listOf(
-                    Triple("Álvaro Morata", 77, "ST"),
-                    Triple("Roland Sallai", 7, "RW"),
-                    Triple("Kerem Demirbay", 8, "CM"),
-                    Triple("Victor Nelsson", 25, "CB")
-                ),
-                missingPlayerName = "Mauro Icardi"
-            )
-            lower.contains("rennais") || lower.contains("rennes") -> ClubSquadTemplate(
-                formation = "3-4-2-1",
-                coachName = "Habib Beye",
-                startingXI = listOf(
-                    "Brice Samba" to 30,
-                    "Alidu Seidu" to 36, "Christopher Wooh" to 4, "Lilian Brassier" to 5,
-                    "Adrien Truffert" to 3, "Azor Matusiwa" to 6, "Seko Fofana" to 8, "Lorenz Assignon" to 22,
-                    "Ludovic Blas" to 11, "Albert Grønbæk" to 10,
-                    "Arnaud Kalimuendo" to 9
-                ),
-                bench = listOf(
-                    Triple("Steve Mandanda", 1, "GK"),
-                    Triple("Kyogo Furuhashi", 7, "ST"),
-                    Triple("Jordan James", 17, "CM"),
-                    Triple("Hans Hateboer", 33, "RWB")
-                ),
-                missingPlayerName = "Jota"
-            )
-            lower.contains("olympiacos") || lower.contains("olympiakos") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "José Luis Mendilibar",
-                startingXI = listOf(
-                    "Konstantinos Tzolakis" to 88,
-                    "Francisco Ortega" to 3, "David Carmo" to 16, "Panagiotis Retsos" to 45, "Rodinei" to 23,
-                    "Santiago Hezze" to 32, "Christos Mouzakitis" to 96,
-                    "Gelson Martins" to 10, "Chiquinho" to 22, "Charalampos Kostoulas" to 84,
-                    "Ayoub El Kaabi" to 9
-                ),
-                bench = listOf(
-                    Triple("Roman Yaremchuk", 17, "ST"),
-                    Triple("Kristoffer Velde", 11, "LW"),
-                    Triple("Marko Stamenić", 8, "CDM"),
-                    Triple("Alexandros Paschalakis", 1, "GK")
-                ),
-                missingPlayerName = "Yusuf Yazıcı"
-            )
-            lower.contains("aek athens") || lower.contains("aek") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Matías Almeyda",
-                startingXI = listOf(
-                    "Thomas Strakosha" to 1,
-                    "Ehsan Hajsafi" to 28, "Harold Moukoudi" to 2, "Domagoj Vida" to 21, "Lazaros Rota" to 12,
-                    "Jens Jønsson" to 6, "Orbelín Pineda" to 13,
-                    "Anthony Martial" to 26, "Erik Lamela" to 9, "Niclas Eliasson" to 19,
-                    "Levi García" to 7
-                ),
-                bench = listOf(
-                    Triple("Roberto Pereyra", 37, "CM"),
-                    Triple("Petros Mantalos", 20, "CAM"),
-                    Triple("Mijat Gaćinović", 8, "LW"),
-                    Triple("Alberto Brignoli", 91, "GK")
-                ),
-                missingPlayerName = "Alexander Callens"
-            )
-            lower.contains("crystal palace") || lower.contains("palace") -> ClubSquadTemplate(
-                formation = "3-4-2-1",
-                coachName = "Oliver Glasner",
-                startingXI = listOf(
-                    "Dean Henderson" to 1,
-                    "Marc Guéhi" to 6, "Maxence Lacroix" to 5, "Trevoh Chalobah" to 27,
-                    "Tyrick Mitchell" to 3, "Adam Wharton" to 20, "Jefferson Lerma" to 8, "Daniel Muñoz" to 12,
-                    "Eberechi Eze" to 10, "Ismaïla Sarr" to 7,
-                    "Jean-Philippe Mateta" to 14
-                ),
-                bench = listOf(
-                    Triple("Eddie Nketiah", 9, "ST"),
-                    Triple("Daichi Kamada", 18, "CAM"),
-                    Triple("Will Hughes", 19, "CM"),
-                    Triple("Matt Turner", 30, "GK")
-                ),
-                missingPlayerName = "Chadi Riad"
-            )
-            lower.contains("stuttgart") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Sebastian Hoeneß",
-                startingXI = listOf(
-                    "Alexander Nübel" to 33,
-                    "Maximilian Mittelstädt" to 7, "Jeff Chabot" to 24, "Anthony Rouault" to 29, "Josha Vagnoman" to 4,
-                    "Angelo Stiller" to 6, "Atakan Karazor" to 16,
-                    "Chris Führich" to 27, "Enzo Millot" to 8, "Jamie Leweling" to 18,
-                    "Deniz Undav" to 26
-                ),
-                bench = listOf(
-                    Triple("Ermedin Demirović", 9, "ST"),
-                    Triple("El Bilal Touré", 10, "ST"),
-                    Triple("Fabian Rieder", 32, "CAM"),
-                    Triple("Fabian Bredlow", 1, "GK")
-                ),
-                missingPlayerName = "Dan-Axel Zagadou"
-            )
-            lower.contains("sporting") -> ClubSquadTemplate(
-                formation = "3-4-3",
-                coachName = "Rui Borges",
-                startingXI = listOf(
-                    "Franco Israel" to 1,
-                    "Gonçalo Inácio" to 25, "Ousmane Diomande" to 26, "Zeno Debast" to 6,
-                    "Maximiliano Araújo" to 20, "Morten Hjulmand" to 42, "Hidemasa Morita" to 5, "Geovany Quenda" to 57,
-                    "Pedro Gonçalves" to 8, "Viktor Gyökeres" to 9, "Francisco Trincão" to 17
-                ),
-                bench = listOf(
-                    Triple("Conrad Harder", 19, "ST"),
-                    Triple("Daniel Bragança", 23, "CM"),
-                    Triple("Geny Catamo", 21, "RW"),
-                    Triple("Vladan Kovačević", 24, "GK")
-                ),
-                missingPlayerName = "Nuno Santos"
-            )
-            lower.contains("villarreal") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Marcelino García Toral",
-                startingXI = listOf(
-                    "Luiz Júnior" to 13,
-                    "Sergi Cardona" to 23, "Logan Costa" to 2, "Santiago Mouriño" to 15, "Kiko Femenía" to 17,
-                    "Pape Gueye" to 18, "Santi Comesaña" to 14,
-                    "Álex Baena" to 16, "Ayoze Pérez" to 22, "Tajon Buchanan" to 7,
-                    "Nicolas Pépé" to 19
-                ),
-                bench = listOf(
-                    Triple("Dani Parejo", 10, "CM"),
-                    Triple("Thierno Barry", 15, "ST"),
-                    Triple("Yeremy Pino", 21, "RW"),
-                    Triple("Raúl Albiol", 3, "CB"),
-                    Triple("Diego Conde", 1, "GK")
-                ),
-                missingPlayerName = "Gerard Moreno"
-            )
-            lower.contains("inter") || lower.contains("internazionale") -> ClubSquadTemplate(
-                formation = "3-5-2",
-                coachName = "Simone Inzaghi",
-                startingXI = listOf(
-                    "Yann Sommer" to 1,
-                    "Benjamin Pavard" to 28, "Francesco Acerbi" to 15, "Alessandro Bastoni" to 95,
-                    "Denzel Dumfries" to 2, "Nicolò Barella" to 23, "Hakan Çalhanoğlu" to 20, "Henrikh Mkhitaryan" to 22, "Federico Dimarco" to 32,
-                    "Marcus Thuram" to 9, "Lautaro Martínez" to 10
-                ),
-                bench = listOf(
-                    Triple("Davide Frattesi", 16, "CM"),
-                    Triple("Piotr Zieliński", 7, "CM"),
-                    Triple("Mehdi Taremi", 99, "ST"),
-                    Triple("Stefan de Vrij", 6, "CB"),
-                    Triple("Josep Martínez", 13, "GK")
-                ),
-                missingPlayerName = "Tajon Buchanan"
-            )
-            lower.contains("feyenoord") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Robin van Persie",
-                startingXI = listOf(
-                    "Timon Wellenreuther" to 22,
-                    "Hugo Bueno" to 16, "Dávid Hancko" to 33, "Thomas Beelen" to 3, "Givairo Read" to 26,
-                    "Hwang In-beom" to 4, "Quinten Timber" to 8, "Antoni Milambo" to 27,
-                    "Igor Paixão" to 14, "Julián Carranza" to 19, "Anis Hadj Moussa" to 23
-                ),
-                bench = listOf(
-                    Triple("Ibrahim Osman", 38, "LW"),
-                    Triple("Luka Ivanušec", 17, "CAM"),
-                    Triple("Gernot Trauner", 18, "CB"),
-                    Triple("Justin Bijlow", 1, "GK")
-                ),
-                missingPlayerName = "Ayase Ueda"
-            )
-            lower.contains("bayern") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Vincent Kompany",
-                startingXI = listOf(
-                    "Manuel Neuer" to 1,
-                    "Alphonso Davies" to 19, "Kim Min-jae" to 3, "Dayot Upamecano" to 2, "Joshua Kimmich" to 6,
-                    "Aleksandar Pavlović" to 45, "Leon Goretzka" to 8,
-                    "Kingsley Coman" to 11, "Jamal Musiala" to 42, "Michael Olise" to 17,
-                    "Harry Kane" to 9
-                ),
-                bench = listOf(
-                    Triple("Leroy Sané", 10, "RW"),
-                    Triple("Serge Gnabry", 7, "LW"),
-                    Triple("João Palhinha", 16, "CDM"),
-                    Triple("Daniel Peretz", 18, "GK")
-                ),
-                missingPlayerName = "Josip Stanišić"
-            )
-            lower.contains("dortmund") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Niko Kovač",
-                startingXI = listOf(
-                    "Gregor Kobel" to 1,
-                    "Ramy Bensebaini" to 5, "Nico Schlotterbeck" to 4, "Waldemar Anton" to 3, "Julian Ryerson" to 26,
-                    "Pascal Groß" to 13, "Marcel Sabitzer" to 20,
-                    "Jamie Gittens" to 43, "Julian Brandt" to 10, "Karim Adeyemi" to 27,
-                    "Serhou Guirassy" to 9
-                ),
-                bench = listOf(
-                    Triple("Maximilian Beier", 14, "ST"),
-                    Triple("Emre Can", 23, "CDM"),
-                    Triple("Donyell Malen", 21, "RW"),
-                    Triple("Alexander Meyer", 33, "GK")
-                ),
-                missingPlayerName = "Niklas Süle"
-            )
-            lower.contains("leverkusen") -> ClubSquadTemplate(
-                formation = "3-4-2-1",
-                coachName = "Xabi Alonso",
-                startingXI = listOf(
-                    "Lukáš Hrádecký" to 1,
-                    "Piero Hincapié" to 3, "Jonathan Tah" to 4, "Edmond Tapsoba" to 12,
-                    "Alejandro Grimaldo" to 20, "Granit Xhaka" to 34, "Robert Andrich" to 8, "Jeremie Frimpong" to 30,
-                    "Florian Wirtz" to 10, "Martin Terrier" to 11,
-                    "Victor Boniface" to 22
-                ),
-                bench = listOf(
-                    Triple("Patrik Schick", 14, "ST"),
-                    Triple("Exequiel Palacios", 25, "CM"),
-                    Triple("Aleix García", 24, "CM"),
-                    Triple("Matěj Kovář", 17, "GK")
-                ),
-                missingPlayerName = "Amine Adli"
-            )
-            lower.contains("atletico") || lower.contains("atlético") -> ClubSquadTemplate(
-                formation = "4-4-2",
-                coachName = "Diego Simeone",
-                startingXI = listOf(
-                    "Jan Oblak" to 13,
-                    "Javi Galán" to 21, "José María Giménez" to 2, "Robin Le Normand" to 24, "Marcos Llorente" to 14,
-                    "Samuel Lino" to 12, "Koke" to 6, "Rodrigo De Paul" to 5, "Conor Gallagher" to 4,
-                    "Antoine Griezmann" to 7, "Julián Álvarez" to 19
-                ),
-                bench = listOf(
-                    Triple("Alexander Sørloth", 9, "ST"),
-                    Triple("Ángel Correa", 10, "RW"),
-                    Triple("Pablo Barrios", 8, "CM"),
-                    Triple("Juan Musso", 1, "GK")
-                ),
-                missingPlayerName = "Nahuel Molina"
-            )
-            lower.contains("milan") && !lower.contains("inter") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Sérgio Conceição",
-                startingXI = listOf(
-                    "Mike Maignan" to 16,
-                    "Theo Hernández" to 19, "Fikayo Tomori" to 23, "Matteo Gabbia" to 46, "Emerson Royal" to 22,
-                    "Youssouf Fofana" to 29, "Tijjani Reijnders" to 14,
-                    "Rafael Leão" to 10, "Christian Pulisic" to 11, "Samuel Chukwueze" to 21,
-                    "Álvaro Morata" to 7
-                ),
-                bench = listOf(
-                    Triple("Tammy Abraham", 90, "ST"),
-                    Triple("Ruben Loftus-Cheek", 8, "CM"),
-                    Triple("Strahinja Pavlović", 31, "CB"),
-                    Triple("Marco Sportiello", 57, "GK")
-                ),
-                missingPlayerName = "Ismaël Bennacer"
-            )
-            lower.contains("juventus") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Thiago Motta",
-                startingXI = listOf(
-                    "Michele Di Gregorio" to 29,
-                    "Andrea Cambiaso" to 27, "Federico Gatti" to 4, "Pierre Kalulu" to 15, "Nicolò Savona" to 37,
-                    "Manuel Locatelli" to 5, "Khéphren Thuram" to 19,
-                    "Kenan Yıldız" to 10, "Teun Koopmeiners" to 8, "Francisco Conceição" to 7,
-                    "Dušan Vlahović" to 9
-                ),
-                bench = listOf(
-                    Triple("Timothy Weah", 22, "RW"),
-                    Triple("Douglas Luiz", 26, "CM"),
-                    Triple("Weston McKennie", 16, "CM"),
-                    Triple("Mattia Perin", 1, "GK")
-                ),
-                missingPlayerName = "Gleison Bremer"
-            )
-            lower.contains("real madrid") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Carlo Ancelotti",
-                startingXI = listOf(
-                    "Thibaut Courtois" to 1,
-                    "Ferland Mendy" to 23, "Antonio Rüdiger" to 22, "Éder Militão" to 3, "Federico Valverde" to 8,
-                    "Eduardo Camavinga" to 6, "Aurélien Tchouaméni" to 14, "Jude Bellingham" to 5,
-                    "Vinícius Júnior" to 7, "Kylian Mbappé" to 9, "Brahim Díaz" to 21
-                ),
-                bench = listOf(
-                    Triple("Luka Modrić", 10, "CM"),
-                    Triple("Rodrygo", 11, "RW"),
-                    Triple("Arda Güler", 15, "CAM"),
-                    Triple("Endrick", 16, "ST"),
-                    Triple("Andriy Lunin", 13, "GK")
-                ),
-                missingPlayerName = "Dani Carvajal"
-            )
-            lower.contains("barcelona") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Hansi Flick",
-                startingXI = listOf(
-                    "Iñaki Peña" to 13,
-                    "Alejandro Balde" to 3, "Iñigo Martínez" to 5, "Pau Cubarsí" to 2, "Jules Koundé" to 23,
-                    "Pedri" to 8, "Marc Casadó" to 17,
-                    "Raphinha" to 11, "Dani Olmo" to 20, "Lamine Yamal" to 19,
-                    "Robert Lewandowski" to 9
-                ),
-                bench = listOf(
-                    Triple("Gavi", 6, "CM"),
-                    Triple("Frenkie de Jong", 21, "CM"),
-                    Triple("Fermín López", 16, "CAM"),
-                    Triple("Pau Víctor", 18, "ST"),
-                    Triple("Wojciech Szczęsny", 25, "GK")
-                ),
-                missingPlayerName = "Marc-André ter Stegen"
-            )
-            lower.contains("raja") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Ricardo Sá Pinto",
-                startingXI = listOf(
-                    "Anas Zniti" to 1,
-                    "Youssef Belammari" to 27, "Abdellah Khafifi" to 15, "Badr Banoun" to 4, "Mohamed Boulacsout" to 24,
-                    "Mohamed Zrida" to 19, "Saber Bougrine" to 10, "Hilal Ferdaoussi" to 6,
-                    "Yousri Bouzok" to 26, "Nawfel Zerhouni" to 11, "Adam Ennafati" to 7
-                ),
-                bench = listOf(
-                    Triple("Pape Ousmane Sakho", 14, "LW"),
-                    Triple("Houssine Rahimi", 9, "ST"),
-                    Triple("Marouane Zila", 97, "RW"),
-                    Triple("El Mehdi Al Harrar", 12, "GK")
-                ),
-                missingPlayerName = "Mehdi Mouhoub"
-            )
-            lower.contains("wydad") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Rulani Mokwena",
-                startingXI = listOf(
-                    "Youssef El Motie" to 32,
-                    "Ayoub Boucheta" to 24, "Jamal Harkass" to 15, "Abdelmounaim Boutouil" to 4, "Mohamed Moufid" to 2,
-                    "Oussama Zemraoui" to 8, "Hamza Sakhi" to 6,
-                    "Cassius Mailula" to 10, "Pedrinho" to 18, "Nassim Chadli" to 7,
-                    "M'Baye Niang" to 9
-                ),
-                bench = listOf(
-                    Triple("Walid Nassi", 11, "RW"),
-                    Triple("Saifeddine Bouhra", 30, "LW"),
-                    Triple("Ismail Moutaraji", 5, "CM"),
-                    Triple("Abdelali Mhamdi", 1, "GK")
-                ),
-                missingPlayerName = "Renan Viana"
-            )
-            lower.contains("far") || lower.contains("rabat") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Hubert Velud",
-                startingXI = listOf(
-                    "Ayoub El Khayati" to 1,
-                    "To Carneiro" to 3, "Hatim Essaouabi" to 24, "Inonga Baka" to 4, "Mohamed Chibi" to 2,
-                    "Mohamed Rabie Hrimat" to 34, "Zineddine Derrag" to 6, "Anas Bach" to 8,
-                    "Youssef El Fahli" to 11, "Amine Zouhzouh" to 10, "Tumisang Orebonye" to 9
-                ),
-                bench = listOf(
-                    Triple("Abdelilah Amimi", 7, "CAM"),
-                    Triple("Joel Beya", 14, "ST"),
-                    Triple("Khalid Ait Ouarkhane", 18, "CM"),
-                    Triple("Mehdi Benabid", 22, "GK")
-                ),
-                missingPlayerName = "Lamine Diakité"
-            )
-            lower.contains("berkane") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Mouine Chaabani",
-                startingXI = listOf(
-                    "Munir Mohamedi" to 1,
-                    "Hamza El Moussaoui" to 19, "Issoufou Dayo" to 14, "Abdelhak Assal" to 4, "Adil Tahif" to 2,
-                    "Mamadou Lamine Camara" to 17, "Yassine Labhiri" to 8, "Ayoub Khairi" to 6,
-                    "Youssef Mehri" to 21, "Paul Bassène" to 9, "Oussama Lamlioui" to 11
-                ),
-                bench = listOf(
-                    Triple("Mateus Santos", 7, "LW"),
-                    Triple("Reda Hajji", 10, "CAM"),
-                    Triple("Mehdi Maftah", 12, "GK")
-                ),
-                missingPlayerName = "Omar Arjoune"
-            )
-            lower.contains("paris") || lower.contains("psg") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Luis Enrique",
-                startingXI = listOf(
-                    "Gianluigi Donnarumma" to 99,
-                    "Nuno Mendes" to 25, "Willian Pacho" to 51, "Marquinhos" to 5, "Achraf Hakimi" to 2,
-                    "Vitinha" to 17, "João Neves" to 87, "Warren Zaïre-Emery" to 33,
-                    "Bradley Barcola" to 29, "Marco Asensio" to 11, "Ousmane Dembélé" to 10
-                ),
-                bench = listOf(
-                    Triple("Kang-in Lee", 19, "CAM"),
-                    Triple("Désiré Doué", 14, "LW"),
-                    Triple("Fabián Ruiz", 8, "CM"),
-                    Triple("Matvey Safonov", 39, "GK")
-                ),
-                missingPlayerName = "Gonçalo Ramos"
-            )
-            lower.contains("manchester city") || lower.contains("man city") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Pep Guardiola",
-                startingXI = listOf(
-                    "Ederson" to 31,
-                    "Joško Gvardiol" to 24, "Rúben Dias" to 3, "Manuel Akanji" to 25, "Rico Lewis" to 82,
-                    "Mateo Kovačić" to 8, "İlkay Gündoğan" to 19,
-                    "Jérémy Doku" to 11, "Phil Foden" to 47, "Bernardo Silva" to 20,
-                    "Erling Haaland" to 9
-                ),
-                bench = listOf(
-                    Triple("Savinho", 26, "RW"),
-                    Triple("Matheus Nunes", 27, "CM"),
-                    Triple("John Stones", 5, "CB"),
-                    Triple("Stefan Ortega", 18, "GK")
-                ),
-                missingPlayerName = "Rodri"
-            )
-            lower.contains("liverpool") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Arne Slot",
-                startingXI = listOf(
-                    "Caoimhín Kelleher" to 62,
-                    "Andrew Robertson" to 26, "Virgil van Dijk" to 4, "Ibrahima Konaté" to 5, "Trent Alexander-Arnold" to 66,
-                    "Ryan Gravenberch" to 38, "Alexis Mac Allister" to 10,
-                    "Luis Díaz" to 7, "Dominik Szoboszlai" to 8, "Mohamed Salah" to 11,
-                    "Darwin Núñez" to 9
-                ),
-                bench = listOf(
-                    Triple("Cody Gakpo", 18, "LW"),
-                    Triple("Curtis Jones", 17, "CM"),
-                    Triple("Kostas Tsimikas", 21, "LB"),
-                    Triple("Joe Gomez", 2, "CB")
-                ),
-                missingPlayerName = "Alisson Becker"
-            )
-            lower.contains("arsenal") -> ClubSquadTemplate(
-                formation = "4-3-3",
-                coachName = "Mikel Arteta",
-                startingXI = listOf(
-                    "David Raya" to 22,
-                    "Jurriën Timber" to 12, "Gabriel Magalhães" to 6, "William Saliba" to 2, "Ben White" to 4,
-                    "Declan Rice" to 41, "Thomas Partey" to 5, "Mikel Merino" to 23,
-                    "Gabriel Martinelli" to 11, "Kai Havertz" to 29, "Bukayo Saka" to 7
-                ),
-                bench = listOf(
-                    Triple("Leandro Trossard", 19, "LW"),
-                    Triple("Gabriel Jesus", 9, "ST"),
-                    Triple("Ethan Nwaneri", 53, "CAM"),
-                    Triple("Jorginho", 20, "CDM")
-                ),
-                missingPlayerName = "Martin Ødegaard"
-            )
-            lower.contains("chelsea") -> ClubSquadTemplate(
-                formation = "4-2-3-1",
-                coachName = "Enzo Maresca",
-                startingXI = listOf(
-                    "Robert Sánchez" to 1,
-                    "Marc Cucurella" to 3, "Levi Colwill" to 6, "Wesley Fofana" to 29, "Malo Gusto" to 27,
-                    "Moisés Caicedo" to 25, "Enzo Fernández" to 8,
-                    "Jadon Sancho" to 19, "Cole Palmer" to 20, "Noni Madueke" to 11,
-                    "Nicolas Jackson" to 15
-                ),
-                bench = listOf(
-                    Triple("Christopher Nkunku", 18, "ST"),
-                    Triple("Pedro Neto", 7, "RW"),
-                    Triple("Roméo Lavia", 45, "CDM"),
-                    Triple("Filip Jørgensen", 12, "GK")
-                ),
-                missingPlayerName = "Reece James"
-            )
-            else -> ClubSquadTemplate(
-                formation = if (isHome) "4-3-3" else "4-2-3-1",
-                coachName = "Head Coach",
-                startingXI = emptyList(),
-                bench = emptyList(),
-                missingPlayerName = ""
-            )
-        }
-    }
+    internal fun resolveSofascoreFallbackPlayerPhoto(playerName: String): String = ""
 
     companion object {
         const val DOSSIER_CACHE_TTL_MS = 2 * 60 * 60 * 1000L

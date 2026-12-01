@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
@@ -90,9 +92,11 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.example.data.repository.ChannelConfidence
 import com.example.data.repository.FootballMatch
 import com.example.data.repository.H2HMeetingItem
 import com.example.data.repository.LeagueStandingRow
+import com.example.data.repository.LineupAvailability
 import com.example.data.repository.MatchCenterEnricher
 import com.example.data.repository.MatchCenterTab
 import com.example.data.repository.MatchClockEngine
@@ -147,7 +151,8 @@ import kotlinx.coroutines.delay
 fun MatchCenterFullDialog(
     dossier: MatchFullDossier,
     onDismiss: () -> Unit,
-    onWatchOnMenaChannel: (String) -> Unit
+    onWatchOnMenaChannel: (String) -> Unit,
+    onRefreshLineups: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val activeEdition = remember(context) { EditionResolver.resolveEdition(context) }
@@ -179,7 +184,8 @@ fun MatchCenterFullDialog(
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },
                     onDismiss = onDismiss,
-                    onWatchOnMenaChannel = onWatchOnMenaChannel
+                    onWatchOnMenaChannel = onWatchOnMenaChannel,
+                    onRefreshLineups = onRefreshLineups
                 )
             } else {
                 // Mobile Portrait Editorial Stack
@@ -210,7 +216,8 @@ fun MatchCenterFullDialog(
                         MatchCenterTabBodyDispatcher(
                             selectedTab = selectedTab,
                             dossier = dossier,
-                            onWatchOnMenaChannel = onWatchOnMenaChannel
+                            onWatchOnMenaChannel = onWatchOnMenaChannel,
+                            onRefreshLineups = onRefreshLineups
                         )
                     }
                 }
@@ -226,7 +233,8 @@ private fun TvWidescreenMatchCenterStudioLayout(
     selectedTab: MatchCenterTab,
     onSelectTab: (MatchCenterTab) -> Unit,
     onDismiss: () -> Unit,
-    onWatchOnMenaChannel: (String) -> Unit
+    onWatchOnMenaChannel: (String) -> Unit,
+    onRefreshLineups: () -> Unit = {}
 ) {
     val match = dossier.match
     Row(
@@ -336,13 +344,20 @@ private fun TvWidescreenMatchCenterStudioLayout(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = item.qualityBadge,
-                                        color = KickoffFloodlightVolt,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
+                                    val trailingTag = when (item.confidence) {
+                                        ChannelConfidence.USER_PLAYLIST -> "PLAYLIST"
+                                        ChannelConfidence.INFERRED -> "TYPICAL"
+                                        ChannelConfidence.CONFIRMED -> item.qualityBadge
+                                    }
+                                    if (trailingTag.isNotBlank()) {
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = trailingTag,
+                                            color = if (item.confidence == ChannelConfidence.INFERRED) KickoffMistSilver else KickoffFloodlightVolt,
+                                            fontSize = 9.sp,
+                                            fontWeight = FontWeight.ExtraBold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -374,7 +389,8 @@ private fun TvWidescreenMatchCenterStudioLayout(
                 MatchCenterTabBodyDispatcher(
                     selectedTab = selectedTab,
                     dossier = dossier,
-                    onWatchOnMenaChannel = onWatchOnMenaChannel
+                    onWatchOnMenaChannel = onWatchOnMenaChannel,
+                    onRefreshLineups = onRefreshLineups
                 )
             }
         }
@@ -385,7 +401,8 @@ private fun TvWidescreenMatchCenterStudioLayout(
 private fun MatchCenterTabBodyDispatcher(
     selectedTab: MatchCenterTab,
     dossier: MatchFullDossier,
-    onWatchOnMenaChannel: (String) -> Unit
+    onWatchOnMenaChannel: (String) -> Unit,
+    onRefreshLineups: () -> Unit = {}
 ) {
     when (selectedTab) {
         MatchCenterTab.SUMMARY -> MatchSummaryTabContent(
@@ -393,7 +410,8 @@ private fun MatchCenterTabBodyDispatcher(
             onWatchChannel = onWatchOnMenaChannel
         )
         MatchCenterTab.LINEUPS -> MatchLineups2DPitchTabContent(
-            dossier = dossier
+            dossier = dossier,
+            onRefreshLineups = onRefreshLineups
         )
         MatchCenterTab.STATS -> MatchStatsTabContent(
             dossier = dossier
@@ -1710,13 +1728,19 @@ private enum class PitchTeamFilterMode(val label: String) {
 
 @Composable
 private fun MatchLineups2DPitchTabContent(
-    dossier: MatchFullDossier
+    dossier: MatchFullDossier,
+    onRefreshLineups: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val isTvEdition = remember(context) { EditionResolver.resolveEdition(context) == SetPlayEdition.TV }
     val lineups = dossier.lineups
     val match = dossier.match
     val isPlayedOrLive = match.status == MatchStatus.LIVE ||
         match.status == MatchStatus.HALFTIME ||
         match.status == MatchStatus.FINISHED
+    val hasPitchLineups = lineups.availability != LineupAvailability.UNAVAILABLE &&
+        lineups.homeStartingXI.isNotEmpty() &&
+        lineups.awayStartingXI.isNotEmpty()
 
     var pitchFilterMode by remember { mutableStateOf(PitchTeamFilterMode.HOME_ONLY) }
     var showPassingNetwork by remember { mutableStateOf(false) }
@@ -1740,7 +1764,7 @@ private fun MatchLineups2DPitchTabContent(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 1. Dual Team Switcher Header + Confirmed XI Status Pill
+        // 1. Dual Team Switcher Header + Honest Lineup Availability Status Pill
         item {
             Surface(
                 color = KickoffTurfSurface,
@@ -1754,7 +1778,6 @@ private fun MatchLineups2DPitchTabContent(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Top status row: Confirmed XI in KickoffPitchEmerald (#10B981) + Passing Links toggle
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1764,9 +1787,18 @@ private fun MatchLineups2DPitchTabContent(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.weight(1f)
                         ) {
-                            val badgeColor = if (lineups.isConfirmed) KickoffPitchEmerald else KickoffMistSilver
+                            val badgeColor = when (lineups.availability) {
+                                LineupAvailability.OFFICIAL -> KickoffPitchEmerald
+                                LineupAvailability.UNCONFIRMED -> KickoffTrophyGold
+                                LineupAvailability.UNAVAILABLE -> KickoffMistSilver
+                            }
+                            val statusText = when (lineups.availability) {
+                                LineupAvailability.OFFICIAL -> "✓ OFFICIAL LINEUPS"
+                                LineupAvailability.UNCONFIRMED -> "UNCONFIRMED XI"
+                                LineupAvailability.UNAVAILABLE -> "LINEUPS PENDING"
+                            }
                             Surface(
-                                color = if (lineups.isConfirmed) KickoffStadiumForest else KickoffPitchBlack,
+                                color = if (lineups.availability == LineupAvailability.OFFICIAL) KickoffStadiumForest else KickoffPitchBlack,
                                 shape = RoundedCornerShape(50),
                                 border = BorderStroke(0.8.dp, badgeColor)
                             ) {
@@ -1775,185 +1807,191 @@ private fun MatchLineups2DPitchTabContent(
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.5.dp)
                                 ) {
                                     Icon(
-                                        imageVector = if (lineups.isConfirmed) Icons.Default.EmojiEvents else Icons.Default.Schedule,
+                                        imageVector = if (lineups.availability == LineupAvailability.OFFICIAL) Icons.Default.EmojiEvents else Icons.Default.Schedule,
                                         contentDescription = null,
                                         tint = badgeColor,
                                         modifier = Modifier.size(11.dp)
                                     )
                                     Spacer(modifier = Modifier.width(4.dp))
                                     Text(
-                                        text = if (lineups.isConfirmed) "✓ OFFICIAL LINEUPS" else "OFFICIAL XI • 60M PRE-MATCH",
-                                        color = if (lineups.isConfirmed) KickoffFloodlightWhite else KickoffMistSilver,
-                                        fontSize = 9.sp,
+                                        text = statusText,
+                                        color = if (lineups.availability == LineupAvailability.OFFICIAL) KickoffFloodlightWhite else KickoffMistSilver,
+                                        fontSize = if (isTvEdition) 11.sp else 9.sp,
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = lineups.ratingSourceLabel,
-                                color = KickoffMistSilver,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            if (lineups.ratingSourceLabel.isNotBlank()) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = lineups.ratingSourceLabel,
+                                    color = KickoffMistSilver,
+                                    fontSize = if (isTvEdition) 11.sp else 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
 
-                        // Tactical Passing Links toggle pill
-                        Surface(
-                            color = if (showPassingNetwork) KickoffPitchEmerald else KickoffPitchBlack,
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(
-                                0.7.dp,
-                                if (showPassingNetwork) KickoffFloodlightVolt else KickoffEmeraldBorder
-                            ),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .tvFocusablePill(
-                                    accentColor = KickoffFloodlightVolt,
-                                    shape = RoundedCornerShape(50),
-                                    onClick = { showPassingNetwork = !showPassingNetwork }
+                        if (hasPitchLineups) {
+                            // Tactical Passing Links toggle pill
+                            Surface(
+                                color = if (showPassingNetwork) KickoffPitchEmerald else KickoffPitchBlack,
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    0.7.dp,
+                                    if (showPassingNetwork) KickoffFloodlightVolt else KickoffEmeraldBorder
+                                ),
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .tvFocusablePill(
+                                        accentColor = KickoffFloodlightVolt,
+                                        shape = RoundedCornerShape(50),
+                                        onClick = { showPassingNetwork = !showPassingNetwork }
+                                    )
+                                    .testTag("toggle_passing_links_btn")
+                            ) {
+                                Text(
+                                    text = if (showPassingNetwork) "LINKS: ON" else "LINKS: OFF",
+                                    color = if (showPassingNetwork) KickoffPitchBlack else KickoffMistSilver,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp)
                                 )
-                                .testTag("toggle_passing_links_btn")
-                        ) {
-                            Text(
-                                text = if (showPassingNetwork) "LINKS: ON" else "LINKS: OFF",
-                                color = if (showPassingNetwork) KickoffPitchBlack else KickoffMistSilver,
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.5.dp)
-                            )
+                            }
                         }
                     }
 
-                    // Segmented Team Switcher: [ Home Team | Away Team | 22 View ]
-                    Surface(
-                        color = KickoffPitchBlack,
-                        shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(0.8.dp, KickoffEmeraldBorder),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(3.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    if (hasPitchLineups) {
+                        // Segmented Team Switcher: [ Home Team | Away Team | 22 View ]
+                        Surface(
+                            color = KickoffPitchBlack,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.8.dp, KickoffEmeraldBorder),
+                            modifier = Modifier.fillMaxWidth()
                         ) {
-                            // HOME TEAM XI TAB
-                            val isHomeSelected = pitchFilterMode == PitchTeamFilterMode.HOME_ONLY
-                            Surface(
-                                color = if (isHomeSelected) KickoffPitchEmerald else Color.Transparent,
-                                shape = RoundedCornerShape(9.dp),
+                            Row(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .tvFocusableControl(
-                                        accentColor = KickoffFloodlightVolt,
-                                        shape = RoundedCornerShape(9.dp),
-                                        focusedScale = 1.04f,
-                                        onClick = { pitchFilterMode = PitchTeamFilterMode.HOME_ONLY }
-                                    )
-                                    .testTag("pitch_mode_home_only")
+                                    .fillMaxWidth()
+                                    .padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Row(
+                                // HOME TEAM XI TAB
+                                val isHomeSelected = pitchFilterMode == PitchTeamFilterMode.HOME_ONLY
+                                Surface(
+                                    color = if (isHomeSelected) KickoffPitchEmerald else Color.Transparent,
+                                    shape = RoundedCornerShape(9.dp),
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp, horizontal = 6.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .tvFocusableControl(
+                                            accentColor = KickoffFloodlightVolt,
+                                            shape = RoundedCornerShape(9.dp),
+                                            focusedScale = 1.04f,
+                                            onClick = { pitchFilterMode = PitchTeamFilterMode.HOME_ONLY }
+                                        )
+                                        .testTag("pitch_mode_home_only")
                                 ) {
-                                    TeamCrestImage(
-                                        badgeUrl = match.homeTeamBadge,
-                                        teamName = match.homeTeamName,
-                                        sizeDp = 16
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "${match.homeTeamName} XI",
-                                        color = if (isHomeSelected) KickoffPitchBlack else KickoffMistSilver,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp, horizontal = 6.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TeamCrestImage(
+                                            badgeUrl = match.homeTeamBadge,
+                                            teamName = match.homeTeamName,
+                                            sizeDp = 16
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "${match.homeTeamName} XI",
+                                            color = if (isHomeSelected) KickoffPitchBlack else KickoffMistSilver,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
-                            }
 
-                            // AWAY TEAM XI TAB
-                            val isAwaySelected = pitchFilterMode == PitchTeamFilterMode.AWAY_ONLY
-                            Surface(
-                                color = if (isAwaySelected) KickoffStadiumForest else Color.Transparent,
-                                shape = RoundedCornerShape(9.dp),
-                                border = if (isAwaySelected) BorderStroke(0.9.dp, KickoffFloodlightVolt) else null,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .tvFocusableControl(
-                                        accentColor = KickoffFloodlightVolt,
-                                        shape = RoundedCornerShape(9.dp),
-                                        focusedScale = 1.04f,
-                                        onClick = { pitchFilterMode = PitchTeamFilterMode.AWAY_ONLY }
-                                    )
-                                    .testTag("pitch_mode_away_only")
-                            ) {
-                                Row(
+                                // AWAY TEAM XI TAB
+                                val isAwaySelected = pitchFilterMode == PitchTeamFilterMode.AWAY_ONLY
+                                Surface(
+                                    color = if (isAwaySelected) KickoffStadiumForest else Color.Transparent,
+                                    shape = RoundedCornerShape(9.dp),
+                                    border = if (isAwaySelected) BorderStroke(0.9.dp, KickoffFloodlightVolt) else null,
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(vertical = 8.dp, horizontal = 6.dp),
-                                    horizontalArrangement = Arrangement.Center,
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .weight(1f)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .tvFocusableControl(
+                                            accentColor = KickoffFloodlightVolt,
+                                            shape = RoundedCornerShape(9.dp),
+                                            focusedScale = 1.04f,
+                                            onClick = { pitchFilterMode = PitchTeamFilterMode.AWAY_ONLY }
+                                        )
+                                        .testTag("pitch_mode_away_only")
                                 ) {
-                                    TeamCrestImage(
-                                        badgeUrl = match.awayTeamBadge,
-                                        teamName = match.awayTeamName,
-                                        sizeDp = 16
-                                    )
-                                    Spacer(modifier = Modifier.width(5.dp))
-                                    Text(
-                                        text = "${match.awayTeamName} XI",
-                                        color = if (isAwaySelected) KickoffFloodlightWhite else KickoffMistSilver,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 8.dp, horizontal = 6.dp),
+                                        horizontalArrangement = Arrangement.Center,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        TeamCrestImage(
+                                            badgeUrl = match.awayTeamBadge,
+                                            teamName = match.awayTeamName,
+                                            sizeDp = 16
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                        Text(
+                                            text = "${match.awayTeamName} XI",
+                                            color = if (isAwaySelected) KickoffFloodlightWhite else KickoffMistSilver,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
                                 }
-                            }
 
-                            // STACKED 3D DUAL VIEW TAB
-                            val isBothSelected = pitchFilterMode == PitchTeamFilterMode.BOTH
-                            Surface(
-                                color = if (isBothSelected) KickoffCanopyElevated else Color.Transparent,
-                                shape = RoundedCornerShape(9.dp),
-                                border = if (isBothSelected) BorderStroke(0.9.dp, KickoffPitchEmerald) else null,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
-                                    .tvFocusableControl(
-                                        accentColor = KickoffFloodlightVolt,
-                                        shape = RoundedCornerShape(9.dp),
-                                        focusedScale = 1.04f,
-                                        onClick = { pitchFilterMode = PitchTeamFilterMode.BOTH }
-                                    )
-                                    .testTag("pitch_mode_both")
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                // STACKED 3D DUAL VIEW TAB
+                                val isBothSelected = pitchFilterMode == PitchTeamFilterMode.BOTH
+                                Surface(
+                                    color = if (isBothSelected) KickoffCanopyElevated else Color.Transparent,
+                                    shape = RoundedCornerShape(9.dp),
+                                    border = if (isBothSelected) BorderStroke(0.9.dp, KickoffPitchEmerald) else null,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .tvFocusableControl(
+                                            accentColor = KickoffFloodlightVolt,
+                                            shape = RoundedCornerShape(9.dp),
+                                            focusedScale = 1.04f,
+                                            onClick = { pitchFilterMode = PitchTeamFilterMode.BOTH }
+                                        )
+                                        .testTag("pitch_mode_both")
                                 ) {
-                                    KickoffTacticalPitchIcon(
-                                        modifier = Modifier.size(13.dp),
-                                        tint = if (isBothSelected) KickoffFloodlightVolt else KickoffMistSilver
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = "Stacked 3D Dual View",
-                                        color = if (isBothSelected) KickoffFloodlightWhite else KickoffMistSilver,
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        maxLines = 1
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp)
+                                    ) {
+                                        KickoffTacticalPitchIcon(
+                                            modifier = Modifier.size(13.dp),
+                                            tint = if (isBothSelected) KickoffFloodlightVolt else KickoffMistSilver
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = "Stacked 3D Dual View",
+                                            color = if (isBothSelected) KickoffFloodlightWhite else KickoffMistSilver,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            maxLines = 1
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -1962,9 +2000,13 @@ private fun MatchLineups2DPitchTabContent(
             }
         }
 
-        // Authentic Pre-Match Empty State when official starting XI is not yet published
-        if (lineups.homeStartingXI.isEmpty() || lineups.awayStartingXI.isEmpty()) {
+        // Honest, 10-foot-readable Empty State with D-pad-focusable Refresh Lineups action when unavailable
+        if (!hasPitchLineups) {
             item {
+                val emptyHeadline = lineups.lineupStatusHeadline.ifBlank { "Lineups not published yet" }
+                val emptySubtext = lineups.lineupStatusSubtext.ifBlank {
+                    "Official starting XIs typically arrive 45-60 minutes before kickoff."
+                }
                 Surface(
                     color = KickoffTurfSurface,
                     shape = RoundedCornerShape(16.dp),
@@ -1976,56 +2018,89 @@ private fun MatchLineups2DPitchTabContent(
                     ),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .testTag("pre_match_lineups_empty_card")
+                        .testTag("match_center_lineups_empty")
                 ) {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(if (isTvEdition) 22.dp else 18.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Default.Schedule,
                                 contentDescription = null,
                                 tint = KickoffPitchEmerald,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(if (isTvEdition) 24.dp else 20.dp)
                             )
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(10.dp))
                             Text(
-                                text = "Official Starting XI Published 60 Minutes Prior to Kickoff",
+                                text = emptyHeadline,
                                 color = KickoffFloodlightWhite,
-                                fontSize = 13.sp,
+                                fontSize = if (isTvEdition) 17.sp else 15.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
-                        val homeCoachText = lineups.homeCoach.takeIf { it.isNotBlank() && !it.startsWith("TBA", true) }
-                            ?.let { "Coach: $it" } ?: "First Team Squad"
-                        val awayCoachText = lineups.awayCoach.takeIf { it.isNotBlank() && !it.startsWith("TBA", true) }
-                            ?.let { "Coach: $it" } ?: "First Team Squad"
                         Text(
-                            text = "${match.homeTeamName} ($homeCoachText) vs ${match.awayTeamName} ($awayCoachText)",
+                            text = emptySubtext,
                             color = KickoffMistSilver,
-                            fontSize = 11.5.sp,
+                            fontSize = if (isTvEdition) 14.sp else 12.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = "${match.homeTeamName} vs ${match.awayTeamName}",
+                            color = KickoffSlateMuted,
+                            fontSize = if (isTvEdition) 13.sp else 11.5.sp,
                             fontWeight = FontWeight.SemiBold
                         )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        // D-pad focusable action button preventing TV focus trap on empty lineups
+                        Surface(
+                            color = KickoffPitchEmerald,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, KickoffFloodlightVolt.copy(alpha = 0.65f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .tvFocusableControl(
+                                    accentColor = KickoffFloodlightVolt,
+                                    shape = RoundedCornerShape(10.dp),
+                                    focusedScale = 1.04f,
+                                    onClick = onRefreshLineups
+                                )
+                                .testTag("match_center_refresh_lineups_btn")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "Refresh Lineups",
+                                    tint = KickoffPitchBlack,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "Refresh Lineups",
+                                    color = KickoffPitchBlack,
+                                    fontSize = if (isTvEdition) 14.sp else 13.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            item {
-                OfficialLineupTimingBanner(
-                    lineups = lineups,
-                    isPlayedOrLive = isPlayedOrLive
-                )
-            }
-
-            item {
-                SeparatedManagerCard(
-                    match = match,
-                    lineups = lineups,
-                    filterMode = pitchFilterMode
-                )
+            if (lineups.homeCoach.isNotBlank() || lineups.awayCoach.isNotBlank()) {
+                item {
+                    SeparatedManagerCard(
+                        match = match,
+                        lineups = lineups,
+                        filterMode = pitchFilterMode
+                    )
+                }
             }
         } else {
             // 2. 2D/3D Perspective Stadium Pitch with Alternating Forest/Turf Stripes
@@ -2369,17 +2444,19 @@ private fun TeamTacticalRecommendationsCard(
                                 )
                             }
                         }
-                        Surface(
-                            color = KickoffFloodlightVolt,
-                            shape = RoundedCornerShape(6.dp)
-                        ) {
-                            Text(
-                                text = "★ ${String.format(Locale.US, "%.1f", keyPlayer.rating)}",
-                                color = KickoffPitchBlack,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
-                            )
+                        if (keyPlayer.rating > 0.0) {
+                            Surface(
+                                color = KickoffFloodlightVolt,
+                                shape = RoundedCornerShape(6.dp)
+                            ) {
+                                Text(
+                                    text = "★ ${String.format(Locale.US, "%.1f", keyPlayer.rating)}",
+                                    color = KickoffPitchBlack,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
+                                )
+                            }
                         }
                     }
                 }
@@ -3892,24 +3969,27 @@ private fun PlayerTacticalSpotlightCard(
     isHomeTeam: Boolean,
     isPlayedOrLive: Boolean = true
 ) {
-    val seed = remember(player.playerId) { abs(player.name.hashCode()) }
-    val displayMinutes = if (player.minutesPlayed > 0) "${player.minutesPlayed}'" else "90'"
+    val displayMinutes = if (player.minutesPlayed > 0) "${player.minutesPlayed}'" else "—"
     val displayGoalsAssists = "${player.goals} / ${player.assists}"
     val displayXg = if (player.expectedGoals > 0.0 || player.expectedGoalsOnTarget > 0.0) {
         "${String.format(Locale.US, "%.2f", player.expectedGoals)} / ${String.format(Locale.US, "%.2f", player.expectedGoalsOnTarget)}"
     } else {
-        String.format(Locale.US, "%.2f", player.expectedGoals)
+        "—"
     }
-    val displayShots = "${player.shotsTotal} (${player.shotsOnTarget})"
+    val displayShots = if (player.shotsTotal > 0 || player.shotsOnTarget > 0) {
+        "${player.shotsTotal} (${player.shotsOnTarget})"
+    } else {
+        "—"
+    }
     val displayPasses = if (player.passesTotal > 0) {
         "${player.passesAccurate}/${player.passesTotal}"
     } else {
-        "${81 + (seed % 14)}%"
+        "—"
     }
     val displayTouchesDuels = if (player.touches > 0 || player.duelsWon > 0) {
         "${player.touches} • ${player.duelsWon} won"
     } else {
-        "${38 + (seed % 42)} • ${3 + (seed % 7)} won"
+        "—"
     }
 
     val subBadgeText = when {
@@ -4023,29 +4103,31 @@ private fun PlayerTacticalSpotlightCard(
                     }
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                if (player.rating > 0.0) {
+                    Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    color = if (player.isMvp && isPlayedOrLive) KickoffFloodlightVolt else ratingBadgeColor(player.rating),
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, KickoffEmeraldBorder)
-                ) {
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                    Surface(
+                        color = if (player.isMvp && isPlayedOrLive) KickoffFloodlightVolt else ratingBadgeColor(player.rating),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, KickoffEmeraldBorder)
                     ) {
-                        Text(
-                            text = if (isPlayedOrLive) "RATING" else "FORM",
-                            color = if (player.isMvp && isPlayedOrLive) KickoffPitchBlack else KickoffMistSilver,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = String.format(Locale.US, "%.1f", player.rating),
-                            color = if (player.isMvp && isPlayedOrLive) KickoffPitchBlack else KickoffFloodlightWhite,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                text = if (isPlayedOrLive) "RATING" else "FORM",
+                                color = if (player.isMvp && isPlayedOrLive) KickoffPitchBlack else KickoffMistSilver,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = String.format(Locale.US, "%.1f", player.rating),
+                                color = if (player.isMvp && isPlayedOrLive) KickoffPitchBlack else KickoffFloodlightWhite,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
                 }
             }
@@ -4168,7 +4250,7 @@ private fun BenchPlayerCell(
                     )
                 }
             }
-            if (showLiveRating && (player.subbedOnMinute != null || player.goals > 0)) {
+            if (showLiveRating && player.rating > 0.0 && (player.subbedOnMinute != null || player.goals > 0)) {
                 Surface(
                     color = ratingBadgeColor(player.rating),
                     shape = RoundedCornerShape(4.dp),
@@ -5004,7 +5086,11 @@ private fun MatchH2HAndStandingsTabContent(
                             ),
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .clickable { showLiveTable = !showLiveTable }
+                                .tvFocusablePill(
+                                    accentColor = KickoffFloodlightVolt,
+                                    shape = RoundedCornerShape(50),
+                                    onClick = { showLiveTable = !showLiveTable }
+                                )
                                 .testTag("standings_live_table_toggle")
                         ) {
                             Row(
@@ -5347,47 +5433,78 @@ private fun MenaBroadcastChannelCard(
                         fontWeight = FontWeight.ExtraBold
                     )
                     Spacer(modifier = Modifier.width(6.dp))
-                    if (info.isPrimaryBroadcaster) {
+                    val confidenceBadgeLabel = when (info.confidence) {
+                        ChannelConfidence.USER_PLAYLIST -> "In Your Playlist"
+                        ChannelConfidence.INFERRED -> "Typical broadcaster"
+                        ChannelConfidence.CONFIRMED -> "Confirmed"
+                    }
+                    val confidenceBadgeContainer = when (info.confidence) {
+                        ChannelConfidence.USER_PLAYLIST -> KickoffPitchEmerald
+                        ChannelConfidence.CONFIRMED -> KickoffStadiumForest
+                        ChannelConfidence.INFERRED -> KickoffPitchBlack.copy(alpha = 0.55f)
+                    }
+                    val confidenceBadgeTextColor = when (info.confidence) {
+                        ChannelConfidence.USER_PLAYLIST -> KickoffPitchBlack
+                        ChannelConfidence.CONFIRMED -> KickoffFloodlightWhite
+                        ChannelConfidence.INFERRED -> KickoffMistSilver
+                    }
+                    Surface(
+                        color = confidenceBadgeContainer,
+                        shape = RoundedCornerShape(4.dp),
+                        border = BorderStroke(
+                            0.6.dp,
+                            if (info.confidence == ChannelConfidence.INFERRED) KickoffEmeraldBorder else identity.borderColor
+                        )
+                    ) {
+                        Text(
+                            text = confidenceBadgeLabel,
+                            color = confidenceBadgeTextColor,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                        )
+                    }
+                    if (info.qualityBadge.isNotBlank()) {
+                        Spacer(modifier = Modifier.width(6.dp))
                         Surface(
-                            color = KickoffPitchEmerald,
-                            shape = RoundedCornerShape(4.dp)
+                            color = KickoffPitchBlack.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(4.dp),
+                            border = BorderStroke(0.6.dp, identity.borderColor)
                         ) {
                             Text(
-                                text = "PRIMARY FEED",
-                                color = KickoffPitchBlack,
-                                fontSize = 8.sp,
+                                text = info.qualityBadge,
+                                color = KickoffFloodlightVolt,
+                                fontSize = 9.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                             )
                         }
-                        Spacer(modifier = Modifier.width(6.dp))
-                    }
-                    Surface(
-                        color = KickoffPitchBlack.copy(alpha = 0.45f),
-                        shape = RoundedCornerShape(4.dp),
-                        border = BorderStroke(0.6.dp, identity.borderColor)
-                    ) {
-                        Text(
-                            text = info.qualityBadge,
-                            color = KickoffFloodlightVolt,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
                     }
                 }
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "${info.providerGroup} • ${info.commentaryInfo}",
-                    color = KickoffMistSilver,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = info.satelliteInfo,
-                    color = KickoffMistSilver,
-                    fontSize = 10.sp
-                )
+                val subtitleParts = buildList {
+                    if (info.confidence != ChannelConfidence.INFERRED && info.providerGroup.isNotBlank()) {
+                        add(info.providerGroup)
+                    }
+                    if (info.confidence != ChannelConfidence.INFERRED && info.commentaryInfo.isNotBlank()) {
+                        add(info.commentaryInfo)
+                    }
+                }
+                if (subtitleParts.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = subtitleParts.joinToString(" • "),
+                        color = KickoffMistSilver,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (info.confidence != ChannelConfidence.INFERRED && info.satelliteInfo.isNotBlank()) {
+                    Text(
+                        text = info.satelliteInfo,
+                        color = KickoffMistSilver,
+                        fontSize = 10.sp
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.width(10.dp))

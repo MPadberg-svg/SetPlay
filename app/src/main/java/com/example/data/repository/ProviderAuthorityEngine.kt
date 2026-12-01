@@ -1,5 +1,7 @@
 package com.example.data.repository
 
+import java.util.Locale
+
 /**
  * Upstream football data providers ranked by live telemetry authority and VAR accuracy.
  */
@@ -30,17 +32,207 @@ data class ProviderMatchObservation(
 )
 
 /**
+ * Result of deterministic pairwise score and red-card reconciliation between two provider records.
+ */
+data class ScoreResolutionResult(
+    val homeScore: Int?,
+    val awayScore: Int?,
+    val homeRedCards: Int,
+    val awayRedCards: Int,
+    val winningProvider: String,
+    val reason: String
+)
+
+/**
  * Multi-provider conflict resolution engine for Kickoff fixtures.
  *
  * Key Guarantees:
  * 1. **VAR Disallowed-Goal Rollback**: Rather than naively taking `maxOf(homeScore)` across all sources
  *    (which permanently locks a disallowed pre-VAR goal reported by a lower-authority feed like `THESPORTSDB_V1`),
  *    resolves the score pair by weighted provider authority consensus (`API_FOOTBALL_V3` + `ESPN_SCOREBOARD`
- *    outrank stale `THESPORTSDB_V1` pre-VAR scores).
+ *    outrank stale `THESPORTSDB_V1` pre-VAR scores) and pairwise provider authority + observation recency.
  * 2. **Crest & Metadata Preservation**: Preserves high-resolution `/tiny` team badges from `THESPORTSDB_V1`
  *    and merges broadcast channels, fixture IDs, and venue metadata from all contributing providers.
  */
 object ProviderAuthorityEngine {
+
+    /**
+     * Explicit provider authority ranks used for pairwise production reconciliation.
+     */
+    fun authorityRankForProvider(rawProvider: String): Int {
+        val norm = rawProvider.trim().lowercase(Locale.ROOT)
+            .replace("-", "_")
+            .replace(".", "_")
+            .replace(" ", "_")
+        return when {
+            norm.isBlank() -> 20
+            norm.contains("api_football") || norm.contains("apifootball") ||
+                norm.contains("football_data") || norm.contains("footballdata") -> 100
+            norm.contains("edge_worker") || norm.contains("kickoff_edge") || norm == "edge" -> 95
+            norm.contains("sportapi") || norm.contains("sport_api") -> 85
+            norm.contains("espn") -> 80
+            norm.contains("365") || norm.contains("scores_365") -> 70
+            norm.contains("sofascore") -> 65
+            norm.contains("thesportsdb") || norm.contains("sportsdb") || norm == "tsdb" -> 50
+            norm.contains("static_index") || norm.contains("static") || norm.contains("github_pages") -> 40
+            else -> 20
+        }
+    }
+
+    /**
+     * Resolves a canonical provider key from a [FootballMatch], preferring explicit [FootballMatch.sourceProvider]
+     * and falling back to fixture ID prefixes for legacy callers that do not set `sourceProvider`.
+     */
+    fun resolveProviderKey(match: FootballMatch): String {
+        val explicit = match.sourceProvider.trim()
+        if (explicit.isNotBlank()) return explicit
+        val idLower = match.matchId.trim().lowercase(Locale.ROOT)
+        return when {
+            idLower.startsWith("apif_") -> "api_football"
+            idLower.startsWith("fd_") -> "football_data"
+            idLower.startsWith("edge_") -> "edge_worker"
+            idLower.startsWith("sportapi_") -> "sportapi_ai"
+            idLower.startsWith("espn_") -> "espn_soccer"
+            idLower.startsWith("365_") || idLower.startsWith("scores365_") -> "scores_365"
+            idLower.startsWith("sofa_") || idLower.startsWith("sofascore_") -> "sofascore"
+            idLower.startsWith("tsdb_") -> "thesportsdb"
+            idLower.startsWith("static_") -> "static_index"
+            match.apiFootballFixtureId.isNotBlank() -> "api_football"
+            match.espnEventId.isNotBlank() -> "espn_soccer"
+            match.sportsDbEventId.isNotBlank() -> "thesportsdb"
+            else -> "unknown"
+        }
+    }
+
+    fun authorityRankFor(match: FootballMatch): Int {
+        val explicitRank = if (match.sourceProvider.isNotBlank()) {
+            authorityRankForProvider(match.sourceProvider)
+        } else {
+            20
+        }
+        if (explicitRank > 20) return explicitRank
+        return authorityRankForProvider(resolveProviderKey(match))
+    }
+
+    /**
+     * Fast, deterministic pairwise score and red-card reconciler for production fixture merges.
+     *
+     * Rules:
+     * 1. Never blindly takes `maxOf(homeScore/awayScore/redCards)`.
+     * 2. If [candidate] has higher authority than [existing] (and non-null scores), [candidate] wins
+     *    — even if [candidate]'s score or red-card count is lower (enabling VAR rollbacks).
+     * 3. If [candidate] has equal authority to [existing] and `candidate.fetchedAtEpochMs >= existing.fetchedAtEpochMs`
+     *    (and non-null scores), [candidate] wins (same-provider VAR correction).
+     * 4. If [existing] has higher authority than [candidate], keep [existing]'s scores & red cards.
+     * 5. If [existing] has null scores and [candidate] has non-null scores, adopt [candidate]'s scores & red cards.
+     */
+    fun resolvePairwiseScores(
+        existing: FootballMatch,
+        candidate: FootballMatch
+    ): ScoreResolutionResult {
+        val existingProvider = resolveProviderKey(existing)
+        val candidateProvider = resolveProviderKey(candidate)
+        val existingRank = authorityRankFor(existing)
+        val candidateRank = authorityRankFor(candidate)
+
+        val existingHasScores = existing.homeScore != null && existing.awayScore != null
+        val candidateHasScores = candidate.homeScore != null && candidate.awayScore != null
+
+        // Rule 5: Adopt candidate if existing has null scores and candidate has non-null scores
+        if (!existingHasScores && candidateHasScores) {
+            return ScoreResolutionResult(
+                homeScore = candidate.homeScore,
+                awayScore = candidate.awayScore,
+                homeRedCards = candidate.homeRedCards,
+                awayRedCards = candidate.awayRedCards,
+                winningProvider = candidateProvider,
+                reason = "candidate_adopted_missing_existing_score"
+            )
+        }
+
+        // Preserve existing scores when candidate lacks scores
+        if (existingHasScores && !candidateHasScores) {
+            return ScoreResolutionResult(
+                homeScore = existing.homeScore,
+                awayScore = existing.awayScore,
+                homeRedCards = existing.homeRedCards,
+                awayRedCards = existing.awayRedCards,
+                winningProvider = existingProvider,
+                reason = "existing_preserved_missing_candidate_score"
+            )
+        }
+
+        // Neither has complete scores: pick higher authority (or equal-authority newer) for red cards / partial fields
+        if (!existingHasScores && !candidateHasScores) {
+            val candidateWins = candidateRank > existingRank ||
+                (candidateRank == existingRank && candidate.fetchedAtEpochMs >= existing.fetchedAtEpochMs)
+            return if (candidateWins) {
+                ScoreResolutionResult(
+                    homeScore = candidate.homeScore ?: existing.homeScore,
+                    awayScore = candidate.awayScore ?: existing.awayScore,
+                    homeRedCards = candidate.homeRedCards,
+                    awayRedCards = candidate.awayRedCards,
+                    winningProvider = candidateProvider,
+                    reason = "both_scores_null_candidate_authority"
+                )
+            } else {
+                ScoreResolutionResult(
+                    homeScore = existing.homeScore ?: candidate.homeScore,
+                    awayScore = existing.awayScore ?: candidate.awayScore,
+                    homeRedCards = existing.homeRedCards,
+                    awayRedCards = existing.awayRedCards,
+                    winningProvider = existingProvider,
+                    reason = "both_scores_null_existing_authority"
+                )
+            }
+        }
+
+        // Both have non-null scores:
+        // Rule 2: Higher authority candidate wins (including VAR rollbacks to lower score / fewer red cards)
+        if (candidateRank > existingRank) {
+            return ScoreResolutionResult(
+                homeScore = candidate.homeScore,
+                awayScore = candidate.awayScore,
+                homeRedCards = candidate.homeRedCards,
+                awayRedCards = candidate.awayRedCards,
+                winningProvider = candidateProvider,
+                reason = "candidate_higher_authority"
+            )
+        }
+
+        // Rule 4: Higher authority existing wins (weaker provider cannot corrupt primary feed)
+        if (existingRank > candidateRank) {
+            return ScoreResolutionResult(
+                homeScore = existing.homeScore,
+                awayScore = existing.awayScore,
+                homeRedCards = existing.homeRedCards,
+                awayRedCards = existing.awayRedCards,
+                winningProvider = existingProvider,
+                reason = "existing_higher_authority"
+            )
+        }
+
+        // Rule 3: Equal authority -> newer (or equal timestamp) candidate wins (same-provider VAR correction)
+        return if (candidate.fetchedAtEpochMs >= existing.fetchedAtEpochMs) {
+            ScoreResolutionResult(
+                homeScore = candidate.homeScore,
+                awayScore = candidate.awayScore,
+                homeRedCards = candidate.homeRedCards,
+                awayRedCards = candidate.awayRedCards,
+                winningProvider = candidateProvider,
+                reason = "candidate_equal_authority_newer"
+            )
+        } else {
+            ScoreResolutionResult(
+                homeScore = existing.homeScore,
+                awayScore = existing.awayScore,
+                homeRedCards = existing.homeRedCards,
+                awayRedCards = existing.awayRedCards,
+                winningProvider = existingProvider,
+                reason = "existing_equal_authority_newer"
+            )
+        }
+    }
 
     fun resolveMultiProviderFixture(
         observations: List<ProviderMatchObservation>,

@@ -5,11 +5,11 @@ import android.util.Log
 import com.example.data.repository.DataFreshness
 import com.example.data.repository.FootballMatch
 import com.example.data.repository.FootballRepository
+import com.example.data.repository.KickoffTimeEngine
 import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchStatus
 import com.example.data.repository.UserCountryZone
 import com.example.data.repository.UserZoneRegistry
-import com.example.data.repository.formatDynamicKickoffTime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -65,14 +65,38 @@ object KickoffStaticIndexManager {
 
     private data class ScheduleSnapshot(
         val schemaVersion: Int = 1,
+        val minTzdata: String = "2026c",
         val generatedAtEpochMs: Long = 0L,
         val windowStartDate: String = "",
         val windowEndDate: String = "",
+        val coverageByTournament: Map<String, Int> = emptyMap(),
+        val providerCounts: Map<String, Int> = emptyMap(),
         val days: Map<String, List<StaticKickoffFixture>> = emptyMap()
     )
 
     @Volatile
     private var snapshot: ScheduleSnapshot = ScheduleSnapshot()
+
+    val minTzdata: String
+        get() = snapshot.minTzdata
+
+    val coverageByTournament: Map<String, Int>
+        get() = snapshot.coverageByTournament
+
+    val providerCounts: Map<String, Int>
+        get() = snapshot.providerCounts
+
+    /**
+     * Returns all tournament IDs with at least one fixture (`count > 0`) in the active static snapshot.
+     */
+    fun getCoveredTournamentIds(): Set<String> =
+        snapshot.coverageByTournament.filterValues { it > 0 }.keys
+
+    /**
+     * Returns tournament IDs from [allTournamentIds] that are NOT covered by the active static snapshot.
+     */
+    fun getUncoveredTournamentIds(allTournamentIds: Set<String>): Set<String> =
+        allTournamentIds - getCoveredTournamentIds()
 
     @Volatile
     private var diskLoaded: Boolean = false
@@ -211,7 +235,38 @@ object KickoffStaticIndexManager {
         nowMs: Long = System.currentTimeMillis()
     ): List<FootballMatch> {
         val current = snapshot
-        val fixtures = current.days[isoDate.trim()].orEmpty()
+        val trimmedIsoDate = isoDate.trim()
+        val clampedManual = manualOffsetMinutes.coerceIn(-180, 180)
+        val (startUtcMs, endUtcMsExclusive) = KickoffTimeEngine.computeLocalDayUtcRange(
+            localIsoDate = trimmedIsoDate,
+            timeZoneId = zone.timeZoneId,
+            manualOffsetMinutes = clampedManual
+        )
+        val utcBucketKeys = KickoffTimeEngine.utcDateKeysCoveringRange(startUtcMs, endUtcMsExclusive)
+        val candidateKeys = LinkedHashSet<String>(utcBucketKeys.size + 1).apply {
+            addAll(utcBucketKeys)
+            add(trimmedIsoDate)
+        }
+        val dedupedFixtures = LinkedHashMap<String, StaticKickoffFixture>()
+        for (bucketKey in candidateKeys) {
+            val bucket = current.days[bucketKey].orEmpty()
+            for (fixture in bucket) {
+                val matchesWindow = if (fixture.kickoffEpochMs > 0L) {
+                    fixture.kickoffEpochMs in startUtcMs until endUtcMsExclusive
+                } else {
+                    bucketKey == trimmedIsoDate
+                }
+                if (matchesWindow) {
+                    val dedupKey = fixture.canonicalId.ifBlank {
+                        "${fixture.tournamentId}|${fixture.kickoffEpochMs}|${fixture.homeTeamName}|${fixture.awayTeamName}"
+                    }
+                    if (!dedupedFixtures.containsKey(dedupKey)) {
+                        dedupedFixtures[dedupKey] = fixture
+                    }
+                }
+            }
+        }
+        val fixtures = dedupedFixtures.values.toList()
         if (fixtures.isEmpty()) return emptyList()
 
         val generatedAt = current.generatedAtEpochMs
@@ -224,18 +279,18 @@ object KickoffStaticIndexManager {
             val parsedStatus = parseMatchStatus(fixture.status)
             val kickoffEpoch = fixture.kickoffEpochMs
             val localizedKickoffTime = if (kickoffEpoch > 0L) {
-                formatDynamicKickoffTime(
-                    kickoffEpochMs = kickoffEpoch,
-                    zone = zone,
-                    manualOffsetMinutes = manualOffsetMinutes
+                KickoffTimeEngine.formatLocalKickoffTime(
+                    epochMs = kickoffEpoch,
+                    timeZoneId = zone.timeZoneId,
+                    manualOffsetMinutes = clampedManual
                 )
             } else {
                 "TBD"
             }
             val referenceMoroccoTime = if (kickoffEpoch > 0L) {
-                formatDynamicKickoffTime(
-                    kickoffEpochMs = kickoffEpoch,
-                    zone = moroccoZone,
+                KickoffTimeEngine.formatLocalKickoffTime(
+                    epochMs = kickoffEpoch,
+                    timeZoneId = moroccoZone.timeZoneId,
                     manualOffsetMinutes = 0
                 )
             } else {
@@ -255,21 +310,16 @@ object KickoffStaticIndexManager {
             val defaultProvider = catalogItem?.primaryMenaProvider.orEmpty().ifBlank { "beIN Sports" }
             val fallbackChannels = catalogItem?.fallbackMenaPool ?: emptyList()
 
-            val effectiveOffsetMins = zone.getEffectiveOffsetMinutes(
-                com.example.data.repository.SeasonTimeMode.AUTO,
-                if (kickoffEpoch > 0L) kickoffEpoch else nowMs
-            ) + manualOffsetMinutes
-            val sign = if (effectiveOffsetMins >= 0) "+" else "-"
-            val absMins = kotlin.math.abs(effectiveOffsetMins)
-            val offsetLabel = if (absMins % 60 == 0) {
-                "GMT$sign${absMins / 60}"
-            } else {
-                String.format(Locale.US, "GMT%s%d:%02d", sign, absMins / 60, absMins % 60)
-            }
+            val effectiveOffsetMs = KickoffTimeEngine.resolveOffsetMillis(
+                timeZoneId = zone.timeZoneId,
+                epochMs = if (kickoffEpoch > 0L) kickoffEpoch else nowMs,
+                manualOffsetMinutes = clampedManual
+            )
+            val offsetLabel = KickoffTimeEngine.formatOffsetLabel(effectiveOffsetMs)
 
             FootballMatch(
                 matchId = fixture.canonicalId.ifBlank {
-                    "${fixture.tournamentId}|${isoDate}|${fixture.homeTeamName}|${fixture.awayTeamName}"
+                    "${fixture.tournamentId}|${trimmedIsoDate}|${fixture.homeTeamName}|${fixture.awayTeamName}"
                 },
                 tournamentId = fixture.tournamentId,
                 tournamentName = fixture.tournamentName.ifBlank { catalogItem?.name ?: fixture.tournamentId },
@@ -319,12 +369,15 @@ object KickoffStaticIndexManager {
         return try {
             val root = JSONObject(rawJson)
             val schemaVersion = root.optInt("schemaVersion", 1)
+            val minTzdata = root.optString("minTzdata", "2026c").trim().ifBlank { "2026c" }
             val generatedAtEpochMs = root.optLong("generatedAtEpochMs", 0L)
             val windowStartDate = root.optString("windowStartDate", "").trim()
             val windowEndDate = root.optString("windowEndDate", "").trim()
             val daysObj = root.optJSONObject("days") ?: return null
 
             val parsedDays = LinkedHashMap<String, List<StaticKickoffFixture>>()
+            val derivedCoverage = LinkedHashMap<String, Int>()
+            val derivedProviderCounts = LinkedHashMap<String, Int>()
             val keys = daysObj.keys()
             while (keys.hasNext()) {
                 val isoDate = keys.next().trim()
@@ -347,6 +400,12 @@ object KickoffStaticIndexManager {
                     } else {
                         null
                     }
+                    val provider = obj.optString("sourceProvider", "kickoff_static_index").trim()
+
+                    derivedCoverage[tournamentId] = (derivedCoverage[tournamentId] ?: 0) + 1
+                    if (provider.isNotBlank()) {
+                        derivedProviderCounts[provider] = (derivedProviderCounts[provider] ?: 0) + 1
+                    }
 
                     list.add(
                         StaticKickoffFixture(
@@ -367,18 +426,49 @@ object KickoffStaticIndexManager {
                             awayScore = awayScore,
                             stadiumName = obj.optString("stadiumName", "").trim(),
                             espnEventId = obj.optString("espnEventId", "").trim(),
-                            sourceProvider = obj.optString("sourceProvider", "kickoff_static_index").trim()
+                            sourceProvider = provider
                         )
                     )
                 }
                 parsedDays[isoDate] = list
             }
 
+            // Parse optional v2 coverage{} object; fall back to fixture-derived counts for v1 snapshots
+            val parsedCoverage = LinkedHashMap<String, Int>()
+            val coverageObj = root.optJSONObject("coverage")
+            if (coverageObj != null) {
+                val covKeys = coverageObj.keys()
+                while (covKeys.hasNext()) {
+                    val tid = covKeys.next().trim()
+                    if (tid.isNotBlank()) {
+                        parsedCoverage[tid] = coverageObj.optInt(tid, 0).coerceAtLeast(0)
+                    }
+                }
+            }
+            val finalCoverage = if (parsedCoverage.isNotEmpty()) parsedCoverage else derivedCoverage
+
+            // Parse optional v2 providerCounts{} object; fall back to fixture-derived counts for v1 snapshots
+            val parsedProviderCounts = LinkedHashMap<String, Int>()
+            val provObj = root.optJSONObject("providerCounts")
+            if (provObj != null) {
+                val provKeys = provObj.keys()
+                while (provKeys.hasNext()) {
+                    val prov = provKeys.next().trim()
+                    if (prov.isNotBlank()) {
+                        parsedProviderCounts[prov] = provObj.optInt(prov, 0).coerceAtLeast(0)
+                    }
+                }
+            }
+            val finalProviderCounts = if (parsedProviderCounts.isNotEmpty()) parsedProviderCounts else derivedProviderCounts
+
             ScheduleSnapshot(
                 schemaVersion = schemaVersion,
+                minTzdata = minTzdata,
                 generatedAtEpochMs = generatedAtEpochMs,
                 windowStartDate = windowStartDate,
                 windowEndDate = windowEndDate,
+                coverageByTournament = finalCoverage,
+                providerCounts = finalProviderCounts,
                 days = parsedDays
             )
         } catch (e: Exception) {

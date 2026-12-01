@@ -145,7 +145,7 @@ object KickoffEdgeClient {
                 if (tournamentId.isEmpty() || homeName.isEmpty() || awayName.isEmpty()) continue
 
                 val kickoffEpochMs = obj.optLong("kickoffEpochMs", 0L)
-                val status = parseMatchStatus(obj.optString("status", "LIVE"))
+                val status = parseMatchStatus(obj.optString("status", ""))
                 val localizedKickoff = if (kickoffEpochMs > 0L) {
                     formatDynamicKickoffTime(
                         kickoffEpochMs = kickoffEpochMs,
@@ -257,7 +257,7 @@ object KickoffEdgeClient {
         cachedRawJson = ""
     }
 
-    private fun parseMatchStatus(raw: String): MatchStatus {
+    internal fun parseMatchStatus(raw: String): MatchStatus {
         return when (raw.trim().uppercase(Locale.ROOT)) {
             "LIVE" -> MatchStatus.LIVE
             "HALFTIME", "HT" -> MatchStatus.HALFTIME
@@ -265,7 +265,7 @@ object KickoffEdgeClient {
             "POSTPONED", "PPD" -> MatchStatus.POSTPONED
             "CANCELLED", "CANCELED", "CANC" -> MatchStatus.CANCELLED
             "UPCOMING" -> MatchStatus.UPCOMING
-            else -> MatchStatus.LIVE
+            else -> MatchStatus.UPCOMING
         }
     }
 }

@@ -14,6 +14,7 @@ import com.example.data.model.TournamentPreferenceEntity
 import com.example.data.remote.KickoffEdgeClient
 import com.example.data.remote.KickoffStaticIndexManager
 import com.example.ui.home.KickoffUiPreferences
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -26,6 +27,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.Normalizer
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -52,13 +54,19 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     DAY_PLUS_5("+5 Days", 5),
     DAY_PLUS_6("+6 Days", 6);
 
+    private fun resolveTabTimeZone(timeZoneId: String): TimeZone {
+        val nowMs = System.currentTimeMillis()
+        val offsetMs = KickoffTimeEngine.resolveOffsetMillis(timeZoneId, nowMs)
+        return KickoffTimeEngine.buildFixedOffsetTimeZone(offsetMs, timeZoneId)
+    }
+
     fun getDynamicTitle(timeZoneId: String = "Africa/Casablanca"): String {
         return when (this) {
             YESTERDAY -> "Yesterday"
             TODAY -> "Today"
             TOMORROW -> "Tomorrow"
             DAY_PLUS_2, DAY_PLUS_3, DAY_PLUS_4, DAY_PLUS_5, DAY_PLUS_6 -> {
-                val tz = TimeZone.getTimeZone(timeZoneId)
+                val tz = resolveTabTimeZone(timeZoneId)
                 val cal = Calendar.getInstance(tz)
                 cal.add(Calendar.DAY_OF_YEAR, dayOffset)
                 SimpleDateFormat("EEE d", Locale.US).apply {
@@ -69,7 +77,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     }
 
     fun getDynamicDateSubtitle(timeZoneId: String = "Africa/Casablanca"): String {
-        val tz = TimeZone.getTimeZone(timeZoneId)
+        val tz = resolveTabTimeZone(timeZoneId)
         val cal = Calendar.getInstance(tz)
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         return SimpleDateFormat("dd MMM", Locale.US).apply {
@@ -78,7 +86,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     }
 
     fun getDayOfMonthNumber(timeZoneId: String = "Africa/Casablanca"): String {
-        val tz = TimeZone.getTimeZone(timeZoneId)
+        val tz = resolveTabTimeZone(timeZoneId)
         val cal = Calendar.getInstance(tz)
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         return SimpleDateFormat("dd", Locale.US).apply {
@@ -87,7 +95,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     }
 
     fun getMonthShortUpper(timeZoneId: String = "Africa/Casablanca"): String {
-        val tz = TimeZone.getTimeZone(timeZoneId)
+        val tz = resolveTabTimeZone(timeZoneId)
         val cal = Calendar.getInstance(tz)
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         return SimpleDateFormat("MMM", Locale.US).apply {
@@ -96,7 +104,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     }
 
     fun getWeekdayFullUpper(timeZoneId: String = "Africa/Casablanca"): String {
-        val tz = TimeZone.getTimeZone(timeZoneId)
+        val tz = resolveTabTimeZone(timeZoneId)
         val cal = Calendar.getInstance(tz)
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         return SimpleDateFormat("EEEE", Locale.US).apply {
@@ -110,7 +118,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
             TODAY -> "TODAY"
             TOMORROW -> "TOM"
             DAY_PLUS_2, DAY_PLUS_3, DAY_PLUS_4, DAY_PLUS_5, DAY_PLUS_6 -> {
-                val tz = TimeZone.getTimeZone(timeZoneId)
+                val tz = resolveTabTimeZone(timeZoneId)
                 val cal = Calendar.getInstance(tz)
                 cal.add(Calendar.DAY_OF_YEAR, dayOffset)
                 SimpleDateFormat("EEE", Locale.US).apply {
@@ -121,7 +129,7 @@ enum class MatchDayTab(val defaultLabel: String, val dayOffset: Int) {
     }
 
     fun getCompactNavigatorLabel(timeZoneId: String = "Africa/Casablanca"): String {
-        val tz = TimeZone.getTimeZone(timeZoneId)
+        val tz = resolveTabTimeZone(timeZoneId)
         val cal = Calendar.getInstance(tz)
         cal.add(Calendar.DAY_OF_YEAR, dayOffset)
         val datePart = SimpleDateFormat("dd/MM", Locale.US).apply {
@@ -242,6 +250,7 @@ data class FootballMatch(
     val menaProviderName: String = "beIN Sports", // e.g., "beIN Sports", "Arryadia TNT", "SSC Sports", "AD Sports", "SNRT"
     val fallbackMenaChannels: List<String> = emptyList(), // Alternate MENA broadcasters if primary doesn't offer the game
     val sourceTvChannels: List<String> = emptyList(), // Exact TV channel names as provided directly by the upstream source
+    val userPlaylistChannels: List<String> = emptyList(), // Channels verified directly in the user's active IPTV playlist
     val stageOrRound: String = "Regular Season",
     val sportsDbEventId: String = "",
     val espnEventId: String = "",
@@ -318,6 +327,10 @@ class FootballRepository(
         injectedSnapshotDao ?: StreamVaultDatabase.getInstance(appContext).kickoffDaySnapshotDao()
     }
 
+    init {
+        ensureClubAliasDictionaryLoaded(appContext)
+    }
+
     private val httpClient = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(12, TimeUnit.SECONDS)
@@ -373,6 +386,9 @@ class FootballRepository(
     // 8. Per-day in-memory TTL cache keyed by "${isoDateStr}_${zone.countryCode}"
     private val dayMatchesTtlCache = ConcurrentHashMap<String, Pair<Long, List<FootballMatch>>>()
 
+    // 9. Single-flight deduplication map for concurrent fetchMatchesForDay calls
+    private val inFlightDayFetches = ConcurrentHashMap<String, CompletableDeferred<List<FootballMatch>>>()
+
     internal fun passesInternationalQualificationFilter(
         tournament: TournamentCatalogItem,
         homeTeamName: String,
@@ -417,6 +433,22 @@ class FootballRepository(
     }
 
     private val zonePrefsLock = Any()
+
+    init {
+        migrateLegacyMoroccoManualOffsetIfNeeded()
+    }
+
+    private fun migrateLegacyMoroccoManualOffsetIfNeeded() = synchronized(zonePrefsLock) {
+        if (!prefs.getBoolean(KEY_MA_2026C_OFFSET_MIGRATED, false)) {
+            val savedCode = prefs.getString(KEY_SELECTED_COUNTRY_CODE, UserZoneRegistry.DEFAULT_COUNTRY_CODE)
+            val zone = UserZoneRegistry.getZoneByCode(savedCode)
+            val editor = prefs.edit().putBoolean(KEY_MA_2026C_OFFSET_MIGRATED, true)
+            if (zone.countryCode == "MA" && prefs.getInt(KEY_MANUAL_TIME_OFFSET_MINUTES, 0) != 0) {
+                editor.putInt(KEY_MANUAL_TIME_OFFSET_MINUTES, 0)
+            }
+            editor.apply()
+        }
+    }
 
     fun getSelectedCountryZone(): UserCountryZone {
         val savedCode = prefs.getString(KEY_SELECTED_COUNTRY_CODE, UserZoneRegistry.DEFAULT_COUNTRY_CODE)
@@ -738,22 +770,54 @@ class FootballRepository(
         rawFallbackDate: String = ""
     ): Boolean = Companion.doesEventMatchExpectedIsoDate(rawIsoOrDate, expectedIsoDate, rawFallbackDate)
 
-    internal fun areSameClubNames(nameA: String, nameB: String): Boolean {
-        val normA = normalizeTeamNameForMerge(nameA)
-        val normB = normalizeTeamNameForMerge(nameB)
-        if (normA.isBlank() || normB.isBlank()) return false
-        if (normA == normB) return true
-        val aliasesA = canonicalizeClubForTvMatch(nameA)
-        val aliasesB = canonicalizeClubForTvMatch(nameB)
-        if (aliasesA.intersect(aliasesB).isNotEmpty()) return true
-        val tokensA = normA.split(" ").filter { it.length >= 4 }
-        val tokensB = normB.split(" ").filter { it.length >= 4 }
-        if (tokensA.isNotEmpty() && tokensB.isNotEmpty() && tokensA.first() == tokensB.first() &&
-            tokensA.first() !in setOf("real", "united", "city", "sporting", "olympique", "borussia", "athletic", "atletico", "dynamo", "dinamo")
+    internal fun areSameClubNames(nameA: String, nameB: String): Boolean =
+        Companion.areSameClubNames(nameA, nameB)
+
+    /**
+     * O(1) hash-indexed secondary lookup structure for merging large multi-provider match slates
+     * in O(n) total time instead of O(n^2) linear scans.
+     */
+    internal class MatchMergeIndex {
+        private val pairIndex = HashMap<String, String>()
+        private val swappedPairIndex = HashMap<String, String>()
+        private val slotHomeIndex = HashMap<String, String>()
+        private val slotAwayIndex = HashMap<String, String>()
+
+        fun lookupPair(canonicalHome: String, canonicalAway: String): String? =
+            pairIndex["${canonicalHome}__${canonicalAway}"]
+
+        fun lookupSwappedPair(canonicalHome: String, canonicalAway: String): String? =
+            swappedPairIndex["${canonicalHome}__${canonicalAway}"]
+
+        fun lookupSlotHome(tournamentId: String, kickoffTimeFormatted: String, canonicalHome: String): String? =
+            slotHomeIndex["$tournamentId|$kickoffTimeFormatted|H|$canonicalHome"]
+
+        fun lookupSlotAway(tournamentId: String, kickoffTimeFormatted: String, canonicalAway: String): String? =
+            slotAwayIndex["$tournamentId|$kickoffTimeFormatted|A|$canonicalAway"]
+
+        fun register(
+            mergeKey: String,
+            canonicalHome: String,
+            canonicalAway: String,
+            tournamentId: String,
+            kickoffTimeFormatted: String
         ) {
-            return true
+            if (canonicalHome.isNotBlank() && canonicalAway.isNotBlank()) {
+                pairIndex.putIfAbsent("${canonicalHome}__${canonicalAway}", mergeKey)
+                swappedPairIndex.putIfAbsent("${canonicalAway}__${canonicalHome}", mergeKey)
+            }
+            if (tournamentId.isNotBlank() &&
+                kickoffTimeFormatted.isNotBlank() &&
+                !kickoffTimeFormatted.equals("TBD", ignoreCase = true)
+            ) {
+                if (canonicalHome.isNotBlank()) {
+                    slotHomeIndex.putIfAbsent("$tournamentId|$kickoffTimeFormatted|H|$canonicalHome", mergeKey)
+                }
+                if (canonicalAway.isNotBlank()) {
+                    slotAwayIndex.putIfAbsent("$tournamentId|$kickoffTimeFormatted|A|$canonicalAway", mergeKey)
+                }
+            }
         }
-        return false
     }
 
     internal fun findOrBuildMergeKey(
@@ -761,12 +825,66 @@ class FootballRepository(
         homeName: String,
         awayName: String,
         tournamentId: String = "",
-        kickoffTimeFormatted: String = ""
+        kickoffTimeFormatted: String = "",
+        mergeIndex: MatchMergeIndex? = null
     ): String {
         val h = normalizeTeamNameForMerge(homeName).ifBlank { homeName.lowercase(Locale.ROOT).trim() }
         val a = normalizeTeamNameForMerge(awayName).ifBlank { awayName.lowercase(Locale.ROOT).trim() }
         val exactKey = "${h}__${a}"
-        if (mergedMap.containsKey(exactKey)) return exactKey
+        if (mergedMap.containsKey(exactKey)) {
+            mergeIndex?.register(exactKey, h, a, tournamentId, kickoffTimeFormatted)
+            return exactKey
+        }
+
+        if (mergeIndex != null) {
+            val indexedPairKey = mergeIndex.lookupPair(h, a)
+            if (indexedPairKey != null && mergedMap.containsKey(indexedPairKey)) {
+                return indexedPairKey
+            }
+            val hasValidSlot = tournamentId.isNotBlank() &&
+                kickoffTimeFormatted.isNotBlank() &&
+                !kickoffTimeFormatted.equals("TBD", ignoreCase = true)
+            if (hasValidSlot) {
+                val homeSlotKey = mergeIndex.lookupSlotHome(tournamentId, kickoffTimeFormatted, h)
+                if (homeSlotKey != null) {
+                    val existing = mergedMap[homeSlotKey]
+                    if (existing != null &&
+                        existing.tournamentId == tournamentId &&
+                        existing.kickoffTimeFormatted == kickoffTimeFormatted &&
+                        areSameClubNames(existing.homeTeamName, homeName) &&
+                        !Companion.areConflictingClubs(existing.awayTeamName, awayName)
+                    ) {
+                        mergeIndex.register(homeSlotKey, h, a, tournamentId, kickoffTimeFormatted)
+                        return homeSlotKey
+                    }
+                }
+                val awaySlotKey = mergeIndex.lookupSlotAway(tournamentId, kickoffTimeFormatted, a)
+                if (awaySlotKey != null) {
+                    val existing = mergedMap[awaySlotKey]
+                    if (existing != null &&
+                        existing.tournamentId == tournamentId &&
+                        existing.kickoffTimeFormatted == kickoffTimeFormatted &&
+                        areSameClubNames(existing.awayTeamName, awayName) &&
+                        !Companion.areConflictingClubs(existing.homeTeamName, homeName)
+                    ) {
+                        mergeIndex.register(awaySlotKey, h, a, tournamentId, kickoffTimeFormatted)
+                        return awaySlotKey
+                    }
+                }
+                val swappedKey = mergeIndex.lookupSwappedPair(h, a)
+                if (swappedKey != null) {
+                    val existing = mergedMap[swappedKey]
+                    if (existing != null &&
+                        existing.tournamentId == tournamentId &&
+                        existing.kickoffTimeFormatted == kickoffTimeFormatted
+                    ) {
+                        return swappedKey
+                    }
+                }
+            }
+            mergeIndex.register(exactKey, h, a, tournamentId, kickoffTimeFormatted)
+            return exactKey
+        }
 
         for ((existingKey, existingMatch) in mergedMap) {
             if (areSameClubNames(existingMatch.homeTeamName, homeName) &&
@@ -782,8 +900,10 @@ class FootballRepository(
             for ((existingKey, existingMatch) in mergedMap) {
                 if (existingMatch.tournamentId == tournamentId &&
                     existingMatch.kickoffTimeFormatted == kickoffTimeFormatted &&
-                    (areSameClubNames(existingMatch.homeTeamName, homeName) ||
-                        areSameClubNames(existingMatch.awayTeamName, awayName))
+                    ((areSameClubNames(existingMatch.homeTeamName, homeName) &&
+                        !Companion.areConflictingClubs(existingMatch.awayTeamName, awayName)) ||
+                        (areSameClubNames(existingMatch.awayTeamName, awayName) &&
+                            !Companion.areConflictingClubs(existingMatch.homeTeamName, homeName)))
                 ) {
                     return existingKey
                 }
@@ -800,70 +920,74 @@ class FootballRepository(
     internal fun canonicalizeClubForTvMatch(rawName: String): Set<String> {
         val norm = normalizeTeamNameForMerge(rawName)
         if (norm.isBlank()) return emptySet()
-        val aliases = mutableSetOf(norm)
+        val spaced = norm.replace("_", " ")
+        val aliases = mutableSetOf(norm, spaced)
         when {
-            norm.contains("manchester city") || norm == "man city" || norm == "mancity" -> {
+            spaced.contains("manchester city") || spaced == "man city" || spaced == "mancity" -> {
                 aliases.addAll(listOf("manchester city", "man city"))
             }
-            norm.contains("manchester united") || norm == "man utd" || norm == "man united" -> {
+            spaced.contains("manchester united") || spaced == "man utd" || spaced == "man united" -> {
                 aliases.addAll(listOf("manchester united", "man utd", "man united"))
             }
-            norm.contains("paris saint") || norm == "psg" || norm == "paris sg" -> {
+            spaced.contains("paris saint") || spaced == "psg" || spaced == "paris sg" -> {
                 aliases.addAll(listOf("paris saint germain", "paris sg", "psg"))
             }
-            norm.contains("internazionale") || norm == "inter" || norm == "inter milan" -> {
+            norm == "inter_milan" || spaced == "inter milan" -> {
                 aliases.addAll(listOf("internazionale", "inter milan", "inter"))
             }
-            norm.contains("feyenoord") -> {
+            spaced.contains("feyenoord") -> {
                 aliases.addAll(listOf("feyenoord", "feyenoord rotterdam"))
             }
-            norm.contains("atletico madrid") || norm == "atletico" || norm == "atl madrid" -> {
+            spaced.contains("atletico madrid") || spaced == "atletico" || spaced == "atl madrid" -> {
                 aliases.addAll(listOf("atletico madrid", "atletico"))
             }
-            norm.contains("athletic bilbao") || norm == "athletic" -> {
+            spaced.contains("athletic bilbao") || spaced == "athletic" -> {
                 aliases.addAll(listOf("athletic bilbao", "athletic club", "athletic"))
             }
-            norm.contains("tottenham") || norm == "spurs" -> {
+            spaced.contains("tottenham") || spaced == "spurs" -> {
                 aliases.addAll(listOf("tottenham hotspur", "tottenham", "spurs"))
             }
-            norm.contains("bayern") -> {
+            spaced.contains("bayern") -> {
                 aliases.addAll(listOf("bayern munich", "bayern munchen", "bayern"))
             }
-            norm.contains("dortmund") || norm == "bvb" -> {
+            spaced.contains("dortmund") || spaced == "bvb" -> {
                 aliases.addAll(listOf("borussia dortmund", "dortmund"))
             }
-            norm.contains("leverkusen") -> {
+            spaced.contains("leverkusen") -> {
                 aliases.addAll(listOf("bayer leverkusen", "leverkusen"))
             }
-            norm.contains("monchengladbach") || norm.contains("gladbach") -> {
+            spaced.contains("monchengladbach") || spaced.contains("gladbach") -> {
                 aliases.addAll(listOf("borussia monchengladbach", "monchengladbach", "gladbach"))
             }
-            norm.contains("barcelona") || norm == "barca" -> {
+            spaced.contains("barcelona") || spaced == "barca" -> {
                 aliases.addAll(listOf("barcelona", "barca"))
             }
-            norm.contains("real madrid") -> {
+            spaced.contains("real madrid") -> {
                 aliases.add("real madrid")
             }
-            norm.contains("lille") -> {
+            spaced.contains("lille") -> {
                 aliases.addAll(listOf("lille", "losc lille", "losc"))
             }
-            norm.contains("bodo") -> {
+            spaced.contains("bodo") -> {
                 aliases.addAll(listOf("bodo glimt", "bodo"))
             }
-            norm.contains("raja") -> {
+            spaced.contains("raja") -> {
                 aliases.addAll(listOf("raja", "raja casablanca", "raja athletic"))
             }
-            norm.contains("wydad") -> {
+            spaced.contains("wydad") -> {
                 aliases.addAll(listOf("wydad", "wydad casablanca"))
             }
-            norm.contains("far rabat") || norm == "far" -> {
-                aliases.addAll(listOf("far rabat", "far"))
+            spaced.contains("far rabat") || spaced == "far" -> {
+                aliases.addAll(listOf("far rabat", "as far", "far"))
             }
-            norm.contains("berkane") -> {
-                aliases.addAll(listOf("berkane", "renaissance berkane"))
+            spaced.contains("berkane") -> {
+                aliases.addAll(listOf("berkane", "rs berkane", "renaissance berkane"))
             }
-            norm.contains("ahly") && !norm.contains("shabab") && !norm.contains("jeddah") -> {
-                aliases.addAll(listOf("ahly", "ahly cairo"))
+            norm == "al_ahly_egypt" -> {
+                aliases.addAll(listOf("al ahly", "ahly", "ahly cairo"))
+            }
+            norm == "al_ahli_ksa" -> {
+                aliases.addAll(listOf("al ahli", "al ahli jeddah", "al ahli saudi"))
             }
         }
         return aliases
@@ -1127,13 +1251,45 @@ class FootballRepository(
         val zone = getSelectedCountryZone()
         val seasonMode = getSelectedSeasonTimeMode()
         val manualOffsetMinutes = getManualTimeOffsetMinutes()
-        val effectiveOffsetMinutes = zone.getEffectiveOffsetMinutes(seasonMode, nowMs) + manualOffsetMinutes
-        return java.util.SimpleTimeZone(effectiveOffsetMinutes * 60_000, zone.timeZoneId)
+        val effectiveOffsetMs = if (seasonMode == SeasonTimeMode.AUTO) {
+            KickoffTimeEngine.resolveOffsetMillis(zone.timeZoneId, nowMs, manualOffsetMinutes)
+        } else {
+            (zone.getEffectiveOffsetMinutes(seasonMode, nowMs) + manualOffsetMinutes) * 60_000
+        }
+        return KickoffTimeEngine.buildFixedOffsetTimeZone(effectiveOffsetMs, zone.timeZoneId)
     }
 
     suspend fun fetchMatchesForDay(
         dayTab: MatchDayTab,
         forceLiveRefresh: Boolean = false
+    ): List<FootballMatch> {
+        val zone = getSelectedCountryZone()
+        val seasonMode = getSelectedSeasonTimeMode()
+        val manualOffsetMinutes = if (seasonMode == SeasonTimeMode.AUTO) getManualTimeOffsetMinutes() else 0
+        val flightKey = "${dayTab.name}_${zone.countryCode}_${manualOffsetMinutes}_${forceLiveRefresh}"
+        val newDeferred = CompletableDeferred<List<FootballMatch>>()
+        val existingDeferred = inFlightDayFetches.putIfAbsent(flightKey, newDeferred)
+        if (existingDeferred != null) {
+            return existingDeferred.await()
+        }
+        return try {
+            val result = fetchMatchesForDayInternal(
+                dayTab = dayTab,
+                forceLiveRefresh = forceLiveRefresh
+            )
+            newDeferred.complete(result)
+            result
+        } catch (t: Throwable) {
+            newDeferred.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightDayFetches.remove(flightKey, newDeferred)
+        }
+    }
+
+    private suspend fun fetchMatchesForDayInternal(
+        dayTab: MatchDayTab,
+        forceLiveRefresh: Boolean
     ): List<FootballMatch> = withContext(Dispatchers.IO) {
         val nowMs = System.currentTimeMillis()
         val effectiveTz = resolveEffectiveUserTimeZone(nowMs)
@@ -1171,13 +1327,102 @@ class FootballRepository(
             nowMs = nowMs
         )
 
-        // For non-TODAY days when not force-refreshing, return fresh static schedule immediately with ZERO upstream API calls
+        // For non-TODAY days when not force-refreshing, inspect static snapshot tournament coverage:
+        // - If all configured tournaments are covered, return fresh static schedule immediately with ZERO upstream API calls.
+        // - If some tournaments are uncovered (e.g., MENA/CAF missing when snapshot only has Football-Data Europe Top 5),
+        //   keep staticMatches as the base and run targeted Tier 2/fallback fetches ONLY for the uncovered tournaments.
         if (dayTab != MatchDayTab.TODAY &&
             !forceLiveRefresh &&
             staticMatches.isNotEmpty() &&
             staticMatches.none { it.dataFreshness == DataFreshness.STALE }
         ) {
-            val filteredStatic = staticMatches
+            val allConfiguredTournamentIds = ALL_TOURNAMENTS.map { it.tournamentId }.toSet()
+            val uncoveredTournamentIds = KickoffStaticIndexManager.getUncoveredTournamentIds(allConfiguredTournamentIds)
+            val supplementedMatches = if (uncoveredTournamentIds.isEmpty()) {
+                emptyList()
+            } else {
+                supervisorScope {
+                    val uncoveredTournaments = ALL_TOURNAMENTS.filter { it.tournamentId in uncoveredTournamentIds }
+                    val espnUncovered = if (sourceMonitor.isProviderAllowed(KickoffProviderId.ESPN_SOCCER, nowMs)) {
+                        uncoveredTournaments
+                            .filter { it.espnSlug.isNotBlank() }
+                            .map { tournament ->
+                                async {
+                                    runCatching { fetchEspnLeagueScoreboard(tournament, espnDateStr, isoDateStr, dayTab) }
+                                        .getOrDefault(emptyList())
+                                        .map { it.copy(sourceProvider = it.sourceProvider.ifBlank { KickoffProviderId.ESPN_SOCCER.id }) }
+                                }
+                            }
+                            .awaitAll()
+                            .flatten()
+                    } else {
+                        emptyList()
+                    }
+                    val coveredByEspn = espnUncovered.map { it.tournamentId }.toSet()
+                    val stillUncovered = uncoveredTournaments.filter {
+                        it.tournamentId !in coveredByEspn && it.sportsDbLeagueId.isNotBlank()
+                    }
+                    val tsdbUncovered = if (stillUncovered.isNotEmpty() &&
+                        sourceMonitor.isProviderAllowed(KickoffProviderId.THESPORTSDB, nowMs)
+                    ) {
+                        stillUncovered
+                            .map { tournament ->
+                                async {
+                                    runCatching { fetchTheSportsDbLeagueEvents(isoDateStr, tournament.sportsDbLeagueId, dayTab) }
+                                        .getOrDefault(emptyList())
+                                        .map { it.copy(sourceProvider = it.sourceProvider.ifBlank { KickoffProviderId.THESPORTSDB.id }) }
+                                }
+                            }
+                            .awaitAll()
+                            .flatten()
+                    } else {
+                        emptyList()
+                    }
+                    espnUncovered + tsdbUncovered
+                }
+            }
+
+            val nonTodayMergedMap = LinkedHashMap<String, FootballMatch>()
+            val nonTodayMergeIndex = MatchMergeIndex()
+            for (staticMatch in staticMatches) {
+                val key = findOrBuildMergeKey(
+                    nonTodayMergedMap,
+                    staticMatch.homeTeamName,
+                    staticMatch.awayTeamName,
+                    staticMatch.tournamentId,
+                    staticMatch.kickoffTimeFormatted,
+                    nonTodayMergeIndex
+                )
+                val existing = nonTodayMergedMap[key]
+                nonTodayMergedMap[key] = if (existing == null) {
+                    staticMatch
+                } else {
+                    mergeMatchRecords(primaryLive = existing, badgeAndTvSource = staticMatch)
+                }
+            }
+            for (extraMatch in supplementedMatches) {
+                val key = findOrBuildMergeKey(
+                    nonTodayMergedMap,
+                    extraMatch.homeTeamName,
+                    extraMatch.awayTeamName,
+                    extraMatch.tournamentId,
+                    extraMatch.kickoffTimeFormatted,
+                    nonTodayMergeIndex
+                )
+                val existing = nonTodayMergedMap[key]
+                nonTodayMergedMap[key] = if (existing == null) {
+                    extraMatch
+                } else {
+                    val preferExtra = shouldPreferCandidateLiveState(existing = existing, candidate = extraMatch)
+                    if (preferExtra) {
+                        mergeMatchRecords(primaryLive = extraMatch, badgeAndTvSource = existing)
+                    } else {
+                        mergeMatchRecords(primaryLive = existing, badgeAndTvSource = extraMatch)
+                    }
+                }
+            }
+
+            val filteredStatic = nonTodayMergedMap.values
                 .filter { it.tournamentId in APPROVED_TIER_1_TOURNAMENT_IDS }
                 .map { match -> synchronizeElapsedMatchClock(match, dayTab) }
             if (filteredStatic.isNotEmpty()) {
@@ -1190,10 +1435,15 @@ class FootballRepository(
                     manualOffsetMinutes = if (seasonMode == SeasonTimeMode.AUTO) manualOffset else null,
                     playlistLiveStreamsSnapshot = liveStreamsSnapshot
                 ).map { match ->
-                    match.copy(dataFreshness = DataFreshness.CACHED)
+                    if (match.tournamentId in uncoveredTournamentIds) {
+                        match
+                    } else {
+                        match.copy(dataFreshness = DataFreshness.CACHED)
+                    }
                 }
+                val isDegradedStaticRun = uncoveredTournamentIds.isNotEmpty() && supplementedMatches.isEmpty()
                 dayMatchesTtlCache[cacheKey] = nowMs to resolvedStatic
-                persistDaySnapshot(isoDateStr, resolvedStatic, nowMs)
+                persistDaySnapshot(isoDateStr, resolvedStatic, nowMs, isDegradedRun = isDegradedStaticRun)
                 return@withContext resolvedStatic
             }
         }
@@ -1214,13 +1464,15 @@ class FootballRepository(
                 }
                 if (baseSlate.isNotEmpty() || edgeLiveMatches.isNotEmpty()) {
                     val edgeMergedMap = LinkedHashMap<String, FootballMatch>()
+                    val edgeMergeIndex = MatchMergeIndex()
                     for (baseMatch in baseSlate) {
                         val key = findOrBuildMergeKey(
                             edgeMergedMap,
                             baseMatch.homeTeamName,
                             baseMatch.awayTeamName,
                             baseMatch.tournamentId,
-                            baseMatch.kickoffTimeFormatted
+                            baseMatch.kickoffTimeFormatted,
+                            edgeMergeIndex
                         )
                         edgeMergedMap[key] = baseMatch
                     }
@@ -1230,7 +1482,8 @@ class FootballRepository(
                             liveMatch.homeTeamName,
                             liveMatch.awayTeamName,
                             liveMatch.tournamentId,
-                            liveMatch.kickoffTimeFormatted
+                            liveMatch.kickoffTimeFormatted,
+                            edgeMergeIndex
                         )
                         val existing = edgeMergedMap[key]
                         edgeMergedMap[key] = if (existing == null) {
@@ -1258,8 +1511,9 @@ class FootballRepository(
                             playlistLiveStreamsSnapshot = liveStreamsSnapshot
                         )
                         val edgeCompletedMs = System.currentTimeMillis()
+                        val isDegradedEdgeRun = staticMatches.isEmpty() && resolvedEdge.size < 3
                         dayMatchesTtlCache[cacheKey] = edgeCompletedMs to resolvedEdge
-                        persistDaySnapshot(isoDateStr, resolvedEdge, edgeCompletedMs)
+                        persistDaySnapshot(isoDateStr, resolvedEdge, edgeCompletedMs, isDegradedRun = isDegradedEdgeRun)
                         return@withContext resolvedEdge
                     }
                 }
@@ -1428,10 +1682,11 @@ class FootballRepository(
         )
 
         val mergedMap = LinkedHashMap<String, FootballMatch>()
+        val mergeIndex = MatchMergeIndex()
 
         // Step 0: Seed with Va2 static schedule snapshot first so live overlays enrich/replace scores cleanly
         for (staticMatch in staticMatches) {
-            val key = findOrBuildMergeKey(mergedMap, staticMatch.homeTeamName, staticMatch.awayTeamName, staticMatch.tournamentId, staticMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, staticMatch.homeTeamName, staticMatch.awayTeamName, staticMatch.tournamentId, staticMatch.kickoffTimeFormatted, mergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = staticMatch
@@ -1442,7 +1697,7 @@ class FootballRepository(
 
         // Step 1: Seed with TheSportsDB v1 fixtures (authoritative for `/tiny` badges & `idEvent`)
         for (tsdbMatch in parallelResults.sportsDbMatches) {
-            val key = findOrBuildMergeKey(mergedMap, tsdbMatch.homeTeamName, tsdbMatch.awayTeamName, tsdbMatch.tournamentId, tsdbMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, tsdbMatch.homeTeamName, tsdbMatch.awayTeamName, tsdbMatch.tournamentId, tsdbMatch.kickoffTimeFormatted, mergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = tsdbMatch
@@ -1453,7 +1708,7 @@ class FootballRepository(
 
         // Step 2: Merge SportAPI.ai fixtures & real-time live scores (authoritative for live scores, minute clock & `1H`/`HT`/`2H`/`FT` status)
         for (sportApiMatch in parallelResults.sportApiMatches) {
-            val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted, mergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = sportApiMatch
@@ -1464,7 +1719,7 @@ class FootballRepository(
 
         // Step 3: Supplement with API-Football, Football-Data.org, 365Scores & ESPN real-time scoreboard fixtures
         for (extraMatch in (parallelResults.apiFootballMatches + parallelResults.footballDataMatches + parallelResults.scores365Matches + parallelResults.espnMatches)) {
-            val key = findOrBuildMergeKey(mergedMap, extraMatch.homeTeamName, extraMatch.awayTeamName, extraMatch.tournamentId, extraMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, extraMatch.homeTeamName, extraMatch.awayTeamName, extraMatch.tournamentId, extraMatch.kickoffTimeFormatted, mergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = extraMatch
@@ -1523,8 +1778,17 @@ class FootballRepository(
                 dataFreshness = freshness
             )
         }
+        val anyProviderOpen = KickoffProviderId.entries.any {
+            sourceMonitor.getCircuitState(it) == CircuitState.OPEN
+        }
+        val contributingProviders = stampedMatches
+            .map { it.sourceProvider }
+            .filter { it.isNotBlank() }
+            .distinct()
+            .size
+        val isDegradedRun = anyProviderOpen || (staticMatches.isEmpty() && contributingProviders <= 1)
         dayMatchesTtlCache[cacheKey] = fetchCompletedMs to stampedMatches
-        persistDaySnapshot(isoDateStr, stampedMatches, fetchCompletedMs)
+        persistDaySnapshot(isoDateStr, stampedMatches, fetchCompletedMs, isDegradedRun = isDegradedRun)
         stampedMatches
     }
 
@@ -1704,13 +1968,47 @@ class FootballRepository(
         }.getOrDefault(emptyList())
     }
 
-    private suspend fun persistDaySnapshot(
+    /**
+     * Non-shrinking Room snapshot write guard:
+     * - Always persists when [existingMatchCount] == 0 or [incomingMatchCount] >= [existingMatchCount].
+     * - Rejects writes when [isDegradedRun] is true, [incomingMatchCount] < [existingMatchCount],
+     *   and the existing snapshot is fresher than 6 hours so a partial/degraded single-provider run
+     *   never overwrites a richer recent Room snapshot.
+     */
+    internal fun shouldPersistSnapshotUpdate(
+        existingMatchCount: Int,
+        existingFetchedAtMs: Long,
+        incomingMatchCount: Int,
+        nowMs: Long,
+        isDegradedRun: Boolean
+    ): Boolean {
+        if (incomingMatchCount <= 0) return false
+        if (existingMatchCount <= 0 || incomingMatchCount >= existingMatchCount) return true
+        if (isDegradedRun && (nowMs - existingFetchedAtMs) < 6L * 3600_000L) {
+            return false
+        }
+        return true
+    }
+
+    internal suspend fun persistDaySnapshot(
         isoDateStr: String,
         matches: List<FootballMatch>,
-        fetchedAtMs: Long
+        fetchedAtMs: Long,
+        isDegradedRun: Boolean = false
     ) = withContext(Dispatchers.IO) {
         if (matches.isEmpty()) return@withContext
         runCatching {
+            val existingSnapshot = kickoffDaySnapshotDao.getSnapshotOnce(isoDateStr)
+            if (!shouldPersistSnapshotUpdate(
+                    existingMatchCount = existingSnapshot?.matchCount ?: 0,
+                    existingFetchedAtMs = existingSnapshot?.fetchedAtEpochMs ?: 0L,
+                    incomingMatchCount = matches.size,
+                    nowMs = fetchedAtMs,
+                    isDegradedRun = isDegradedRun
+                )
+            ) {
+                return@withContext
+            }
             val payloadJson = serializeDayMatchesToJson(matches)
             val sourceSummary = matches.mapNotNull { it.sourceProvider.takeIf { s -> s.isNotBlank() } }
                 .distinct()
@@ -1881,17 +2179,21 @@ class FootballRepository(
             primaryLive.liveMinuteOrBadge
         }
 
-        val resolvedHomeScore = when {
-            primaryLive.status == MatchStatus.UPCOMING -> null
-            primaryLive.homeScore != null && badgeAndTvSource.homeScore != null ->
-                maxOf(primaryLive.homeScore, badgeAndTvSource.homeScore)
-            else -> primaryLive.homeScore ?: badgeAndTvSource.homeScore
+        // Resolve scores and red cards via ProviderAuthorityEngine so VAR disallowed-goal and
+        // red-card reversals roll back cleanly instead of locking forever via maxOf(...)
+        val scoreResolution = ProviderAuthorityEngine.resolvePairwiseScores(
+            existing = badgeAndTvSource,
+            candidate = primaryLive
+        )
+        val resolvedHomeScore = if (primaryLive.status == MatchStatus.UPCOMING) {
+            null
+        } else {
+            scoreResolution.homeScore
         }
-        val resolvedAwayScore = when {
-            primaryLive.status == MatchStatus.UPCOMING -> null
-            primaryLive.awayScore != null && badgeAndTvSource.awayScore != null ->
-                maxOf(primaryLive.awayScore, badgeAndTvSource.awayScore)
-            else -> primaryLive.awayScore ?: badgeAndTvSource.awayScore
+        val resolvedAwayScore = if (primaryLive.status == MatchStatus.UPCOMING) {
+            null
+        } else {
+            scoreResolution.awayScore
         }
 
         return primaryLive.copy(
@@ -1912,8 +2214,8 @@ class FootballRepository(
             halfTimeScore = primaryLive.halfTimeScore ?: badgeAndTvSource.halfTimeScore,
             fullTimeScore = primaryLive.fullTimeScore ?: badgeAndTvSource.fullTimeScore,
             goalScorersSummary = primaryLive.goalScorersSummary ?: badgeAndTvSource.goalScorersSummary,
-            homeRedCards = maxOf(primaryLive.homeRedCards, badgeAndTvSource.homeRedCards),
-            awayRedCards = maxOf(primaryLive.awayRedCards, badgeAndTvSource.awayRedCards),
+            homeRedCards = scoreResolution.homeRedCards,
+            awayRedCards = scoreResolution.awayRedCards,
             kickoffEpochMs = if (primaryLive.kickoffEpochMs > 0L) primaryLive.kickoffEpochMs else badgeAndTvSource.kickoffEpochMs,
             sourceProvider = primaryLive.sourceProvider.ifBlank { badgeAndTvSource.sourceProvider },
             fetchedAtEpochMs = maxOf(primaryLive.fetchedAtEpochMs, badgeAndTvSource.fetchedAtEpochMs),
@@ -2152,10 +2454,11 @@ class FootballRepository(
     ): List<FootballMatch> {
         if (matches.isEmpty()) return emptyList()
         val sampleDay = matches.first().dayTab
-        val cal = Calendar.getInstance(TimeZone.getTimeZone("Africa/Casablanca"))
+        val effectiveTz = resolveEffectiveUserTimeZone()
+        val cal = Calendar.getInstance(effectiveTz)
         cal.add(Calendar.DAY_OF_YEAR, sampleDay.dayOffset)
         val isoDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("Africa/Casablanca")
+            timeZone = effectiveTz
         }.format(cal.time)
         val cachedTv = sofascoreDayTvCache["${isoDateStr}_${zone.countryCode}"]?.second.orEmpty() +
             sportsDbTvCache[isoDateStr]?.second.orEmpty()
@@ -2237,10 +2540,11 @@ class FootballRepository(
         val liveSnapshot = loadActivePlaylistLiveStreamsSnapshot()
         return withContext(Dispatchers.Default) {
             val sampleDay = matches.first().dayTab
-            val cal = Calendar.getInstance(TimeZone.getTimeZone("Africa/Casablanca"))
+            val effectiveTz = resolveEffectiveUserTimeZone()
+            val cal = Calendar.getInstance(effectiveTz)
             cal.add(Calendar.DAY_OF_YEAR, sampleDay.dayOffset)
             val isoDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-                timeZone = TimeZone.getTimeZone("Africa/Casablanca")
+                timeZone = effectiveTz
             }.format(cal.time)
             val cachedTv = sofascoreDayTvCache["${isoDateStr}_${zone.countryCode}"]?.second.orEmpty() +
                 sportsDbTvCache[isoDateStr]?.second.orEmpty()
@@ -2543,6 +2847,7 @@ class FootballRepository(
             menaProviderName = providerName,
             fallbackMenaChannels = fallbackList,
             sourceTvChannels = (menaChannelsFromTvDb + upstreamSourceChannels).distinct(),
+            userPlaylistChannels = formattedPlaylistChannels.distinct(),
             halfTimeScore = realHt,
             fullTimeScore = realFt
         )
@@ -2979,6 +3284,26 @@ class FootballRepository(
         existingMatches = existingMatches
     )
 
+    /**
+     * Returns `true` ONLY when [matches] contains at least one live/halftime match or an upcoming
+     * match within the active kickoff window (`nowMs - 3h` .. `nowMs + 15m`), allowing idle
+     * schedules to skip upstream polling cleanly to protect API quotas and battery.
+     */
+    internal fun shouldPollLiveWindow(
+        matches: List<FootballMatch>,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (matches.isEmpty()) return false
+        val windowStartMs = nowMs - 10_800_000L
+        val windowEndMs = nowMs + 900_000L
+        return matches.any { match ->
+            match.status == MatchStatus.LIVE ||
+                match.status == MatchStatus.HALFTIME ||
+                (match.status == MatchStatus.UPCOMING &&
+                    match.kickoffEpochMs in windowStartMs..windowEndMs)
+        }
+    }
+
     suspend fun pollLiveScoresAndMinutes(
         dayTab: MatchDayTab,
         existingMatches: List<FootballMatch>
@@ -2987,55 +3312,142 @@ class FootballRepository(
             return@withContext fetchMatchesForDay(dayTab = dayTab, forceLiveRefresh = true)
         }
 
-        val calendar = Calendar.getInstance(TimeZone.getTimeZone("Africa/Casablanca"))
+        val nowMs = System.currentTimeMillis()
+        if (!shouldPollLiveWindow(existingMatches, nowMs)) {
+            return@withContext existingMatches
+        }
+
+        val zone = getSelectedCountryZone()
+        val seasonMode = getSelectedSeasonTimeMode()
+        val manualOffset = if (seasonMode == SeasonTimeMode.AUTO) getManualTimeOffsetMinutes() else 0
+        val effectiveTz = resolveEffectiveUserTimeZone(nowMs)
+        val calendar = Calendar.getInstance(effectiveTz)
         calendar.add(Calendar.DAY_OF_YEAR, dayTab.dayOffset)
         val targetDate = calendar.time
 
         val espnDateStr = SimpleDateFormat("yyyyMMdd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("Africa/Casablanca")
+            timeZone = effectiveTz
         }.format(targetDate)
 
         val isoDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-            timeZone = TimeZone.getTimeZone("Africa/Casablanca")
+            timeZone = effectiveTz
         }.format(targetDate)
+
+        // Edge-First Live Overlay: try Cloudflare Worker /v1/live before fanning out to upstream providers
+        if (KickoffEdgeClient.isConfigured()) {
+            val edgeLiveMatches = KickoffEdgeClient.fetchLiveDelta(
+                okHttpClient = IptvRepository.syncOkHttpClient,
+                zone = zone,
+                manualOffsetMinutes = manualOffset
+            )
+            if (edgeLiveMatches != null) {
+                val edgeMergedMap = LinkedHashMap<String, FootballMatch>()
+                val edgeMergeIndex = MatchMergeIndex()
+                for (existing in existingMatches) {
+                    val key = findOrBuildMergeKey(
+                        edgeMergedMap,
+                        existing.homeTeamName,
+                        existing.awayTeamName,
+                        existing.tournamentId,
+                        existing.kickoffTimeFormatted,
+                        edgeMergeIndex
+                    )
+                    edgeMergedMap[key] = existing
+                }
+                for (liveMatch in edgeLiveMatches) {
+                    val key = findOrBuildMergeKey(
+                        edgeMergedMap,
+                        liveMatch.homeTeamName,
+                        liveMatch.awayTeamName,
+                        liveMatch.tournamentId,
+                        liveMatch.kickoffTimeFormatted,
+                        edgeMergeIndex
+                    )
+                    val existing = edgeMergedMap[key]
+                    edgeMergedMap[key] = if (existing == null) {
+                        liveMatch
+                    } else {
+                        val preferEdge = shouldPreferCandidateLiveState(existing = existing, candidate = liveMatch)
+                        if (preferEdge) {
+                            mergeMatchRecords(primaryLive = liveMatch, badgeAndTvSource = existing)
+                        } else {
+                            mergeMatchRecords(primaryLive = existing, badgeAndTvSource = liveMatch)
+                        }
+                    }
+                }
+                val tvBroadcasts = sportsDbTvCache[isoDateStr]?.second.orEmpty()
+                val syncedEdge = edgeMergedMap.values.map { match ->
+                    synchronizeElapsedMatchClock(match, dayTab)
+                }
+                val liveStreamsSnapshot = loadActivePlaylistLiveStreamsSnapshot()
+                return@withContext resolveDayMatchesTvChannelsWithMenaPriority(
+                    matches = syncedEdge,
+                    tvBroadcasts = tvBroadcasts,
+                    zone = zone,
+                    seasonTimeMode = seasonMode,
+                    manualOffsetMinutes = if (seasonMode == SeasonTimeMode.AUTO) manualOffset else null,
+                    playlistLiveStreamsSnapshot = liveStreamsSnapshot
+                )
+            }
+        }
 
         val (sportApiLiveMatches, espnLiveMatches, extraScoreboardMatches, sportsDbDayMatches) = supervisorScope {
             val sportApiLiveDeferred = async {
-                runCatching {
-                    val liveFeed = if (dayTab == MatchDayTab.TODAY) {
-                        fetchSportApiAiLiveMatches(isoDateStr, dayTab)
-                    } else {
-                        emptyList()
-                    }
-                    val dayFeed = fetchSportApiAiDayMatches(isoDateStr, dayTab, forceLiveRefresh = true)
-                    // Prefer dedicated live feed entries first, followed by day feed
-                    (liveFeed + dayFeed)
-                }.getOrDefault(emptyList())
+                if (sourceMonitor.isProviderAllowed(KickoffProviderId.SPORT_API_AI, nowMs)) {
+                    runCatching {
+                        val liveFeed = if (dayTab == MatchDayTab.TODAY) {
+                            fetchSportApiAiLiveMatches(isoDateStr, dayTab)
+                        } else {
+                            emptyList()
+                        }
+                        val dayFeed = fetchSportApiAiDayMatches(isoDateStr, dayTab, forceLiveRefresh = true)
+                        // Prefer dedicated live feed entries first, followed by day feed
+                        (liveFeed + dayFeed)
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
             }
             val espnDeferred = async {
-                runCatching {
-                    ALL_TOURNAMENTS.filter { it.espnSlug.isNotBlank() }.map { tournament ->
-                        async {
-                            runCatching { fetchEspnLeagueScoreboard(tournament, espnDateStr, isoDateStr, dayTab) }
-                                .getOrDefault(emptyList())
-                        }
-                    }.awaitAll().flatten()
-                }.getOrDefault(emptyList())
+                if (sourceMonitor.isProviderAllowed(KickoffProviderId.ESPN_SOCCER, nowMs)) {
+                    runCatching {
+                        ALL_TOURNAMENTS.filter { it.espnSlug.isNotBlank() }.map { tournament ->
+                            async {
+                                runCatching { fetchEspnLeagueScoreboard(tournament, espnDateStr, isoDateStr, dayTab) }
+                                    .getOrDefault(emptyList())
+                            }
+                        }.awaitAll().flatten()
+                    }.getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
             }
             // Zero-Quota Continuous Polling: NEVER call API_FOOTBALL_KEY during routine 30s/180s live score polling;
-            // use cached API-Football fixtures if already in memory, plus zero-key 365Scores & Football-Data.org.
+            // use cached API-Football fixtures if already in memory, plus circuit-gated 365Scores & Football-Data.org.
             val cachedApiFootballMatches = apiFootballDayCache[isoDateStr]?.second.orEmpty()
             val scores365Deferred = async {
-                runCatching { fetch365ScoresDayMatches(dayTab, isoDateStr) }
-                    .getOrDefault(emptyList())
+                if (sourceMonitor.isProviderAllowed(KickoffProviderId.SCORES_365, nowMs)) {
+                    runCatching { fetch365ScoresDayMatches(dayTab, isoDateStr) }
+                        .getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
             }
             val footballDataDeferred = async {
-                runCatching { fetchFootballDataOrgDayMatches(isoDateStr, dayTab, forceLiveRefresh = true) }
-                    .getOrDefault(emptyList())
+                if (sourceMonitor.isProviderAllowed(KickoffProviderId.FOOTBALL_DATA_ORG, nowMs)) {
+                    runCatching { fetchFootballDataOrgDayMatches(isoDateStr, dayTab, forceLiveRefresh = true) }
+                        .getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
             }
             val sportsDbDeferred = async {
-                runCatching { fetchTheSportsDbDayMatches(isoDateStr, dayTab, forceLiveRefresh = true) }
-                    .getOrDefault(emptyList())
+                if (sourceMonitor.isProviderAllowed(KickoffProviderId.THESPORTSDB, nowMs)) {
+                    runCatching { fetchTheSportsDbDayMatches(isoDateStr, dayTab, forceLiveRefresh = true) }
+                        .getOrDefault(emptyList())
+                } else {
+                    emptyList()
+                }
             }
 
             QuadrupleLiveDelta(
@@ -3047,8 +3459,9 @@ class FootballRepository(
         }
 
         val mergedMap = LinkedHashMap<String, FootballMatch>()
+        val pollMergeIndex = MatchMergeIndex()
         for (existing in existingMatches) {
-            val key = findOrBuildMergeKey(mergedMap, existing.homeTeamName, existing.awayTeamName, existing.tournamentId, existing.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, existing.homeTeamName, existing.awayTeamName, existing.tournamentId, existing.kickoffTimeFormatted, pollMergeIndex)
             val prev = mergedMap[key]
             if (prev == null) {
                 mergedMap[key] = existing
@@ -3064,7 +3477,7 @@ class FootballRepository(
 
         // 1. Merge TheSportsDB updates (preserving existing live status if already live)
         for (tsdbMatch in sportsDbDayMatches) {
-            val key = findOrBuildMergeKey(mergedMap, tsdbMatch.homeTeamName, tsdbMatch.awayTeamName, tsdbMatch.tournamentId, tsdbMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, tsdbMatch.homeTeamName, tsdbMatch.awayTeamName, tsdbMatch.tournamentId, tsdbMatch.kickoffTimeFormatted, pollMergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = tsdbMatch
@@ -3077,7 +3490,7 @@ class FootballRepository(
 
         // 2. Merge SportAPI.ai real-time live scores & match minutes (Primary live source of truth)
         for (sportApiMatch in sportApiLiveMatches) {
-            val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted, pollMergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = sportApiMatch
@@ -3088,7 +3501,7 @@ class FootballRepository(
 
         // 3. Supplement with real-time scoreboard deltas (365Scores, Football-Data.org & ESPN)
         for (extraMatch in (extraScoreboardMatches + espnLiveMatches)) {
-            val key = findOrBuildMergeKey(mergedMap, extraMatch.homeTeamName, extraMatch.awayTeamName, extraMatch.tournamentId, extraMatch.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, extraMatch.homeTeamName, extraMatch.awayTeamName, extraMatch.tournamentId, extraMatch.kickoffTimeFormatted, pollMergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = extraMatch
@@ -3126,8 +3539,9 @@ class FootballRepository(
 
     internal fun deduplicateMatchesByCanonicalTeams(matches: List<FootballMatch>): List<FootballMatch> {
         val mergedMap = LinkedHashMap<String, FootballMatch>()
+        val dedupIndex = MatchMergeIndex()
         for (match in matches) {
-            val key = findOrBuildMergeKey(mergedMap, match.homeTeamName, match.awayTeamName, match.tournamentId, match.kickoffTimeFormatted)
+            val key = findOrBuildMergeKey(mergedMap, match.homeTeamName, match.awayTeamName, match.tournamentId, match.kickoffTimeFormatted, dedupIndex)
             val prev = mergedMap[key]
             if (prev == null) {
                 mergedMap[key] = match
@@ -3184,7 +3598,11 @@ class FootballRepository(
         val koHour = parts[0].filter { it.isDigit() }.toIntOrNull() ?: return match
         val koMin = parts[1].take(2).filter { it.isDigit() }.toIntOrNull() ?: return match
 
-        val nowCal = Calendar.getInstance(TimeZone.getTimeZone("Africa/Casablanca"))
+        val moroccoNowTz = KickoffTimeEngine.buildFixedOffsetTimeZone(
+            KickoffTimeEngine.resolveOffsetMillis("Africa/Casablanca", System.currentTimeMillis()),
+            "Africa/Casablanca"
+        )
+        val nowCal = Calendar.getInstance(moroccoNowTz)
         val nowTotalMin = nowCal.get(Calendar.HOUR_OF_DAY) * 60 + nowCal.get(Calendar.MINUTE)
         val koTotalMin = koHour * 60 + koMin
         val elapsedSinceKo = nowTotalMin - koTotalMin
@@ -3946,136 +4364,35 @@ class FootballRepository(
     }
 
     /**
-     * Live Sofascore TV Broadcast Lookup:
-     * Queries `https://api.sofascore.com/api/v1/sport/football/scheduled-events/{YYYY-MM-DD}`
-     * and `https://api.sofascore.com/api/v1/tv/event/{sofascoreEventId}/country-channels`
-     * with browser headers (`User-Agent: Mozilla/5.0...`, `Referer: https://www.sofascore.com/`)
-     * to resolve the exact official broadcast channel for the user's selected `UserCountryZone`.
+     * Retired (T-035): Sofascore runtime HTTP calls are permanently disabled per provider terms
+     * (no public API). Preserved as an immediate empty no-op for signature backward compatibility.
      */
     internal fun fetchSofascoreDayTvListings(
         isoDate: String,
         zone: UserCountryZone = getSelectedCountryZone()
     ): List<SportsDbTvBroadcastEntry> {
-        val cacheKey = "${isoDate}_${zone.countryCode}"
-        val now = System.currentTimeMillis()
-        val cached = sofascoreDayTvCache[cacheKey]
-        if (cached != null && (now - cached.first) < 10 * 60_000L) {
-            return cached.second
-        }
-
-        return try {
-            val scheduleUrl = "https://api.sofascore.com/api/v1/sport/football/scheduled-events/$isoDate"
-            val scheduleJson = fetchSofascoreJsonWithBrowserHeaders(scheduleUrl) ?: return cached?.second ?: emptyList()
-            val events = scheduleJson.optJSONArray("events") ?: return cached?.second ?: emptyList()
-            val entries = mutableListOf<SportsDbTvBroadcastEntry>()
-
-            for (i in 0 until events.length()) {
-                val ev = events.optJSONObject(i) ?: continue
-                val eventId = ev.optLong("id", 0L)
-                if (eventId <= 0L) continue
-
-                val tournamentObj = ev.optJSONObject("tournament")
-                val categoryName = tournamentObj?.optJSONObject("category")?.optString("name", "").orEmpty()
-                val uniqueTournamentName = tournamentObj?.optJSONObject("uniqueTournament")?.optString("name", "").orEmpty()
-                val tournamentName = tournamentObj?.optString("name", "").orEmpty()
-                val homeName = canonicalizeDisplayTeamName(ev.optJSONObject("homeTeam")?.optString("name", "").orEmpty().trim())
-                val awayName = canonicalizeDisplayTeamName(ev.optJSONObject("awayTeam")?.optString("name", "").orEmpty().trim())
-                if (homeName.isBlank() || awayName.isBlank()) continue
-
-                val isTrackedLeague = matchTournamentCatalog("$categoryName $uniqueTournamentName $tournamentName".trim()) != null
-                if (!isTrackedLeague && !isMarqueeMenaMatch(homeName, awayName)) continue
-
-                val channels = fetchSofascoreEventTvChannels(eventId, zone)
-                val rawEventTitle = "$homeName vs $awayName"
-                for (chName in channels) {
-                    entries.add(
-                        SportsDbTvBroadcastEntry(
-                            eventId = "sofa_$eventId",
-                            eventTitleNormalized = normalizeTeamNameForMerge(rawEventTitle),
-                            channelName = chName,
-                            country = zone.countryCode,
-                            eventTitleRaw = rawEventTitle
-                        )
-                    )
-                }
-            }
-            if (entries.isNotEmpty()) {
-                sofascoreDayTvCache[cacheKey] = now to entries
-            }
-            entries
-        } catch (_: Exception) {
-            cached?.second ?: emptyList()
-        }
+        return emptyList()
     }
 
     /**
-     * Fetches official TV broadcast channels for a single Sofascore event ID from:
-     * `https://api.sofascore.com/api/v1/tv/event/{sofascoreEventId}/country-channels`
-     * using browser headers (`User-Agent: Mozilla/5.0...`, `Referer: https://www.sofascore.com/`).
+     * Retired (T-035): Sofascore runtime HTTP calls are permanently disabled per provider terms.
      */
     internal fun fetchSofascoreEventTvChannels(
         sofascoreEventId: Long,
         zone: UserCountryZone = getSelectedCountryZone()
     ): List<String> {
-        if (sofascoreEventId <= 0L) return emptyList()
-        val cacheKey = "${sofascoreEventId}_${zone.countryCode}"
-        val now = System.currentTimeMillis()
-        val cached = sofascoreEventTvCache[cacheKey]
-        if (cached != null && (now - cached.first) < 15 * 60_000L) {
-            return cached.second
-        }
-
-        return try {
-            val url = "https://api.sofascore.com/api/v1/tv/event/$sofascoreEventId/country-channels"
-            val root = fetchSofascoreJsonWithBrowserHeaders(url) ?: return emptyList()
-            val resolved = parseSofascoreCountryChannelsJson(root, zone) { stationId ->
-                resolveSofascoreTvChannelName(stationId)
-            }
-            if (resolved.isNotEmpty()) {
-                sofascoreEventTvCache[cacheKey] = now to resolved
-            }
-            resolved
-        } catch (_: Exception) {
-            emptyList()
-        }
+        return emptyList()
     }
 
     private fun resolveSofascoreTvChannelName(stationId: Long): String {
         if (stationId <= 0L) return ""
-        SOFASCORE_KNOWN_TV_CHANNELS[stationId]?.let { return it }
-        sofascoreChannelNameCache[stationId]?.let { return it }
-
-        return try {
-            val url = "https://api.sofascore.com/api/v1/tv/channel/$stationId/schedule"
-            val json = fetchSofascoreJsonWithBrowserHeaders(url)
-            val name = json?.optJSONObject("channel")?.optString("name", "")?.trim().orEmpty()
-            if (name.isNotBlank()) {
-                sofascoreChannelNameCache[stationId] = name
-            }
-            name
-        } catch (_: Exception) {
-            ""
-        }
+        return SOFASCORE_KNOWN_TV_CHANNELS[stationId]
+            ?: sofascoreChannelNameCache[stationId]
+            ?: ""
     }
 
     internal fun fetchSofascoreJsonWithBrowserHeaders(urlStr: String): JSONObject? {
-        val url = urlStr.toHttpUrlOrNull() ?: return null
-        val request = Request.Builder()
-            .url(url)
-            .header("User-Agent", SOFASCORE_BROWSER_USER_AGENT)
-            .header("Referer", SOFASCORE_REFERER)
-            .header("Accept", "application/json")
-            .build()
-        httpClient.newCall(request).execute().use { response ->
-            sourceMonitor.recordRuntimeResponse(
-                provider = KickoffProviderId.SOFASCORE_LIVE,
-                httpCode = response.code
-            )
-            if (!response.isSuccessful) return null
-            val body = response.body?.string() ?: return null
-            if (body.isBlank()) return null
-            return JSONObject(body)
-        }
+        return null
     }
 
     private fun fetchEspnLeagueScoreboard(
@@ -4367,7 +4684,7 @@ class FootballRepository(
                 ?.newBuilder()
                 ?.addQueryParameter("appTypeId", "5")
                 ?.addQueryParameter("langId", "1")
-                ?.addQueryParameter("timezoneName", "Africa/Casablanca")
+                ?.addQueryParameter("timezoneName", getSelectedCountryZone().timeZoneId)
                 ?.addQueryParameter("sports", "1")
                 ?.addQueryParameter("startDate", ddMmYyyy)
                 ?.addQueryParameter("endDate", ddMmYyyy)
@@ -4691,7 +5008,7 @@ class FootballRepository(
             val url = "https://v3.football.api-sports.io/fixtures".toHttpUrlOrNull()
                 ?.newBuilder()
                 ?.addQueryParameter("date", isoDate)
-                ?.addQueryParameter("timezone", "Africa/Casablanca")
+                ?.addQueryParameter("timezone", getSelectedCountryZone().timeZoneId)
                 ?.build() ?: return emptyList()
 
             val request = Request.Builder()
@@ -5592,10 +5909,7 @@ class FootballRepository(
                     timeZone = TimeZone.getTimeZone("UTC")
                 }
                 val parsed: Date = parser.parse(normalized) ?: continue
-                val formatter = SimpleDateFormat("HH:mm", Locale.US).apply {
-                    timeZone = TimeZone.getTimeZone("Africa/Casablanca")
-                }
-                return formatter.format(parsed)
+                return KickoffTimeEngine.formatLocalKickoffTime(parsed.time, "Africa/Casablanca")
             } catch (_: Exception) {
             }
         }
@@ -5679,6 +5993,7 @@ class FootballRepository(
         private const val KEY_SELECTED_COUNTRY_CODE = "user_selected_country_code_v1"
         private const val KEY_SELECTED_SEASON_TIME_MODE = "user_selected_season_time_mode_v1"
         private const val KEY_MANUAL_TIME_OFFSET_MINUTES = "user_manual_time_offset_minutes_v1"
+        internal const val KEY_MA_2026C_OFFSET_MIGRATED = "kickoff_ma_2026c_offset_migrated_v1"
         private const val LIVE_STREAMS_SNAPSHOT_CACHE_TTL_MS = 60_000L
 
         // API #1: SportAPI.ai Base URL & 2,000 req/day ceiling
@@ -5945,8 +6260,9 @@ class FootballRepository(
 
         // Pre-compiled hot-loop regexes for team & IPTV channel normalization (zero per-call Regex allocations)
         private val REGEX_COMBINING_DIACRITICS = Regex("\\p{InCombiningDiacriticalMarks}+")
+        private val REGEX_ARABIC_TASHKEEL = Regex("[\\u064B-\\u065F\\u0670]")
         private val REGEX_NATIONAL_TEAM_WORDS = Regex("\\b(national\\s+team|mens?\\s+national\\s+team)\\b")
-        private val REGEX_NON_ALPHANUM_SPACE = Regex("[^a-z0-9\\s]")
+        private val REGEX_NON_ALPHANUM_SPACE = Regex("[^a-z0-9\\u0600-\\u06FF\\s]")
         private val REGEX_WHITESPACE = Regex("""\s+""")
 
         private val REGEX_EXPLICIT_ENGLISH = Regex("""\b(english|eng|en)\b""")
@@ -6198,10 +6514,7 @@ class FootballRepository(
                         timeZone = TimeZone.getTimeZone("UTC")
                     }
                     val parsed: Date = parser.parse(cleaned) ?: continue
-                    val formatter = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
-                        timeZone = TimeZone.getTimeZone("Africa/Casablanca")
-                    }
-                    return formatter.format(parsed)
+                    return KickoffTimeEngine.formatLocalIsoDate(parsed.time, "Africa/Casablanca")
                 } catch (_: Exception) {
                 }
             }
@@ -6883,264 +7196,356 @@ class FootballRepository(
             FootballTeam("nat_portugal", "Portugal National Team", "POR", "https://a.espncdn.com/i/teamlogos/countries/500/por.png", "Portugal", "International")
         )
 
-        fun normalizeTeamNameForMerge(rawName: String): String {
+        internal data class ClubAliasDictionary(
+            val schemaVersion: Int,
+            val ambiguousPrefixes: Set<String>,
+            val stripTokens: Set<String>,
+            val aliases: Map<String, String>,
+            val canonicalSlugs: Set<String> = aliases.values.toSet()
+        )
+
+        private const val CLUB_ALIASES_ASSET_NAME = "kickoff_club_aliases.json"
+
+        private val CONFLICTING_QUALIFIER_TOKENS = setOf(
+            "milan", "milano", "miami", "madrid", "sociedad", "betis", "valladolid", "gijon",
+            "lisbon", "braga", "cairo", "egypt", "jeddah", "riyadh", "saudi", "ksa", "sudan",
+            "omdurman", "tanger", "tangier", "casablanca", "rabat", "berkane", "manchester",
+            "united", "city", "london", "liverpool", "everton", "munich", "dortmund", "berlin",
+            "zagreb", "kyiv", "moscow", "tbilisi", "bucharest", "paris", "marseille", "lyon",
+            "porto", "alegre", "turin", "roma", "napoli", "genoa", "verona", "florence",
+            "bologna", "seville", "sevilla", "valencia", "bilbao", "tunis", "algiers", "oran",
+            "tripoli", "benghazi", "dubai", "doha", "amman", "baghdad", "beirut", "damascus",
+            "kuwait", "bahrain", "qatar", "uae", "oman", "yemen", "libya", "morocco", "tunisia",
+            "algeria", "br", "mx", "col", "uruguay", "cali", "montevideo", "mineiro"
+        )
+
+        private val BUILTIN_CLUB_ALIAS_DICTIONARY: ClubAliasDictionary by lazy {
+            val ambiguous = setOf(
+                "inter", "real", "sporting", "atletico", "athletic", "olympique", "olympic",
+                "united", "city", "dynamo", "dinamo", "borussia", "al hilal", "al ahli", "al ahly",
+                "al itti", "al ittihad", "al nasr", "al nassr", "al wahda", "al ain", "al shabab",
+                "hilal", "ahli", "ahly", "ittihad", "nasr", "nassr", "shabab", "chabab", "faisaly",
+                "club", "racing", "union", "nacional", "independiente", "america", "stade",
+                "as", "fc", "sc", "ac", "al"
+            )
+            val strip = setOf(
+                "fc", "cf", "sc", "ac", "afc", "cfc", "sfc", "rc", "cd", "ud", "sd", "fk", "sk",
+                "bk", "ik", "sv", "tsg", "vfb", "vfl", "fsv", "rb", "ssc", "as", "us", "ss",
+                "ogc", "osc", "losc", "aj", "estac", "rcd", "ca", "rs", "sl", "bc", "acf", "gnk",
+                "bsc", "kv", "krc", "club", "sporting", "athletic", "de", "la", "el", "al", "the",
+                "football", "futbol", "calcio", "1", "04", "05", "1899"
+            )
+            val aliases = mapOf(
+                "inter" to "inter_milan",
+                "inter milan" to "inter_milan",
+                "inter milano" to "inter_milan",
+                "internazionale" to "inter_milan",
+                "internazionale milano" to "inter_milan",
+                "fc internazionale" to "inter_milan",
+                "fc internazionale milano" to "inter_milan",
+                "inter miami" to "inter_miami",
+                "inter miami cf" to "inter_miami",
+                "sc internacional" to "internacional_br",
+                "internacional porto alegre" to "internacional_br",
+                "al hilal" to "al_hilal_ksa",
+                "al hilal fc" to "al_hilal_ksa",
+                "al hilal sfc" to "al_hilal_ksa",
+                "al hilal riyadh" to "al_hilal_ksa",
+                "al hilal saudi" to "al_hilal_ksa",
+                "hilal" to "al_hilal_ksa",
+                "hilal riyadh" to "al_hilal_ksa",
+                "hilal saudi" to "al_hilal_ksa",
+                "الهلال" to "al_hilal_ksa",
+                "الهلال السعودي" to "al_hilal_ksa",
+                "al hilal omdurman" to "al_hilal_sudan",
+                "al hilal sudan" to "al_hilal_sudan",
+                "hilal omdurman" to "al_hilal_sudan",
+                "hilal sudan" to "al_hilal_sudan",
+                "al ahly" to "al_ahly_egypt",
+                "al ahly sc" to "al_ahly_egypt",
+                "al ahly cairo" to "al_ahly_egypt",
+                "al ahly egypt" to "al_ahly_egypt",
+                "ahly" to "al_ahly_egypt",
+                "ahly cairo" to "al_ahly_egypt",
+                "الأهلي" to "al_ahly_egypt",
+                "الاهلي" to "al_ahly_egypt",
+                "al ahli" to "al_ahli_ksa",
+                "ahli" to "al_ahli_ksa",
+                "al ahli jeddah" to "al_ahli_ksa",
+                "al ahli saudi" to "al_ahli_ksa",
+                "al ahli saudi fc" to "al_ahli_ksa",
+                "ahli jeddah" to "al_ahli_ksa",
+                "ahli saudi" to "al_ahli_ksa",
+                "raja" to "raja_casablanca",
+                "raja ca" to "raja_casablanca",
+                "raja casablanca" to "raja_casablanca",
+                "raja club athletic" to "raja_casablanca",
+                "الرجاء" to "raja_casablanca",
+                "wydad" to "wydad_casablanca",
+                "wydad ac" to "wydad_casablanca",
+                "wydad casablanca" to "wydad_casablanca",
+                "الوداد" to "wydad_casablanca",
+                "rs berkane" to "rs_berkane",
+                "rsb berkane" to "rs_berkane",
+                "renaissance berkane" to "rs_berkane",
+                "berkane" to "rs_berkane",
+                "نهضة بركان" to "rs_berkane",
+                "far rabat" to "as_far_rabat",
+                "as far" to "as_far_rabat",
+                "as far rabat" to "as_far_rabat",
+                "far" to "as_far_rabat",
+                "الجيش الملكي" to "as_far_rabat",
+                "ittihad tanger" to "ittihad_tanger",
+                "ir tanger" to "ittihad_tanger",
+                "al nassr" to "al_nassr_ksa",
+                "al nassr fc" to "al_nassr_ksa",
+                "al nassr riyadh" to "al_nassr_ksa",
+                "nassr" to "al_nassr_ksa",
+                "al ittihad" to "al_ittihad_ksa",
+                "al ittihad club" to "al_ittihad_ksa",
+                "al ittihad jeddah" to "al_ittihad_ksa",
+                "ittihad" to "al_ittihad_ksa",
+                "ittihad jeddah" to "al_ittihad_ksa",
+                "al qadsiah" to "al_qadsiah",
+                "al qadsiyah" to "al_qadsiah",
+                "al qadisiya" to "al_qadsiah",
+                "qadsiah" to "al_qadsiah",
+                "qadsiyah" to "al_qadsiah",
+                "qadisiya" to "al_qadsiah",
+                "al fayha" to "al_fayha",
+                "al feiha" to "al_fayha",
+                "fayha" to "al_fayha",
+                "feiha" to "al_fayha",
+                "al khaleej" to "al_khaleej",
+                "al khaleej club" to "al_khaleej",
+                "khaleej" to "al_khaleej",
+                "al kholood" to "al_kholood",
+                "kholood" to "al_kholood",
+                "al taawoun" to "al_taawoun",
+                "al taawon" to "al_taawoun",
+                "taawoun" to "al_taawoun",
+                "taawon" to "al_taawoun",
+                "al ettifaq" to "al_ettifaq",
+                "ettifaq" to "al_ettifaq",
+                "al shabab" to "al_shabab_ksa",
+                "al shabab riyadh" to "al_shabab_ksa",
+                "shabab" to "al_shabab_ksa",
+                "al raed" to "al_raed",
+                "raed" to "al_raed",
+                "al faisaly" to "al_faisaly",
+                "faisaly" to "al_faisaly",
+                "real madrid" to "real_madrid",
+                "real sociedad" to "real_sociedad",
+                "real betis" to "real_betis",
+                "barcelona" to "barcelona",
+                "fc barcelona" to "barcelona",
+                "atletico madrid" to "atletico_madrid",
+                "club atletico de madrid" to "atletico_madrid",
+                "athletic bilbao" to "athletic_bilbao",
+                "athletic club" to "athletic_bilbao",
+                "paris saint germain" to "paris_saint_germain",
+                "paris saint germain fc" to "paris_saint_germain",
+                "psg" to "paris_saint_germain",
+                "sporting cp" to "sporting_cp",
+                "sporting lisbon" to "sporting_cp",
+                "sporting gijon" to "sporting_gijon",
+                "feyenoord" to "feyenoord",
+                "feyenoord rotterdam" to "feyenoord"
+            )
+            ClubAliasDictionary(1, ambiguous, strip, aliases)
+        }
+
+        @Volatile
+        private var loadedClubAliasDictionary: ClubAliasDictionary? = null
+
+        internal fun ensureClubAliasDictionaryLoaded(context: Context? = null): ClubAliasDictionary {
+            val cached = loadedClubAliasDictionary
+            if (cached != null) return cached
+
+            val rawJson = readClubAliasesJsonText(context)
+            val parsed = rawJson?.let { parseClubAliasDictionaryJson(it) } ?: BUILTIN_CLUB_ALIAS_DICTIONARY
+            loadedClubAliasDictionary = parsed
+            return parsed
+        }
+
+        private fun readClubAliasesJsonText(context: Context?): String? {
+            if (context != null) {
+                val fromAssets = runCatching {
+                    context.assets.open(CLUB_ALIASES_ASSET_NAME).bufferedReader(Charsets.UTF_8).use { it.readText() }
+                }.getOrNull()
+                if (!fromAssets.isNullOrBlank()) return fromAssets
+            }
+            val diskCandidates = listOf(
+                File("app/src/main/assets/$CLUB_ALIASES_ASSET_NAME"),
+                File("src/main/assets/$CLUB_ALIASES_ASSET_NAME"),
+                File("../app/src/main/assets/$CLUB_ALIASES_ASSET_NAME")
+            )
+            val existingFile = diskCandidates.firstOrNull { it.exists() && it.isFile }
+            return existingFile?.let { file ->
+                runCatching { file.readText(Charsets.UTF_8) }.getOrNull()
+            }
+        }
+
+        internal fun parseClubAliasDictionaryJson(rawJson: String): ClubAliasDictionary? {
+            if (rawJson.isBlank()) return null
+            return runCatching {
+                val root = JSONObject(rawJson)
+                val schemaVersion = root.optInt("schemaVersion", 1)
+                val ambiguousSet = LinkedHashSet<String>()
+                root.optJSONArray("ambiguousPrefixes")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val value = arr.optString(i, "").trim().lowercase(Locale.ROOT)
+                        if (value.isNotEmpty()) ambiguousSet.add(value)
+                    }
+                }
+                val stripSet = LinkedHashSet<String>()
+                root.optJSONArray("stripTokens")?.let { arr ->
+                    for (i in 0 until arr.length()) {
+                        val value = arr.optString(i, "").trim().lowercase(Locale.ROOT)
+                        if (value.isNotEmpty()) stripSet.add(value)
+                    }
+                }
+                val aliasMap = LinkedHashMap<String, String>()
+                root.optJSONObject("aliases")?.let { obj ->
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next().trim().lowercase(Locale.ROOT)
+                        val v = obj.optString(k, "").trim().lowercase(Locale.ROOT)
+                        if (k.isNotEmpty() && v.isNotEmpty()) {
+                            aliasMap[k] = v
+                            val foldedArabic = foldArabicKey(k)
+                            if (foldedArabic != k && !aliasMap.containsKey(foldedArabic)) {
+                                aliasMap[foldedArabic] = v
+                            }
+                        }
+                    }
+                }
+                if (aliasMap.isEmpty()) return null
+                ClubAliasDictionary(
+                    schemaVersion = schemaVersion,
+                    ambiguousPrefixes = if (ambiguousSet.isNotEmpty()) ambiguousSet else BUILTIN_CLUB_ALIAS_DICTIONARY.ambiguousPrefixes,
+                    stripTokens = if (stripSet.isNotEmpty()) stripSet else BUILTIN_CLUB_ALIAS_DICTIONARY.stripTokens,
+                    aliases = aliasMap
+                )
+            }.getOrNull()
+        }
+
+        private fun foldArabicKey(input: String): String {
+            return input
+                .replace(REGEX_ARABIC_TASHKEEL, "")
+                .replace('أ', 'ا')
+                .replace('إ', 'ا')
+                .replace('آ', 'ا')
+                .replace('ى', 'ي')
+                .replace('ة', 'ه')
+                .trim()
+        }
+
+        private fun cleanRawTeamString(rawName: String): String {
             if (rawName.isBlank()) return ""
-            val decomposed = Normalizer.normalize(rawName, Normalizer.Form.NFD)
-                .replace(REGEX_COMBINING_DIACRITICS, "")
+            val hasArabic = rawName.any { ch -> ch in '\u0600'..'\u06FF' }
+            val normalizedBase = if (hasArabic) {
+                rawName.replace(REGEX_ARABIC_TASHKEEL, "")
+            } else {
+                Normalizer.normalize(rawName, Normalizer.Form.NFD)
+                    .replace(REGEX_COMBINING_DIACRITICS, "")
+            }
+            return normalizedBase
                 .replace("ı", "i", ignoreCase = true)
                 .replace("İ", "i", ignoreCase = true)
                 .replace("ø", "o", ignoreCase = true)
                 .replace("æ", "ae", ignoreCase = true)
                 .replace("ß", "ss", ignoreCase = true)
-            val baseTokens = decomposed
+                .replace("&", " and ")
                 .lowercase(Locale.ROOT)
                 .replace(REGEX_NATIONAL_TEAM_WORDS, " ")
                 .replace(REGEX_NON_ALPHANUM_SPACE, " ")
+                .replace(REGEX_WHITESPACE, " ")
+                .trim()
+        }
+
+        fun normalizeTeamNameForMerge(rawName: String): String {
+            if (rawName.isBlank()) return ""
+            val dict = ensureClubAliasDictionaryLoaded()
+            val cleanedFull = cleanRawTeamString(rawName)
+            if (cleanedFull.isBlank()) return ""
+
+            // 1. Check unified alias dictionary BEFORE stripping generic tokens so
+            //    "Inter Miami CF", "Sporting CP", "Sporting Gijon", "Al Hilal Omdurman",
+            //    "Al Hilal SFC", "Athletic Club", and Arabic names match with zero ambiguity.
+            dict.aliases[cleanedFull]?.let { return it }
+            dict.aliases[foldArabicKey(cleanedFull)]?.let { return it }
+
+            // 2. Strip generic club affixes and re-check unified alias dictionary
+            val stripSet = dict.stripTokens
+            val baseTokens = cleanedFull
                 .split(REGEX_WHITESPACE)
-                .filter { token ->
-                    token.isNotBlank() && token !in IGNORED_TEAM_TOKENS
-                }
+                .filter { token -> token.isNotBlank() && token !in stripSet }
             val finalTokens = if (baseTokens.size > 1 && baseTokens.last() == "athletic" && baseTokens.first() != "athletic") {
                 baseTokens.dropLast(1)
             } else {
                 baseTokens
             }
-            val joined = finalTokens.joinToString(" ").trim()
+            val joined = finalTokens.joinToString(" ").trim().ifBlank { cleanedFull }
             return canonicalizeClubMergeName(joined)
         }
 
         fun canonicalizeClubMergeName(normalized: String): String {
             if (normalized.isBlank()) return ""
+            val dict = ensureClubAliasDictionaryLoaded()
+            val clean = cleanRawTeamString(normalized)
+            if (clean.isBlank()) return ""
+
+            // Direct lookup in unified kickoff_club_aliases.json dictionary
+            dict.aliases[clean]?.let { return it }
+            val folded = foldArabicKey(clean)
+            dict.aliases[folded]?.let { return it }
+
+            // Secondary lookup after stripping legal tokens
+            val stripped = clean
+                .split(REGEX_WHITESPACE)
+                .filter { tok -> tok.isNotBlank() && tok !in dict.stripTokens }
+                .joinToString(" ")
+                .trim()
+            if (stripped.isNotEmpty()) {
+                dict.aliases[stripped]?.let { return it }
+                dict.aliases[foldArabicKey(stripped)]?.let { return it }
+            }
+
+            // Preserve canonical slugs already passed in (e.g. "inter_milan", "al_hilal_ksa")
+            val underscored = normalized.trim().lowercase(Locale.ROOT)
+            if (underscored in dict.canonicalSlugs) return underscored
+
+            // Safe fallback substring patterns (strictly excluding disambiguated clubs)
             return when {
-                normalized.contains("internazionale") || normalized == "inter" || normalized == "inter milan" || normalized == "internazionale milano" ->
-                    "inter milan"
-                normalized.contains("feyenoord") ->
-                    "feyenoord"
-                normalized.contains("paris saint") || normalized == "psg" || normalized == "paris sg" ->
-                    "paris saint germain"
-                normalized.contains("manchester city") || normalized == "man city" || normalized == "mancity" ->
-                    "manchester city"
-                normalized.contains("manchester united") || normalized == "man utd" || normalized == "man united" ->
-                    "manchester united"
-                normalized.contains("tottenham") || normalized == "spurs" ->
-                    "tottenham"
-                normalized.contains("newcastle") ->
-                    "newcastle"
-                normalized.contains("west ham") ->
-                    "west ham"
-                normalized.contains("wolverhampton") || normalized == "wolves" ->
-                    "wolverhampton"
-                normalized.contains("brighton") ->
-                    "brighton"
-                normalized.contains("nottingham") || normalized == "nottm forest" ->
-                    "nottingham forest"
-                normalized.contains("atletico madrid") || normalized == "atletico" || normalized == "atl madrid" ->
-                    "atletico madrid"
-                normalized.contains("athletic bilbao") || normalized == "athletic" || normalized == "ath bilbao" ->
-                    "athletic bilbao"
-                normalized.contains("real sociedad") || normalized == "sociedad" ->
-                    "real sociedad"
-                normalized.contains("real betis") || normalized == "betis" ->
-                    "real betis"
-                normalized.contains("villarreal") ->
-                    "villarreal"
-                normalized.contains("bayern") ->
-                    "bayern munich"
-                normalized.contains("dortmund") || normalized == "bvb" ->
-                    "borussia dortmund"
-                normalized.contains("leverkusen") ->
-                    "bayer leverkusen"
-                normalized.contains("leipzig") ->
-                    "rb leipzig"
-                normalized.contains("monchengladbach") || normalized.contains("gladbach") ->
-                    "monchengladbach"
-                normalized.contains("frankfurt") ->
-                    "eintracht frankfurt"
-                normalized.contains("lille") || normalized == "losc" ->
-                    "lille"
-                normalized.contains("marseille") ->
-                    "marseille"
-                normalized.contains("lyonnais") || normalized == "lyon" ->
-                    "lyon"
-                normalized.contains("monaco") ->
-                    "monaco"
-                normalized.contains("brestois") || normalized == "brest" ->
-                    "brest"
-                normalized.contains("rennais") || normalized == "rennes" ->
-                    "rennes"
-                normalized.contains("psv") || normalized.contains("eindhoven") ->
-                    "psv"
-                normalized.contains("ajax") ->
-                    "ajax"
-                normalized.contains("sporting") && !normalized.contains("gijon") && !normalized.contains("braga") ->
-                    "sporting cp"
-                normalized.contains("benfica") ->
-                    "benfica"
-                normalized.contains("porto") ->
-                    "porto"
-                normalized.contains("bodo") && normalized.contains("glimt") ->
-                    "bodo glimt"
-                normalized.contains("club brugge") || normalized == "brugge" ->
-                    "club brugge"
-                normalized.contains("crvena zvezda") || normalized.contains("red star") ->
-                    "crvena zvezda"
-                normalized.contains("dinamo zagreb") ->
-                    "dinamo zagreb"
-                normalized.contains("young boys") ->
-                    "young boys"
-                normalized.contains("sturm graz") ->
-                    "sturm graz"
-                normalized.contains("shakhtar") ->
-                    "shakhtar donetsk"
-                normalized.contains("salzburg") ->
-                    "salzburg"
-                normalized.contains("celtic") ->
-                    "celtic"
-                normalized.contains("rangers") && !normalized.contains("queens") ->
-                    "rangers"
-                normalized.contains("koln") || normalized.contains("cologne") ->
-                    "fc koln"
-                normalized.contains("mainz") ->
-                    "mainz 05"
-                normalized.contains("stuttgart") ->
-                    "stuttgart"
-                normalized.contains("werder") || normalized == "bremen" ->
-                    "werder bremen"
-                normalized.contains("union berlin") ->
-                    "union berlin"
-                normalized.contains("st pauli") || normalized.contains("sankt pauli") ->
-                    "st pauli"
-                normalized.contains("heidenheim") ->
-                    "heidenheim"
-                normalized.contains("augsburg") ->
-                    "augsburg"
-                normalized.contains("wolfsburg") ->
-                    "wolfsburg"
-                normalized.contains("bochum") ->
-                    "bochum"
-                normalized.contains("hoffenheim") ->
-                    "hoffenheim"
-                normalized.contains("freiburg") ->
-                    "freiburg"
-                normalized.contains("alaves") ->
-                    "alaves"
-                normalized.contains("espanyol") ->
-                    "espanyol"
-                normalized.contains("mallorca") ->
-                    "mallorca"
-                normalized.contains("girona") ->
-                    "girona"
-                normalized.contains("osasuna") ->
-                    "osasuna"
-                normalized.contains("celta") ->
-                    "celta vigo"
-                normalized.contains("rayo") ->
-                    "rayo vallecano"
-                normalized.contains("leganes") ->
-                    "leganes"
-                normalized.contains("las palmas") ->
-                    "las palmas"
-                normalized.contains("valladolid") ->
-                    "real valladolid"
-                normalized.contains("saint etienne") || normalized.contains("st etienne") ->
-                    "saint etienne"
-                normalized.contains("le havre") || normalized == "havre" ->
-                    "le havre"
-                normalized.contains("strasbourg") ->
-                    "strasbourg"
-                normalized.contains("reims") ->
-                    "reims"
-                normalized.contains("lens") ->
-                    "lens"
-                normalized.contains("nice") ->
-                    "nice"
-                normalized.contains("nantes") ->
-                    "nantes"
-                normalized.contains("toulouse") ->
-                    "toulouse"
-                normalized.contains("auxerre") ->
-                    "auxerre"
-                normalized.contains("angers") ->
-                    "angers"
-                normalized.contains("montpellier") ->
-                    "montpellier"
-                normalized.contains("barcelona") || normalized == "barca" ->
-                    "barcelona"
-                normalized.contains("real madrid") ->
-                    "real madrid"
-                normalized.contains("raja") ->
-                    "raja"
-                normalized.contains("wydad") ->
-                    "wydad"
-                normalized.contains("far rabat") || normalized == "far" ->
-                    "far rabat"
-                normalized.contains("berkane") ->
-                    "berkane"
-                // Saudi Pro League & MENA Arabic transliteration canonicalization (prevents multi-provider duplicates)
-                normalized.contains("qadisiy") || normalized.contains("qadsiah") || normalized.contains("qadsiyah") ||
-                    normalized.contains("qadisiah") || normalized.contains("qadisiya") ->
-                    "al qadsiah"
-                normalized == "feiha" || normalized == "fayha" || normalized == "faiha" ||
-                    normalized.contains("feiha") || normalized.contains("fayha") || normalized.contains("faiha") ->
-                    "al fayha"
-                normalized == "ittihad" || normalized == "ittihad jeddah" || normalized == "ittihad saudi" ||
-                    normalized == "ittihad ksa" || normalized == "al ittihad" || normalized == "al ittihad jeddah" ->
-                    "al ittihad"
-                normalized == "khaleej" || normalized.startsWith("khaleej ") || normalized.contains("khaleej") ->
-                    "al khaleej"
-                normalized.contains("kholood") || normalized.contains("khulood") ||
-                    normalized.contains("kholoud") || normalized.contains("khuloud") ->
-                    "al kholood"
-                normalized.contains("taawoun") || normalized.contains("taawon") ||
-                    normalized.contains("tawoun") || normalized.contains("tawon") ->
-                    "al taawoun"
-                normalized.contains("ettifaq") || normalized.contains("ittifaq") ->
-                    "al ettifaq"
-                normalized == "shabab" || normalized == "shabab riyadh" || normalized == "shabab saudi" ||
-                    normalized == "al shabab" ->
-                    "al shabab"
-                normalized == "raed" || normalized == "raid" || normalized.startsWith("raed ") ||
-                    normalized == "al raed" ->
-                    "al raed"
-                normalized == "faisaly" || normalized == "faysaly" || normalized == "faisali" ||
-                    normalized == "faisaly harmah" || normalized == "faisaly saudi" || normalized == "al faisaly" ->
-                    "al faisaly"
-                normalized == "hilal" || normalized == "hilal riyadh" || normalized == "hilal saudi" ->
-                    "al hilal"
-                normalized == "nassr" || normalized == "nassr riyadh" || normalized == "nassr saudi" ->
-                    "al nassr"
-                normalized == "ahli jeddah" || normalized == "ahli saudi" || normalized == "ahly jeddah" || normalized == "ahly saudi" ->
-                    "al ahli saudi"
-                normalized.contains("ahly") && !normalized.contains("shabab") && !normalized.contains("jeddah") && !normalized.contains("saudi") ->
-                    "ahly"
-                normalized == "turkiye" || normalized == "turkey" || normalized.startsWith("turkiye ") || normalized.startsWith("turkey ") ->
-                    "turkiye"
-                normalized == "cote d ivoire" || normalized == "cote divoire" || normalized == "ivory coast" ||
-                    normalized.contains("cote d ivoire") || normalized.contains("ivory coast") ->
-                    "ivory coast"
-                normalized == "korea republic" || normalized == "south korea" || normalized == "republic of korea" || normalized == "korea south" ||
-                    normalized.contains("korea republic") || normalized.contains("south korea") ->
-                    "south korea"
-                normalized == "ir iran" || normalized == "iran" || normalized == "islamic republic of iran" ->
-                    "iran"
-                normalized == "czechia" || normalized == "czech republic" || normalized == "czech" ->
-                    "czechia"
-                normalized == "dr congo" || normalized == "congo dr" || normalized == "rd congo" ||
-                    normalized == "democratic republic of congo" || normalized == "d r congo" ->
-                    "dr congo"
-                normalized == "cabo verde" || normalized == "cape verde" ->
-                    "cape verde"
-                normalized == "holland" || normalized == "the netherlands" || normalized == "nederland" || normalized == "netherlands" ->
-                    "netherlands"
-                normalized == "usa" || normalized == "u s a" || normalized == "united states" || normalized == "united states of america" ->
-                    "united states"
-                normalized == "uae" || normalized == "u a e" || normalized == "united arab emirates" ->
-                    "united arab emirates"
-                normalized == "ksa" || normalized == "saudi arabia" || normalized == "arabie saoudite" ->
-                    "saudi arabia"
-                normalized == "bosnia" || normalized == "bosnia and herzegovina" || normalized == "bosnia herzegovina" ->
-                    "bosnia and herzegovina"
-                else -> normalized
+                clean.contains("feyenoord") -> "feyenoord"
+                clean.contains("paris saint") -> "paris_saint_germain"
+                clean.contains("manchester city") -> "manchester_city"
+                clean.contains("manchester united") -> "manchester_united"
+                clean.contains("tottenham") -> "tottenham_hotspur"
+                clean.contains("newcastle") -> "newcastle_united"
+                clean.contains("west ham") -> "west_ham_united"
+                clean.contains("wolverhampton") -> "wolverhampton"
+                clean.contains("brighton") -> "brighton"
+                clean.contains("nottingham") -> "nottingham_forest"
+                clean.contains("bayern") -> "bayern_munich"
+                clean.contains("dortmund") -> "borussia_dortmund"
+                clean.contains("leverkusen") -> "bayer_leverkusen"
+                clean.contains("leipzig") -> "rb_leipzig"
+                clean.contains("monchengladbach") || clean.contains("gladbach") -> "borussia_monchengladbach"
+                clean.contains("frankfurt") -> "eintracht_frankfurt"
+                clean.contains("qadisiy") || clean.contains("qadsiah") || clean.contains("qadsiyah") ||
+                    clean.contains("qadisiah") || clean.contains("qadisiya") -> "al_qadsiah"
+                clean.contains("feiha") || clean.contains("fayha") || clean.contains("faiha") -> "al_fayha"
+                clean.contains("khaleej") -> "al_khaleej"
+                clean.contains("kholood") || clean.contains("khulood") ||
+                    clean.contains("kholoud") || clean.contains("khuloud") -> "al_kholood"
+                clean.contains("taawoun") || clean.contains("taawon") ||
+                    clean.contains("tawoun") || clean.contains("tawon") -> "al_taawoun"
+                clean.contains("ettifaq") || clean.contains("ittifaq") -> "al_ettifaq"
+                clean.contains("cote d ivoire") || clean.contains("ivory coast") -> "ivory_coast"
+                clean.contains("korea republic") || clean.contains("south korea") -> "south_korea"
+                else -> clean
             }
         }
 
@@ -7224,23 +7629,73 @@ class FootballRepository(
         }
 
         fun areSameClubNames(nameA: String, nameB: String): Boolean {
+            val dict = ensureClubAliasDictionaryLoaded()
             val normA = normalizeTeamNameForMerge(nameA)
             val normB = normalizeTeamNameForMerge(nameB)
             if (normA.isBlank() || normB.isBlank()) return false
+
+            // 1. Exact canonical alias or exact normalized string match
             if (normA == normB) return true
-            val tokensA = normA.split(" ").filter { it.length >= 4 }
-            val tokensB = normB.split(" ").filter { it.length >= 4 }
-            if (tokensA.isNotEmpty() && tokensB.isNotEmpty() && tokensA.first() == tokensB.first() &&
-                tokensA.first() !in setOf(
-                    "real", "united", "city", "sporting", "olympique", "olympic",
-                    "borussia", "athletic", "atletico", "dynamo", "dinamo",
-                    "ittihad", "shabab", "chabab", "ahli", "ahly",
-                    "hilal", "nassr", "nasr", "faisaly"
-                )
-            ) {
-                return true
+
+            // 2. If both names resolved to distinct known canonical club slugs, they are definitively different clubs
+            if (normA in dict.canonicalSlugs && normB in dict.canonicalSlugs) {
+                return false
             }
-            return false
+
+            // 3. Tokenize normalized names (splitting spaces & underscores)
+            val tokensA = normA.split(' ', '_').filter { it.length >= 2 }
+            val tokensB = normB.split(' ', '_').filter { it.length >= 2 }
+            if (tokensA.isEmpty() || tokensB.isEmpty()) return false
+
+            // 4. Reject whenever conflicting geographic/city/region qualifiers exist
+            val rawTokensA = cleanRawTeamString(nameA).split(REGEX_WHITESPACE).filter { it.isNotBlank() }.toSet() + tokensA
+            val rawTokensB = cleanRawTeamString(nameB).split(REGEX_WHITESPACE).filter { it.isNotBlank() }.toSet() + tokensB
+            val qualifiersA = rawTokensA.intersect(CONFLICTING_QUALIFIER_TOKENS)
+            val qualifiersB = rawTokensB.intersect(CONFLICTING_QUALIFIER_TOKENS)
+            if (qualifiersA.isNotEmpty() && qualifiersB.isNotEmpty() && qualifiersA != qualifiersB) {
+                return false
+            }
+
+            // 5. Reject ambiguous prefix-only matches (e.g., "Inter ...", "Al Hilal ...", "Real ...", "Sporting ...")
+            val setA = tokensA.toSet()
+            val setB = tokensB.toSet()
+            val intersection = setA.intersect(setB)
+            if (intersection.isEmpty()) return false
+
+            val nonAmbiguousShared = intersection.filter { tok -> tok !in dict.ambiguousPrefixes && tok !in dict.stripTokens }
+            if (nonAmbiguousShared.isEmpty()) return false
+
+            // Check two-token ambiguous prefix (e.g. "al hilal", "al ahli")
+            if (tokensA.size >= 2 && tokensB.size >= 2) {
+                val twoPrefixA = "${tokensA[0]} ${tokensA[1]}"
+                val twoPrefixB = "${tokensB[0]} ${tokensB[1]}"
+                if (twoPrefixA == twoPrefixB && twoPrefixA in dict.ambiguousPrefixes) {
+                    val remainderA = tokensA.drop(2).toSet()
+                    val remainderB = tokensB.drop(2).toSet()
+                    if (remainderA != remainderB) return false
+                }
+            }
+
+            // 6. Require high token Jaccard overlap (>= 0.67) with no conflicting qualifiers
+            val unionSize = setA.union(setB).size
+            if (unionSize == 0) return false
+            val jaccard = intersection.size.toDouble() / unionSize.toDouble()
+            return jaccard >= 0.67
+        }
+
+        internal fun areConflictingClubs(nameA: String, nameB: String): Boolean {
+            val dict = ensureClubAliasDictionaryLoaded()
+            val normA = normalizeTeamNameForMerge(nameA)
+            val normB = normalizeTeamNameForMerge(nameB)
+            if (normA.isBlank() || normB.isBlank() || normA == normB) return false
+            if (normA in dict.canonicalSlugs && normB in dict.canonicalSlugs) return true
+            val tokensA = normA.split(' ', '_').filter { it.length >= 2 }
+            val tokensB = normB.split(' ', '_').filter { it.length >= 2 }
+            val rawTokensA = cleanRawTeamString(nameA).split(REGEX_WHITESPACE).filter { it.isNotBlank() }.toSet() + tokensA
+            val rawTokensB = cleanRawTeamString(nameB).split(REGEX_WHITESPACE).filter { it.isNotBlank() }.toSet() + tokensB
+            val qualifiersA = rawTokensA.intersect(CONFLICTING_QUALIFIER_TOKENS)
+            val qualifiersB = rawTokensB.intersect(CONFLICTING_QUALIFIER_TOKENS)
+            return qualifiersA.isNotEmpty() && qualifiersB.isNotEmpty() && qualifiersA != qualifiersB
         }
 
         private val STOPPAGE_CLOCK_REGEX = Regex("""^(1H\s*•\s*|2H\s*•\s*)?(\d+)\s*\+\s*(\d+)'?$""", RegexOption.IGNORE_CASE)

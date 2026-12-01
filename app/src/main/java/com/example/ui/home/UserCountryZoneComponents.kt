@@ -98,13 +98,17 @@ import com.example.data.repository.BroadcastMacroRegion
 import com.example.data.repository.CompetitionCategory
 import com.example.data.repository.FootballRepository
 import com.example.data.repository.FootballTeam
+import com.example.data.repository.KickoffPipelineDiagnosticsSummary
 import com.example.data.repository.KickoffProviderId
 import com.example.data.repository.KickoffSourceHealthState
 import com.example.data.repository.KickoffSourceMonitor
+import com.example.data.repository.KickoffTimeEngine
 import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.SourceHealthStatus
 import com.example.data.repository.UserCountryZone
 import com.example.data.repository.UserZoneRegistry
+import java.io.File
+import org.json.JSONObject
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.KickoffCanopyElevated
 import com.example.ui.theme.KickoffEmeraldBorder
@@ -2871,6 +2875,9 @@ fun CustomizeTeamsAndTournamentsSheet(
             sourceHealthStates
         } else {
             KickoffProviderId.entries.map { provider ->
+                if (provider == KickoffProviderId.SOFASCORE_LIVE) {
+                    return@map KickoffSourceMonitor.buildRetiredSofascoreState()
+                }
                 val defaultKey = KickoffSourceMonitor.getDefaultBuildConfigKey(provider)
                 val isConfigured = !provider.requiresApiKey || defaultKey.isNotBlank()
                 KickoffSourceHealthState(
@@ -3457,7 +3464,8 @@ fun CustomizeTeamsAndTournamentsSheet(
                                 isCheckingSourcesHealth = isCheckingSourcesHealth,
                                 onCheckAllSourcesHealth = onCheckAllSourcesHealth,
                                 onValidateAndUpdateApiKey = onValidateAndUpdateApiKey,
-                                onResetApiKey = onResetApiKey
+                                onResetApiKey = onResetApiKey,
+                                isTv = activeEdition == SetPlayEdition.TV
                             )
                         }
                     }
@@ -3486,7 +3494,8 @@ fun CustomizeTeamsAndTournamentsSheet(
                             isCheckingSourcesHealth = isCheckingSourcesHealth,
                             onCheckAllSourcesHealth = onCheckAllSourcesHealth,
                             onValidateAndUpdateApiKey = onValidateAndUpdateApiKey,
-                            onResetApiKey = onResetApiKey
+                            onResetApiKey = onResetApiKey,
+                            isTv = activeEdition == SetPlayEdition.TV
                         )
                     }
                 }
@@ -3822,14 +3831,36 @@ private fun KickoffPreferenceToggleCard(
     }
 }
 
+private fun readCachedStaticIndexGeneratedAtMs(context: android.content.Context): Long {
+    val cacheFile = File(context.filesDir, "kickoff_schedule_window.json")
+    if (cacheFile.exists() && cacheFile.length() > 2L) {
+        val parsedMs = runCatching {
+            val headText = cacheFile.bufferedReader(Charsets.UTF_8).use { reader ->
+                val buf = CharArray(512)
+                val read = reader.read(buf)
+                if (read > 0) String(buf, 0, read) else ""
+            }
+            val match = Regex(""""generatedAtEpochMs"\s*:\s*(\d+)""").find(headText)
+            match?.groupValues?.getOrNull(1)?.toLongOrNull() ?: run {
+                JSONObject(cacheFile.readText(Charsets.UTF_8)).optLong("generatedAtEpochMs", 0L)
+            }
+        }.getOrDefault(0L)
+        if (parsedMs > 0L) return parsedMs
+    }
+    return if (KickoffStaticIndexManager.isSnapshotFresh()) System.currentTimeMillis() else 0L
+}
+
 @Composable
 private fun KickoffSourcesAndKeysTabContent(
     sourceStates: List<KickoffSourceHealthState>,
     isCheckingSourcesHealth: Boolean,
     onCheckAllSourcesHealth: () -> Unit,
     onValidateAndUpdateApiKey: (KickoffProviderId, String, (ApiKeyValidationResult) -> Unit) -> Unit,
-    onResetApiKey: (KickoffProviderId) -> Unit
+    onResetApiKey: (KickoffProviderId) -> Unit,
+    isTv: Boolean = EditionResolver.resolveEdition(LocalContext.current) == SetPlayEdition.TV,
+    diagnosticsSummaryOverride: KickoffPipelineDiagnosticsSummary? = null
 ) {
+    val context = LocalContext.current
     val readySourcesCount = remember(sourceStates) {
         KickoffSourceMonitor.countReadySources(sourceStates)
     }
@@ -3844,8 +3875,31 @@ private fun KickoffSourcesAndKeysTabContent(
     val suspendedCount = remember(sourceStates) {
         sourceStates.count { it.status == SourceHealthStatus.ACCOUNT_SUSPENDED }
     }
-    val staticIndexFresh = remember { KickoffStaticIndexManager.isSnapshotFresh() }
-    val edgeProxyConfigured = remember { KickoffEdgeClient.isConfigured() }
+    val diagnosticsSummary = remember(diagnosticsSummaryOverride, sourceStates) {
+        diagnosticsSummaryOverride ?: KickoffSourceMonitor.buildPipelineDiagnosticsSummary(
+            staticGeneratedAtMs = readCachedStaticIndexGeneratedAtMs(context),
+            coveredCount = KickoffStaticIndexManager.getCoveredTournamentIds().size,
+            totalCount = FootballRepository.ALL_TOURNAMENTS.size,
+            isEdgeConfigured = KickoffEdgeClient.isConfigured()
+        )
+    }
+
+    val headerTitleSp = if (isTv) 15.sp else 12.sp
+    val headerBodySp = if (isTv) TV_MIN_BODY_SP.sp else 10.5.sp
+    val diagTextSp = if (isTv) TV_MIN_BODY_SP.sp else 10.5.sp
+    val buttonTextSp = if (isTv) TV_MIN_BODY_SP.sp else 10.5.sp
+
+    val staticIndexStatusText = if (!diagnosticsSummary.isStaticIndexStale) {
+        val ageHrs = diagnosticsSummary.staticIndexAgeHours ?: 0L
+        "Static Index: Fresh (${ageHrs}h ago) • ${diagnosticsSummary.coveredTournamentCount}/${diagnosticsSummary.totalTournamentCount} leagues"
+    } else {
+        "Static Index: Stale (>12h) • ${diagnosticsSummary.coveredTournamentCount}/${diagnosticsSummary.totalTournamentCount} leagues"
+    }
+    val edgeProxyStatusText = if (diagnosticsSummary.isEdgeWorkerConfigured) {
+        "Edge Proxy: Configured"
+    } else {
+        "Edge Proxy: Direct Fallback"
+    }
 
     Column(
         modifier = Modifier
@@ -3871,7 +3925,7 @@ private fun KickoffSourcesAndKeysTabContent(
                     Text(
                         text = "$readySourcesCount / ${sourceStates.size} DATA SOURCES READY",
                         color = KickoffFloodlightWhite,
-                        fontSize = 12.sp,
+                        fontSize = headerTitleSp,
                         fontWeight = FontWeight.ExtraBold
                     )
                     Text(
@@ -3886,7 +3940,7 @@ private fun KickoffSourcesAndKeysTabContent(
                                 "All configured feeds & multi-provider fallbacks are ready"
                         },
                         color = KickoffMistSilver,
-                        fontSize = 10.5.sp
+                        fontSize = headerBodySp
                     )
                 }
 
@@ -3898,7 +3952,11 @@ private fun KickoffSourcesAndKeysTabContent(
                     border = BorderStroke(0.8.dp, KickoffFloodlightVolt.copy(alpha = 0.7f)),
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
-                        .clickable(enabled = !isCheckingSourcesHealth) { onCheckAllSourcesHealth() }
+                        .tvFocusableControl(
+                            accentColor = KickoffFloodlightVolt,
+                            shape = RoundedCornerShape(8.dp),
+                            onClick = { if (!isCheckingSourcesHealth) onCheckAllSourcesHealth() }
+                        )
                         .testTag("verify_all_sources_btn")
                 ) {
                     Row(
@@ -3916,7 +3974,7 @@ private fun KickoffSourcesAndKeysTabContent(
                         Text(
                             text = if (isCheckingSourcesHealth) "Checking..." else "Verify All Sources",
                             color = KickoffPitchBlack,
-                            fontSize = 10.5.sp,
+                            fontSize = buttonTextSp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
@@ -3924,40 +3982,101 @@ private fun KickoffSourcesAndKeysTabContent(
             }
         }
 
-        // Va2–Va4 Hybrid Tier Read-Only Summary Row (Static Schedule Index + Live Edge Proxy + Offline Room Cache)
+        // PH-10 Hybrid Pipeline Diagnostics Header (Static Index Freshness + Edge Proxy + Conditional 2026c tzdata)
         Surface(
             color = KickoffGlassWell,
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(0.8.dp, KickoffEmeraldBorder.copy(alpha = 0.7f)),
+            border = BorderStroke(
+                width = 0.85.dp,
+                color = if (diagnosticsSummary.isStaticIndexStale) {
+                    KickoffTrophyGold.copy(alpha = 0.75f)
+                } else {
+                    KickoffEmeraldBorder.copy(alpha = 0.75f)
+                }
+            ),
             modifier = Modifier
                 .fillMaxWidth()
                 .testTag("kickoff_hybrid_tier_summary_row")
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                HybridTierStatusPill(
-                    title = "Static Index",
-                    status = if (staticIndexFresh) "Fresh" else "Standby",
-                    isActive = staticIndexFresh,
-                    modifier = Modifier.weight(1f)
-                )
-                HybridTierStatusPill(
-                    title = "Live Edge Proxy",
-                    status = if (edgeProxyConfigured) "Configured" else "Fallback",
-                    isActive = edgeProxyConfigured,
-                    modifier = Modifier.weight(1f)
-                )
-                HybridTierStatusPill(
-                    title = "Room Cache",
-                    status = "Active",
-                    isActive = true,
-                    modifier = Modifier.weight(1f)
-                )
+                // Static Schedule Index Freshness & League Coverage
+                Surface(
+                    color = if (diagnosticsSummary.isStaticIndexStale) {
+                        KickoffTrophyGold.copy(alpha = 0.16f)
+                    } else {
+                        KickoffStadiumForest.copy(alpha = 0.72f)
+                    },
+                    shape = RoundedCornerShape(8.dp),
+                    border = BorderStroke(
+                        width = 0.75.dp,
+                        color = if (diagnosticsSummary.isStaticIndexStale) {
+                            KickoffTrophyGold.copy(alpha = 0.85f)
+                        } else {
+                            KickoffPitchEmerald.copy(alpha = 0.7f)
+                        }
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("diagnostics_static_index_status")
+                ) {
+                    Text(
+                        text = staticIndexStatusText,
+                        color = if (diagnosticsSummary.isStaticIndexStale) KickoffTrophyGold else KickoffFloodlightVolt,
+                        fontSize = diagTextSp,
+                        fontWeight = FontWeight.ExtraBold,
+                        style = TabularNumeralTextStyle,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                    )
+                }
+
+                // Edge Proxy + Offline Room Cache Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HybridTierStatusPill(
+                        title = edgeProxyStatusText,
+                        status = if (diagnosticsSummary.isEdgeWorkerConfigured) "KV / Edge Active" else "Multi-Provider",
+                        isActive = diagnosticsSummary.isEdgeWorkerConfigured,
+                        isTv = isTv,
+                        modifier = Modifier
+                            .weight(1.35f)
+                            .testTag("diagnostics_edge_proxy_status")
+                    )
+                    HybridTierStatusPill(
+                        title = "Room Cache",
+                        status = "Active",
+                        isActive = true,
+                        isTv = isTv,
+                        modifier = Modifier.weight(0.85f)
+                    )
+                }
+
+                // Conditional subtle amber badge ONLY when device tzdata < 2026c
+                if (diagnosticsSummary.isDeviceTzDataStale) {
+                    Surface(
+                        color = KickoffTrophyGold.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(8.dp),
+                        border = BorderStroke(0.75.dp, KickoffTrophyGold.copy(alpha = 0.85f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("diagnostics_tzdata_stale_badge")
+                    ) {
+                        Text(
+                            text = "Device tzdata outdated — 2026c override active",
+                            color = KickoffTrophyGold,
+                            fontSize = diagTextSp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
+                        )
+                    }
+                }
             }
         }
 
@@ -3970,7 +4089,8 @@ private fun KickoffSourcesAndKeysTabContent(
                 KickoffProviderHealthCard(
                     state = state,
                     onValidateAndUpdateApiKey = onValidateAndUpdateApiKey,
-                    onResetApiKey = onResetApiKey
+                    onResetApiKey = onResetApiKey,
+                    isTv = isTv
                 )
             }
         }
@@ -3982,6 +4102,7 @@ private fun HybridTierStatusPill(
     title: String,
     status: String,
     isActive: Boolean,
+    isTv: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     Surface(
@@ -3994,22 +4115,22 @@ private fun HybridTierStatusPill(
         modifier = modifier
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            verticalArrangement = Arrangement.spacedBy(1.dp)
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
                 text = title,
-                color = KickoffMistSilver,
-                fontSize = 9.sp,
-                fontWeight = FontWeight.SemiBold,
+                color = if (isActive) KickoffFloodlightVolt else KickoffFloodlightWhite,
+                fontSize = if (isTv) TV_MIN_BODY_SP.sp else 10.sp,
+                fontWeight = FontWeight.ExtraBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
                 text = status,
-                color = if (isActive) KickoffFloodlightVolt else KickoffFloodlightWhite,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.ExtraBold,
+                color = KickoffMistSilver,
+                fontSize = if (isTv) TV_MIN_BODY_SP.sp else 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
@@ -4021,62 +4142,71 @@ private fun HybridTierStatusPill(
 private fun KickoffProviderHealthCard(
     state: KickoffSourceHealthState,
     onValidateAndUpdateApiKey: (KickoffProviderId, String, (ApiKeyValidationResult) -> Unit) -> Unit,
-    onResetApiKey: (KickoffProviderId) -> Unit
+    onResetApiKey: (KickoffProviderId) -> Unit,
+    isTv: Boolean = false
 ) {
+    val isRetired = state.provider == KickoffProviderId.SOFASCORE_LIVE || !state.isEnabled
     var keyInput by remember(state.provider.id) { mutableStateOf("") }
     var isValidatingKey by remember(state.provider.id) { mutableStateOf(false) }
     var validationFeedback by remember(state.provider.id) { mutableStateOf<String?>(null) }
     var isEditorExpanded by remember(state.provider.id) {
         mutableStateOf(
-            state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
-                state.status == SourceHealthStatus.ACCOUNT_SUSPENDED
+            !isRetired && (state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+                state.status == SourceHealthStatus.ACCOUNT_SUSPENDED)
         )
     }
 
-    val badgeColor = when (state.status) {
-        SourceHealthStatus.HEALTHY -> KickoffStadiumForest
-        SourceHealthStatus.QUOTA_WARNING -> KickoffTrophyGold.copy(alpha = 0.24f)
-        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold.copy(alpha = 0.34f)
-        SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffLiveCrimson.copy(alpha = 0.32f)
-        SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-        SourceHealthStatus.TEMPORARY_OUTAGE,
-        SourceHealthStatus.NETWORK_FAILURE,
-        SourceHealthStatus.PARSE_ERROR,
-        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson.copy(alpha = 0.25f)
-        SourceHealthStatus.UNCONFIGURED -> KickoffGlassWell
+    val badgeColor = when {
+        isRetired -> KickoffGlassWell
+        state.status == SourceHealthStatus.HEALTHY -> KickoffStadiumForest
+        state.status == SourceHealthStatus.QUOTA_WARNING -> KickoffTrophyGold.copy(alpha = 0.24f)
+        state.status == SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold.copy(alpha = 0.34f)
+        state.status == SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffLiveCrimson.copy(alpha = 0.32f)
+        state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+            state.status == SourceHealthStatus.TEMPORARY_OUTAGE ||
+            state.status == SourceHealthStatus.NETWORK_FAILURE ||
+            state.status == SourceHealthStatus.PARSE_ERROR ||
+            state.status == @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson.copy(alpha = 0.25f)
+        else -> KickoffGlassWell
     }
 
-    val badgeBorderColor = when (state.status) {
-        SourceHealthStatus.HEALTHY -> KickoffPitchEmerald
-        SourceHealthStatus.QUOTA_WARNING,
-        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
-        SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffTrophyGold.copy(alpha = 0.9f)
-        SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-        SourceHealthStatus.TEMPORARY_OUTAGE,
-        SourceHealthStatus.NETWORK_FAILURE,
-        SourceHealthStatus.PARSE_ERROR,
-        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
-        SourceHealthStatus.UNCONFIGURED -> KickoffEmeraldBorder
+    val badgeBorderColor = when {
+        isRetired -> KickoffEmeraldBorder.copy(alpha = 0.55f)
+        state.status == SourceHealthStatus.HEALTHY -> KickoffPitchEmerald
+        state.status == SourceHealthStatus.QUOTA_WARNING ||
+            state.status == SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
+        state.status == SourceHealthStatus.ACCOUNT_SUSPENDED -> KickoffTrophyGold.copy(alpha = 0.9f)
+        state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+            state.status == SourceHealthStatus.TEMPORARY_OUTAGE ||
+            state.status == SourceHealthStatus.NETWORK_FAILURE ||
+            state.status == SourceHealthStatus.PARSE_ERROR ||
+            state.status == @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
+        else -> KickoffEmeraldBorder
     }
 
-    val cardBorderColor = when (state.status) {
-        SourceHealthStatus.ACCOUNT_SUSPENDED,
-        SourceHealthStatus.KEY_INVALID_OR_EXPIRED,
-        SourceHealthStatus.TEMPORARY_OUTAGE,
-        SourceHealthStatus.NETWORK_FAILURE,
-        SourceHealthStatus.PARSE_ERROR,
-        @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
-        SourceHealthStatus.QUOTA_WARNING,
-        SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
-        SourceHealthStatus.HEALTHY,
-        SourceHealthStatus.UNCONFIGURED -> KickoffEmeraldBorder
+    val cardBorderColor = when {
+        isRetired -> KickoffEmeraldBorder.copy(alpha = 0.45f)
+        state.status == SourceHealthStatus.ACCOUNT_SUSPENDED ||
+            state.status == SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
+            state.status == SourceHealthStatus.TEMPORARY_OUTAGE ||
+            state.status == SourceHealthStatus.NETWORK_FAILURE ||
+            state.status == SourceHealthStatus.PARSE_ERROR ||
+            state.status == @Suppress("DEPRECATION") SourceHealthStatus.UNREACHABLE -> KickoffLiveCrimson
+        state.status == SourceHealthStatus.QUOTA_WARNING ||
+            state.status == SourceHealthStatus.QUOTA_EXHAUSTED -> KickoffTrophyGold
+        else -> KickoffEmeraldBorder
     }
 
-    val isHighlightedBorder = state.status != SourceHealthStatus.HEALTHY &&
+    val isHighlightedBorder = !isRetired &&
+        state.status != SourceHealthStatus.HEALTHY &&
         state.status != SourceHealthStatus.UNCONFIGURED
 
+    val cardTitleSp = if (isTv) 15.sp else 13.sp
+    val cardMetaSp = if (isTv) TV_MIN_BODY_SP.sp else 10.sp
+    val cardBadgeSp = if (isTv) TV_MIN_BODY_SP.sp else 9.sp
+
     Surface(
-        color = KickoffTurfSurface,
+        color = if (isRetired) KickoffGlassWell.copy(alpha = 0.72f) else KickoffTurfSurface,
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
             width = if (isHighlightedBorder) 1.1.dp else 0.8.dp,
@@ -4101,15 +4231,15 @@ private fun KickoffProviderHealthCard(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
                             text = state.provider.displayName,
-                            color = KickoffFloodlightWhite,
-                            fontSize = 13.sp,
+                            color = if (isRetired) KickoffMistSilver else KickoffFloodlightWhite,
+                            fontSize = cardTitleSp,
                             fontWeight = FontWeight.ExtraBold
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = "• ${state.provider.endpointSummary}",
                             color = KickoffMistSilver,
-                            fontSize = 9.5.sp,
+                            fontSize = if (isTv) TV_MIN_BODY_SP.sp else 9.5.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -4117,7 +4247,7 @@ private fun KickoffProviderHealthCard(
                     Text(
                         text = state.provider.dependentFeatures,
                         color = KickoffMistSilver,
-                        fontSize = 10.5.sp
+                        fontSize = if (isTv) TV_MIN_BODY_SP.sp else 10.5.sp
                     )
                 }
 
@@ -4128,9 +4258,9 @@ private fun KickoffProviderHealthCard(
                     modifier = Modifier.testTag("source_status_badge_${state.provider.id}")
                 ) {
                     Text(
-                        text = state.status.label,
-                        color = KickoffFloodlightWhite,
-                        fontSize = 9.sp,
+                        text = if (isRetired) "Retired" else state.status.label,
+                        color = if (isRetired) KickoffMistSilver else KickoffFloodlightWhite,
+                        fontSize = cardBadgeSp,
                         fontWeight = FontWeight.ExtraBold,
                         modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                     )
@@ -4144,30 +4274,32 @@ private fun KickoffProviderHealthCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "Quota: ${state.remainingQuotaLabel}",
-                    color = KickoffFloodlightWhite,
-                    fontSize = 10.5.sp,
+                    text = if (isRetired) "Status: Retired (no active probe)" else "Quota: ${state.remainingQuotaLabel}",
+                    color = if (isRetired) KickoffMistSilver else KickoffFloodlightWhite,
+                    fontSize = cardMetaSp,
                     fontWeight = FontWeight.SemiBold,
                     style = TabularNumeralTextStyle
                 )
                 Text(
-                    text = if (state.isUsingCustomKey) {
+                    text = if (isRetired) {
+                        "Probe: Disabled"
+                    } else if (state.isUsingCustomKey) {
                         "Key: ${state.maskedKeyPreview} (Custom)"
                     } else {
                         "Key: ${state.maskedKeyPreview}"
                     },
                     color = KickoffMistSilver,
-                    fontSize = 10.sp
+                    fontSize = cardMetaSp
                 )
             }
 
             Text(
                 text = state.statusDetail,
                 color = KickoffMistSilver,
-                fontSize = 10.sp
+                fontSize = cardMetaSp
             )
 
-            if (state.provider.requiresApiKey) {
+            if (!isRetired && state.provider.requiresApiKey) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,

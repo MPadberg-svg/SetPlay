@@ -415,9 +415,9 @@ class ExampleRobolectricTest {
 
         // 1. Verify team name normalization for merging SportAPI.ai and TheSportsDB records
         assertEquals("barcelona", footballRepository.normalizeTeamNameForMerge("FC Barcelona"))
-        assertEquals("atletico madrid", footballRepository.normalizeTeamNameForMerge("Club Atlético de Madrid"))
-        assertEquals("raja", footballRepository.normalizeTeamNameForMerge("Raja Club Athletic"))
-        assertEquals("wydad", footballRepository.normalizeTeamNameForMerge("Wydad AC"))
+        assertEquals("atletico_madrid", footballRepository.normalizeTeamNameForMerge("Club Atlético de Madrid"))
+        assertEquals("raja_casablanca", footballRepository.normalizeTeamNameForMerge("Raja Club Athletic"))
+        assertEquals("wydad_casablanca", footballRepository.normalizeTeamNameForMerge("Wydad AC"))
 
         // 2. Verify TheSportsDB /tiny badge URL transformation
         assertEquals(
@@ -650,14 +650,16 @@ class ExampleRobolectricTest {
         assertTrue(matchMissingBein3.favoriteMatches.isEmpty())
         assertEquals(listOf(8L), matchMissingBein3.livePlaylistCandidates.map { it.streamId })
 
-        // 6. Verify 5-Tab Match Center Dossier (Summary Timeline + HT/FT, 3D Pitch Lineups, Stats, Honest Empty H2H/Standings when offline, MENA TV Guide)
+        // 6. Verify 5-Tab Match Center Dossier (Summary Timeline + HT/FT, Honest Empty Lineups/Stats/H2H/Standings when offline, MENA TV Guide)
         val dossier = footballRepository.fetchMatchFullDossier(merged)
         assertEquals("HT 1 - 0", dossier.halfTimeScoreLabel)
-        assertEquals(11, dossier.lineups.homeStartingXI.size)
-        assertEquals(11, dossier.lineups.awayStartingXI.size)
-        assertTrue(dossier.lineups.homeFormation.isNotBlank())
-        assertTrue(dossier.lineups.awayFormation.isNotBlank())
-        assertTrue(dossier.lineups.homeBench.isNotEmpty())
+        assertEquals(com.example.data.repository.LineupAvailability.UNAVAILABLE, dossier.lineups.availability)
+        assertFalse(dossier.lineups.isConfirmed)
+        assertEquals("Lineups not published yet", dossier.lineups.lineupStatusHeadline)
+        assertTrue(dossier.lineups.homeStartingXI.isEmpty())
+        assertTrue(dossier.lineups.awayStartingXI.isEmpty())
+        assertTrue(dossier.lineups.homeBench.isEmpty())
+        assertTrue(dossier.lineups.awayBench.isEmpty())
         assertTrue(dossier.lineups.missingPlayers.isEmpty())
         assertEquals(3, dossier.timelineEvents.size)
         assertTrue(dossier.timelineEvents.all { it.eventType == com.example.data.repository.MatchEventType.GOAL })
@@ -697,10 +699,9 @@ class ExampleRobolectricTest {
             enricher.resolvePlayerPhotoFromSquad("K. Mbappé", mockSquad)
         )
 
-        // 6b. Verify Upcoming Match Lineups (Fenerbahce vs Liverpool):
-        // - Official lineups expected 1 hour before kick-off
-        // - Real named Fenerbahce & Liverpool starters with avatar URLs (zero "#1" placeholders, zero dead espncdn /players/full/ URLs)
-        // - No fabricated cards, goals, or substitution arrows before kick-off
+        // 6b. Verify Upcoming Match Lineups (Fenerbahce vs Liverpool) — T-029 Data Honesty:
+        // - When upstream provider lineups are absent, returns LineupAvailability.UNAVAILABLE with empty rosters (never fabricated club templates)
+        // - Zero fabricated cards, goals, or substitution arrows before kick-off
         val upcomingFenerLiverpool = tsdbFixture.copy(
             matchId = "ucl_fener_liv",
             homeTeamName = "Fenerbahce",
@@ -708,20 +709,14 @@ class ExampleRobolectricTest {
             status = com.example.data.repository.MatchStatus.UPCOMING
         )
         val upcomingLineups = footballRepository.fetchMatchFullDossier(upcomingFenerLiverpool).lineups
-        assertEquals(
-            "Official lineups expected 1 hour before kick-off",
-            upcomingLineups.lineupStatusHeadline
-        )
-        assertEquals(11, upcomingLineups.homeStartingXI.size)
-        assertEquals(11, upcomingLineups.awayStartingXI.size)
-        assertTrue(upcomingLineups.homeStartingXI.none { it.shortName.startsWith("#") })
-        assertTrue(upcomingLineups.awayStartingXI.none { it.shortName.startsWith("#") })
-        assertTrue(upcomingLineups.homeStartingXI.all { it.photoUrl.isNotBlank() })
-        assertTrue(upcomingLineups.awayStartingXI.all { it.photoUrl.isNotBlank() })
-        assertTrue(upcomingLineups.homeStartingXI.none { it.photoUrl.contains("espncdn.com/i/headshots/soccer/players/full") })
-        assertTrue(upcomingLineups.awayStartingXI.none { it.photoUrl.contains("espncdn.com/i/headshots/soccer/players/full") })
-        assertTrue(upcomingLineups.homeStartingXI.none { it.hasYellowCard || it.hasRedCard || it.subbedOffMinute != null })
-        assertTrue(upcomingLineups.awayStartingXI.none { it.hasYellowCard || it.hasRedCard || it.subbedOffMinute != null })
+        assertEquals(com.example.data.repository.LineupAvailability.UNAVAILABLE, upcomingLineups.availability)
+        assertFalse(upcomingLineups.isConfirmed)
+        assertEquals("Lineups not published yet", upcomingLineups.lineupStatusHeadline)
+        assertTrue(upcomingLineups.homeStartingXI.isEmpty())
+        assertTrue(upcomingLineups.awayStartingXI.isEmpty())
+        assertTrue(upcomingLineups.homeBench.isEmpty())
+        assertTrue(upcomingLineups.awayBench.isEmpty())
+        assertTrue(upcomingLineups.missingPlayers.isEmpty())
 
         // 7. Verify Canonical 3-Pillar Tournament Catalog (European, African/Arab incl. CAF Confederation Cup, International):
         assertEquals(
@@ -844,7 +839,7 @@ class ExampleRobolectricTest {
         assertEquals("HT 0 - 1", telemetry86.bottomBadge)
         assertEquals("2ND HALF • 86' PLAYED", telemetry86.statusExplanation)
 
-        // 12. Verify Villarreal vs PSG Lineup Squads, Player Photos, MVP flag, and Team Average Ratings
+        // 12. Verify Villarreal vs PSG Honest Empty Lineups & Zero Fabricated Ratings when upstream provider JSON is absent (T-029)
         val villarrealMatch = tsdbFixture.copy(
             matchId = "ucl_vil_psg",
             tournamentId = "uefa_cl",
@@ -856,11 +851,11 @@ class ExampleRobolectricTest {
             liveMinuteOrBadge = "1H • 38'"
         )
         val vilDossier = com.example.data.repository.MatchCenterEnricher(okhttp3.OkHttpClient()).buildCompleteDossier(villarrealMatch)
-        assertEquals("Luiz Júnior", vilDossier.lineups.homeStartingXI.first().name)
-        assertTrue(vilDossier.lineups.awayStartingXI.any { it.name.contains("Hakimi") && it.photoUrl.startsWith("https://") })
-        assertTrue((vilDossier.lineups.homeStartingXI + vilDossier.lineups.awayStartingXI).count { it.isMvp } == 1)
-        assertTrue(vilDossier.lineups.homeAvgRating >= 6.0)
-        assertTrue(vilDossier.lineups.awayAvgRating >= 6.0)
+        assertEquals(com.example.data.repository.LineupAvailability.UNAVAILABLE, vilDossier.lineups.availability)
+        assertTrue(vilDossier.lineups.homeStartingXI.isEmpty())
+        assertTrue(vilDossier.lineups.awayStartingXI.isEmpty())
+        assertEquals(0.0, vilDossier.lineups.homeAvgRating, 0.0001)
+        assertEquals(0.0, vilDossier.lineups.awayAvgRating, 0.0001)
 
         // 13. Verify Kinetic 5-Day Broadcast Chrono-Stage Calendar Helpers on MatchDayTab
         assertEquals("TODAY", com.example.data.repository.MatchDayTab.TODAY.getShortDayCode())

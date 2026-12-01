@@ -585,11 +585,16 @@ object MatchClockEngine {
         if (candidateHasExplicitMinute && !existingHasExplicitMinute) return true
         if (existingHasExplicitMinute && !candidateHasExplicitMinute) return false
 
-        // 4. Higher verified live goal count wins (goals are monotonic except rare VAR disallow, handled by higher authority)
-        val existingTotalGoals = (existing.homeScore ?: 0) + (existing.awayScore ?: 0)
-        val candidateTotalGoals = (candidate.homeScore ?: 0) + (candidate.awayScore ?: 0)
-        if (candidateTotalGoals > existingTotalGoals) return true
-        if (existingTotalGoals > candidateTotalGoals) return false
+        // 4. Provider authority rank + observation recency via ProviderAuthorityEngine
+        // (replaces higher-goal-count locking so VAR disallowed-goal rollbacks win cleanly)
+        val existingAuthorityRank = ProviderAuthorityEngine.authorityRankFor(existing)
+        val candidateAuthorityRank = ProviderAuthorityEngine.authorityRankFor(candidate)
+        if (candidateAuthorityRank > existingAuthorityRank) return true
+        if (existingAuthorityRank > candidateAuthorityRank) return false
+        if (candidate.fetchedAtEpochMs > 0L || existing.fetchedAtEpochMs > 0L) {
+            if (candidate.fetchedAtEpochMs > existing.fetchedAtEpochMs) return true
+            if (existing.fetchedAtEpochMs > candidate.fetchedAtEpochMs) return false
+        }
 
         // 5. Phase progression order (e.g., 2H > HT > 1H)
         val existingAnchor = deriveAnchorFromMatch(existing, deterministicSubMinuteSeed = false)
@@ -597,11 +602,7 @@ object MatchClockEngine {
         if (candidateAnchor.phase.progressionOrder > existingAnchor.phase.progressionOrder) return true
         if (existingAnchor.phase.progressionOrder > candidateAnchor.phase.progressionOrder) return false
 
-        // 6. Provider Authority Rank tie-breaker
-        if (candidateAnchor.providerAuthorityRank > existingAnchor.providerAuthorityRank) return true
-        if (existingAnchor.providerAuthorityRank > candidateAnchor.providerAuthorityRank) return false
-
-        // 7. More advanced verified minute within the same phase
+        // 6. More advanced verified minute within the same phase
         return candidateAnchor.verifiedMinuteAtSync > existingAnchor.verifiedMinuteAtSync
     }
 
