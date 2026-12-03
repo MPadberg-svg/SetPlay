@@ -98,9 +98,19 @@ class PlayerLiveRaceGuardTest {
 
         val gestureZonesSrc = readProjectSource("src/main/java/com/example/ui/player/phone/GestureZones.kt")
         assertTrue(
-            "GestureZones must accumulate sub-threshold float scrub pixels via FloatScrubAccumulator",
-            gestureZonesSrc.contains("class FloatScrubAccumulator") &&
-                gestureZonesSrc.contains("pendingPx += deltaPx")
+            "GestureZones must define FloatScrubAccumulator",
+            gestureZonesSrc.contains("class FloatScrubAccumulator")
         )
+
+        val accumulator = com.example.ui.player.phone.FloatScrubAccumulator()
+        repeat(4) {
+            accumulator.addDeltaPx(4f)
+        }
+        assertEquals(16f, accumulator.currentAccumulatedPx(), 0.001f)
+        assertTrue(
+            "Sub-threshold float deltas must accumulate into non-zero seek seconds",
+            accumulator.consumeAndReset(density = 1f) > 0L
+        )
+        assertEquals(0f, accumulator.currentAccumulatedPx(), 0.001f)
     }
 }
