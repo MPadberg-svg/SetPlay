@@ -88,12 +88,19 @@ class PlayerLiveRaceGuardTest {
                 screenSrc.contains("rememberUpdatedState(uiState.isTouchLocked)")
         )
         assertTrue(
-            "PlayerScreen horizontal scrub must accumulate sub-threshold float pixels",
-            screenSrc.contains("pendingScrubPx += dragAmount.x")
+            "PlayerScreen must delegate Phone drag gestures to phoneSafeDragGestures",
+            screenSrc.contains("phoneSafeDragGestures(")
         )
         assertFalse(
             "PlayerScreen must not truncate per-event dragAmount.x directly to Long",
             screenSrc.contains("(dragAmount.x / 10f).toLong()")
+        )
+
+        val gestureZonesSrc = readProjectSource("src/main/java/com/example/ui/player/phone/GestureZones.kt")
+        assertTrue(
+            "GestureZones must accumulate sub-threshold float scrub pixels via FloatScrubAccumulator",
+            gestureZonesSrc.contains("class FloatScrubAccumulator") &&
+                gestureZonesSrc.contains("pendingPx += deltaPx")
         )
     }
 }

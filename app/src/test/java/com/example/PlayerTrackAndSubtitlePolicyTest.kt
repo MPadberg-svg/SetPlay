@@ -1,11 +1,8 @@
 package com.example
 
 import android.content.SharedPreferences
-import androidx.media3.common.C
-import androidx.media3.common.TrackSelectionParameters
 import com.example.player.core.AudioTrackCandidate
 import com.example.player.core.PlayerTrackManager
-import com.example.player.core.TrackPreferences
 import com.example.ui.player.BufferProfile
 import com.example.ui.player.TrackItem
 import org.junit.Assert.assertEquals
@@ -17,7 +14,7 @@ import org.junit.Test
 
 /**
  * Pure-JVM JUnit 4 unit tests for [PlayerTrackManager] track preferences,
- * [TrackSelectionParameters] mapping, unsupported audio codec filtering,
+ * [TrackSelectionParameters] spec mapping, unsupported audio codec filtering,
  * on-demand Wyzie subtitle search policy, and `background_live_audio_enabled` default.
  */
 class PlayerTrackAndSubtitlePolicyTest {
@@ -83,26 +80,22 @@ class PlayerTrackAndSubtitlePolicyTest {
         assertTrue(loaded.subtitlesEnabled)
         assertEquals("ar", legacySubPrefs.getString(PlayerTrackManager.KEY_LEGACY_LAST_SUBTITLE_LANG, null))
 
-        val appliedParams = PlayerTrackManager.applyTrackPreferencesToParameters(
-            baseParameters = TrackSelectionParameters.DEFAULT_WITHOUT_CONTEXT,
-            prefs = loaded
-        )
-        assertEquals(listOf("fr"), appliedParams.preferredAudioLanguages)
-        assertEquals(listOf("ar"), appliedParams.preferredTextLanguages)
-        assertFalse(appliedParams.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+        val loadedSpec = PlayerTrackManager.resolveTrackSelectionSpec(loaded)
+        assertEquals("fr", loadedSpec.preferredAudioLanguage)
+        assertEquals("ar", loadedSpec.preferredTextLanguage)
+        assertFalse(loadedSpec.isTextTrackDisabled)
 
-        // Disabling subtitles sets C.TRACK_TYPE_TEXT disabled in TrackSelectionParameters
+        // Disabling subtitles maps to isTextTrackDisabled = true and preferredTextLanguage = null
         val disabledPrefs = PlayerTrackManager.savePreferredSubtitlePreference(
             playerPrefs = playerPrefs,
             legacySubtitlePrefs = legacySubPrefs,
             languageCode = null,
             enabled = false
         )
-        val disabledParams = PlayerTrackManager.applyTrackPreferencesToParameters(
-            baseParameters = TrackSelectionParameters.DEFAULT_WITHOUT_CONTEXT,
-            prefs = disabledPrefs
-        )
-        assertTrue(disabledParams.disabledTrackTypes.contains(C.TRACK_TYPE_TEXT))
+        val disabledSpec = PlayerTrackManager.resolveTrackSelectionSpec(disabledPrefs)
+        assertEquals("fr", disabledSpec.preferredAudioLanguage)
+        assertNull(disabledSpec.preferredTextLanguage)
+        assertTrue(disabledSpec.isTextTrackDisabled)
     }
 
     @Test
