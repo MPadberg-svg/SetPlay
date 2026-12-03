@@ -812,7 +812,15 @@ class IptvRepository(
                         }
                     }
                 }
-                hydrateStreamUserStateFromTitleState(playlistId, normalizedType)
+                val userStateDao = database?.titleUserStateDao()
+                if (userStateDao != null) {
+                    val hasPersistedUserState =
+                        userStateDao.getFavoriteTitleKeys(playlistId, normalizedType).isNotEmpty() ||
+                            userStateDao.getRecentWatchStates(playlistId, normalizedType, limit = 1).isNotEmpty()
+                    if (hasPersistedUserState) {
+                        hydrateStreamUserStateFromTitleState(playlistId, normalizedType)
+                    }
+                }
 
                 val doneMs = System.currentTimeMillis()
                 persistSyncTelemetry(

@@ -471,8 +471,11 @@ object TitleIdentityEngine {
                 val combinedMax = max(maxA, maxB)
                 if (abs(combinedMax - combinedMin) > 1) return true
             }
+            val sameCanonicalExternalId =
+                (tmdbA.isNotEmpty() && tmdbA == tmdbB) ||
+                (imdbA.isNotEmpty() && imdbA == imdbB)
             if (rootEdition[ra] != rootEdition[rb]) return true
-            if (rootSequel[ra] != rootSequel[rb]) return true
+            if (!sameCanonicalExternalId && rootSequel[ra] != rootSequel[rb]) return true
             if (rootRegion[ra] != rootRegion[rb]) return true
             return false
         }
@@ -523,6 +526,9 @@ object TitleIdentityEngine {
             }
             if (rootNormTitle[newRoot].isEmpty() && rootNormTitle[oldRoot].isNotEmpty()) {
                 rootNormTitle[newRoot] = rootNormTitle[oldRoot]
+            }
+            if (rootSequel[newRoot].isEmpty() && rootSequel[oldRoot].isNotEmpty()) {
+                rootSequel[newRoot] = rootSequel[oldRoot]
             }
 
             if (memberTier[a] == 0 || tier < memberTier[a]) memberTier[a] = tier

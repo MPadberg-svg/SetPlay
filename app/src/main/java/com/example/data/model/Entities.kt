@@ -906,10 +906,6 @@ object VodGroupingNormalizer {
             return if (isSubtitleTag) VodLanguageMatchKind.SUBTITLE else VodLanguageMatchKind.AUDIO
         }
 
-        if (upperTag.contains("MULTI-SUB") || upperTag.contains("MULTISUB")) {
-            return VodLanguageMatchKind.SUBTITLE
-        }
-
         if (rawName.isNotBlank()) {
             val extractedFromRaw = extractVersionTagWithCategory(rawName, "").uppercase(Locale.US)
             val rawMatchesTarget = (fullName.isNotEmpty() && extractedFromRaw.contains(fullName)) ||
