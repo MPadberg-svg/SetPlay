@@ -272,15 +272,24 @@ class MainActivity : ComponentActivity() {
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
         val editionPolicy = com.example.util.EditionResolver.resolvePolicy(this)
-        val hasActiveStream = playerViewModel.uiState.value.currentStream != null &&
-            playerViewModel.uiState.value.isPlaying
-        if (editionPolicy.allowSystemPip && hasActiveStream && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            try {
-                val params = PictureInPictureParams.Builder()
-                    .setAspectRatio(Rational(16, 9))
-                    .build()
-                enterPictureInPictureMode(params)
-            } catch (_: Exception) {}
+        val playerState = playerViewModel.uiState.value
+        val hasActiveStream = playerState.currentStream != null && playerState.isPlaying
+        // On Android 12+ (API >= 31), setAutoEnterEnabled(true) handles seamless PiP entry;
+        // on Android 8..11 (API 26..30), enter PiP via onUserLeaveHint fallback.
+        if (editionPolicy.allowSystemPip &&
+            hasActiveStream &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+        ) {
+            val videoSize = runCatching { playerViewModel.player.videoSize }.getOrNull()
+            com.example.ui.player.phone.PipController.enterSystemPipNow(
+                activity = this,
+                editionPolicy = editionPolicy,
+                hasActiveStream = true,
+                isPlaying = playerState.isPlaying,
+                videoWidth = videoSize?.width ?: 0,
+                videoHeight = videoSize?.height ?: 0
+            )
         }
     }
 
@@ -483,7 +492,10 @@ fun MainAppContent(
                     val isInPip = latestIsInSystemPip ||
                         (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && activity?.isInPictureInPictureMode == true)
                     val isChangingConfigs = activity?.isChangingConfigurations == true
-                    if (mainViewModel.shouldPauseOnStop(isInPip, isChangingConfigs)) {
+                    val allowBackgroundLiveAudio =
+                        latestActiveEdition == com.example.util.SetPlayEdition.PHONE &&
+                            playerViewModel.isBackgroundLiveAudioPermitted()
+                    if (mainViewModel.shouldPauseOnStop(isInPip, isChangingConfigs) && !allowBackgroundLiveAudio) {
                         playerViewModel.pausePlayback()
                     }
                     mainViewModel.onAppBackgrounded(isInPip)
@@ -514,6 +526,25 @@ fun MainAppContent(
 
     LaunchedEffect(effectiveFullScreenPlayer) {
         mainViewModel.isTvInFullScreenPlayback = effectiveFullScreenPlayer
+    }
+
+    LaunchedEffect(
+        editionPolicy.allowSystemPip,
+        playerUiState.currentStream?.id,
+        playerUiState.isPlaying,
+        playerUiState.resolutionLabel
+    ) {
+        if (editionPolicy.allowSystemPip) {
+            val videoSize = runCatching { playerViewModel.player.videoSize }.getOrNull()
+            com.example.ui.player.phone.PipController.updateActivityPipParams(
+                activity = activity,
+                editionPolicy = editionPolicy,
+                hasActiveStream = playerUiState.currentStream != null,
+                isPlaying = playerUiState.isPlaying,
+                videoWidth = videoSize?.width ?: 0,
+                videoHeight = videoSize?.height ?: 0
+            )
+        }
     }
 
     DisposableEffect(mainViewModel.tvSyncManager, playerViewModel) {
@@ -1116,14 +1147,15 @@ fun MainAppContent(
                         onExpandFullScreen = { isFullScreenPlayer = true },
                         onTogglePlayPause = { playerViewModel.togglePlayPause() },
                         onEnterSystemPip = {
-                            if (editionPolicy.allowSystemPip && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && activity != null) {
-                                try {
-                                    val params = PictureInPictureParams.Builder()
-                                        .setAspectRatio(Rational(16, 9))
-                                        .build()
-                                    activity.enterPictureInPictureMode(params)
-                                } catch (_: Exception) {}
-                            }
+                            val videoSize = runCatching { playerViewModel.player.videoSize }.getOrNull()
+                            com.example.ui.player.phone.PipController.enterSystemPipNow(
+                                activity = activity,
+                                editionPolicy = editionPolicy,
+                                hasActiveStream = playerUiState.currentStream != null,
+                                isPlaying = playerUiState.isPlaying,
+                                videoWidth = videoSize?.width ?: 0,
+                                videoHeight = videoSize?.height ?: 0
+                            )
                         },
                         onCloseAndStop = {
                             playerViewModel.stopAndClosePlayer()
@@ -1718,7 +1750,13 @@ fun FloatingInAppPipWindow(
     onCloseAndStop: () -> Unit
 ) {
     val density = LocalDensity.current
-    var isLargePip by remember { mutableStateOf(false) }
+    var isLargePip by rememberSaveable { mutableStateOf(false) }
+    var snappedCornerName by rememberSaveable {
+        mutableStateOf(com.example.ui.player.phone.MiniPlayerCorner.BOTTOM_END.name)
+    }
+    val snappedCorner = runCatching {
+        com.example.ui.player.phone.MiniPlayerCorner.valueOf(snappedCornerName)
+    }.getOrDefault(com.example.ui.player.phone.MiniPlayerCorner.BOTTOM_END)
 
     val pipWidthDp = if (isLargePip) 268.dp else 216.dp
     val pipHeightDp = if (isLargePip) 168.dp else 138.dp
@@ -1727,11 +1765,28 @@ fun FloatingInAppPipWindow(
     val pipHeightPx = with(density) { pipHeightDp.toPx() }
     val marginPx = with(density) { 12.dp.toPx() }
 
-    val defaultX = (maxContainerWidthPx - pipWidthPx - marginPx).coerceAtLeast(marginPx)
-    val defaultY = (maxContainerHeightPx - pipHeightPx - marginPx).coerceAtLeast(marginPx)
+    val snappedOffset = com.example.ui.player.phone.MiniPlayerHost.resolveCornerOffsetPx(
+        corner = snappedCorner,
+        pipWidthPx = pipWidthPx,
+        pipHeightPx = pipHeightPx,
+        containerWidthPx = maxContainerWidthPx,
+        containerHeightPx = maxContainerHeightPx,
+        marginPx = marginPx
+    )
 
-    var offsetX by remember(isLargePip) { mutableFloatStateOf(defaultX) }
-    var offsetY by remember(isLargePip) { mutableFloatStateOf(defaultY) }
+    var isDragging by remember { mutableStateOf(false) }
+    var dragOffsetX by remember { mutableFloatStateOf(snappedOffset.xPx) }
+    var dragOffsetY by remember { mutableFloatStateOf(snappedOffset.yPx) }
+
+    LaunchedEffect(snappedOffset.xPx, snappedOffset.yPx, isDragging) {
+        if (!isDragging) {
+            dragOffsetX = snappedOffset.xPx
+            dragOffsetY = snappedOffset.yPx
+        }
+    }
+
+    val activeX = if (isDragging) dragOffsetX else snappedOffset.xPx
+    val activeY = if (isDragging) dragOffsetY else snappedOffset.yPx
 
     Card(
         shape = RoundedCornerShape(16.dp),
@@ -1741,11 +1796,11 @@ fun FloatingInAppPipWindow(
         modifier = Modifier
             .offset {
                 IntOffset(
-                    x = offsetX.roundToInt().coerceIn(
+                    x = activeX.roundToInt().coerceIn(
                         0,
                         (maxContainerWidthPx - pipWidthPx).roundToInt().coerceAtLeast(0)
                     ),
-                    y = offsetY.roundToInt().coerceIn(
+                    y = activeY.roundToInt().coerceIn(
                         0,
                         (maxContainerHeightPx - pipHeightPx).roundToInt().coerceAtLeast(0)
                     )
@@ -1753,13 +1808,35 @@ fun FloatingInAppPipWindow(
             }
             .size(width = pipWidthDp, height = pipHeightDp)
             .pointerInput(maxContainerWidthPx, maxContainerHeightPx, isLargePip) {
-                detectDragGestures { change, dragAmount ->
-                    change.consume()
-                    val maxX = (maxContainerWidthPx - pipWidthPx).coerceAtLeast(0f)
-                    val maxY = (maxContainerHeightPx - pipHeightPx).coerceAtLeast(0f)
-                    offsetX = (offsetX + dragAmount.x).coerceIn(0f, maxX)
-                    offsetY = (offsetY + dragAmount.y).coerceIn(0f, maxY)
-                }
+                detectDragGestures(
+                    onDragStart = {
+                        dragOffsetX = snappedOffset.xPx
+                        dragOffsetY = snappedOffset.yPx
+                        isDragging = true
+                    },
+                    onDragEnd = {
+                        val nearest = com.example.ui.player.phone.MiniPlayerHost.nearestCorner(
+                            currentX = dragOffsetX,
+                            currentY = dragOffsetY,
+                            pipWidthPx = pipWidthPx,
+                            pipHeightPx = pipHeightPx,
+                            containerWidthPx = maxContainerWidthPx,
+                            containerHeightPx = maxContainerHeightPx
+                        )
+                        snappedCornerName = nearest.name
+                        isDragging = false
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        val maxX = (maxContainerWidthPx - pipWidthPx).coerceAtLeast(0f)
+                        val maxY = (maxContainerHeightPx - pipHeightPx).coerceAtLeast(0f)
+                        dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(0f, maxX)
+                        dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(0f, maxY)
+                    }
+                )
             }
             .testTag("mini_player_dock")
     ) {

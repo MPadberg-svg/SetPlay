@@ -74,6 +74,9 @@ interface CategoryDao {
     @Query("SELECT * FROM categories WHERE playlistId = :playlistId AND type = :type ORDER BY categoryName ASC")
     suspend fun getCategoriesOnce(playlistId: Long, type: String): List<CategoryEntity>
 
+    @Query("SELECT * FROM categories WHERE playlistId = :playlistId AND type = :type ORDER BY id ASC")
+    suspend fun getCategoriesInProviderOrderOnce(playlistId: Long, type: String): List<CategoryEntity>
+
     @Query("""
         SELECT * FROM categories
         WHERE playlistId = :playlistId
@@ -241,6 +244,50 @@ interface StreamDao {
     """)
     fun searchLiveChannels(playlistId: Long, query: String, categoryId: String?, limit: Int = 180): Flow<List<StreamEntity>>
 
+    @Query("""
+        SELECT * FROM streams
+        WHERE playlistId = :playlistId
+          AND streamType = 'live'
+          AND (:categoryId IS NULL OR :categoryId = '' OR categoryId = :categoryId)
+        ORDER BY id ASC
+        LIMIT :limit
+    """)
+    suspend fun getLiveChannelsByCategoryProviderOrder(
+        playlistId: Long,
+        categoryId: String?,
+        limit: Int = 200
+    ): List<StreamEntity>
+
+    @Query("""
+        SELECT * FROM streams
+        WHERE playlistId = :playlistId
+          AND streamType = 'live'
+          AND (:categoryId IS NULL OR :categoryId = '' OR categoryId = :categoryId)
+        ORDER BY name ASC
+        LIMIT :limit
+    """)
+    suspend fun getLiveChannelsByCategoryAlphabetical(
+        playlistId: Long,
+        categoryId: String?,
+        limit: Int = 200
+    ): List<StreamEntity>
+
+    @Query("""
+        SELECT * FROM streams
+        WHERE playlistId = :playlistId
+          AND streamType = 'live'
+          AND (:categoryId IS NULL OR :categoryId = '' OR categoryId = :categoryId)
+          AND name LIKE '%' || :query || '%'
+        ORDER BY id ASC
+        LIMIT :limit
+    """)
+    suspend fun searchLiveChannelsOnce(
+        playlistId: Long,
+        query: String,
+        categoryId: String?,
+        limit: Int = 200
+    ): List<StreamEntity>
+
     // General global search across Live, Movies, and Series
     @Query("""
         SELECT * FROM streams 
@@ -358,9 +405,6 @@ interface StreamDao {
         LIMIT 200
     """)
     suspend fun searchLiveStreamsByKeyword(playlistId: Long, keyword: String): List<StreamEntity>
-
-    @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamType = 'series' AND categoryId = :categoryId AND streamId > :currentStreamId ORDER BY streamId ASC LIMIT 1")
-    suspend fun getNextSeriesStreamFallback(playlistId: Long, categoryId: String, currentStreamId: Long): StreamEntity?
 
     @Query("UPDATE streams SET watchHistoryTimestamp = 0, lastPositionMs = 0 WHERE watchHistoryTimestamp > 0 AND watchHistoryTimestamp < :sixtyDaysAgoMs")
     suspend fun clearExpiredWatchHistory(sixtyDaysAgoMs: Long): Int
@@ -1049,6 +1093,9 @@ interface EpgDao {
 
     @Query("SELECT * FROM epg_programs WHERE playlistId = :playlistId AND streamId = :streamId AND :now BETWEEN startEpoch AND endEpoch LIMIT 1")
     suspend fun getCurrentProgram(playlistId: Long, streamId: Long, now: Long): EpgProgramEntity?
+
+    @Query("SELECT * FROM epg_programs WHERE playlistId = :playlistId AND streamId = :streamId AND endEpoch >= :now ORDER BY startEpoch ASC LIMIT 2")
+    suspend fun getNowAndNextProgramsOnce(playlistId: Long, streamId: Long, now: Long): List<EpgProgramEntity>
 
     @Query("SELECT * FROM epg_programs WHERE playlistId = :playlistId AND streamId = :streamId AND endEpoch < :now ORDER BY startEpoch DESC LIMIT 20")
     suspend fun getCatchupPrograms(playlistId: Long, streamId: Long, now: Long): List<EpgProgramEntity>

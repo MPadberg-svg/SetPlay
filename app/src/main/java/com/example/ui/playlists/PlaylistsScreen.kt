@@ -92,6 +92,9 @@ import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
 import com.example.ui.theme.tvFocusableControl
+import android.content.Context
+import com.example.player.core.PlayerTrackManager
+import com.example.ui.player.BufferProfile
 import com.example.ui.viewmodel.ConnectionTestState
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
@@ -115,8 +118,19 @@ fun PlaylistsScreen(
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
     val preferredVodLanguage by IptvRepository.preferredVodLanguageFlow.collectAsStateWithLifecycle()
 
+    val playerPrefs = remember(context) {
+        context.getSharedPreferences(PlayerTrackManager.PREFS_NAME, Context.MODE_PRIVATE)
+    }
+    var selectedBufferProfile by remember {
+        mutableStateOf(PlayerTrackManager.readBufferProfile(playerPrefs))
+    }
+    var backgroundLiveAudioEnabled by remember {
+        mutableStateOf(PlayerTrackManager.isBackgroundLiveAudioEnabled(playerPrefs))
+    }
+
     var showTvSyncGuideHint by remember { mutableStateOf(false) }
     var showTvLanguageDrawer by remember { mutableStateOf(false) }
+    var showTvBufferDrawer by remember { mutableStateOf(false) }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
@@ -332,6 +346,17 @@ fun PlaylistsScreen(
                     IptvRepository.setPreferredVodLanguage(context, code)
                 },
                 onOpenTvLanguageDrawer = { showTvLanguageDrawer = true },
+                selectedBufferProfile = selectedBufferProfile,
+                onSelectBufferProfile = { profile ->
+                    PlayerTrackManager.saveBufferProfile(playerPrefs, profile)
+                    selectedBufferProfile = profile
+                },
+                onOpenTvBufferDrawer = { showTvBufferDrawer = true },
+                backgroundLiveAudioEnabled = backgroundLiveAudioEnabled,
+                onToggleBackgroundLiveAudio = { enabled ->
+                    PlayerTrackManager.setBackgroundLiveAudioEnabled(playerPrefs, enabled)
+                    backgroundLiveAudioEnabled = enabled
+                },
                 onTestConnection = { url, user, pass ->
                     viewModel.testConnection(url, user, pass)
                 },
@@ -418,6 +443,24 @@ fun PlaylistsScreen(
                     )
                 }
 
+                // 3.6 Playback Settings (Live Buffer Profile + Phone-only Background Live Audio)
+                item(key = "playback_settings_card") {
+                    PlaybackSettingsCard(
+                        selectedBufferProfile = selectedBufferProfile,
+                        onSelectBufferProfile = { profile ->
+                            PlayerTrackManager.saveBufferProfile(playerPrefs, profile)
+                            selectedBufferProfile = profile
+                        },
+                        isTvEdition = isTvEdition,
+                        onOpenTvBufferDrawer = { showTvBufferDrawer = true },
+                        backgroundLiveAudioEnabled = backgroundLiveAudioEnabled,
+                        onToggleBackgroundLiveAudio = { enabled ->
+                            PlayerTrackManager.setBackgroundLiveAudioEnabled(playerPrefs, enabled)
+                            backgroundLiveAudioEnabled = enabled
+                        }
+                    )
+                }
+
                 // 4. Non-Commercial TMDB API Attribution Footer (Phone + TV)
                 item(key = "tmdb_attribution_footer") {
                     TmdbAttributionFooter(isTvEdition = isTvEdition)
@@ -438,6 +481,22 @@ fun PlaylistsScreen(
                 onSelectLanguage = { code ->
                     IptvRepository.setPreferredVodLanguage(context, code)
                     showTvLanguageDrawer = false
+                }
+            )
+        }
+
+        TvRightSideDrawer(
+            visible = showTvBufferDrawer,
+            title = "Live Buffer Profile",
+            subtitle = "Balance channel switching latency vs 4K stream stability",
+            onDismiss = { showTvBufferDrawer = false }
+        ) {
+            PlaybackBufferProfileDrawerOptions(
+                selectedProfile = selectedBufferProfile,
+                onSelectProfile = { profile ->
+                    PlayerTrackManager.saveBufferProfile(playerPrefs, profile)
+                    selectedBufferProfile = profile
+                    showTvBufferDrawer = false
                 }
             )
         }
@@ -988,7 +1047,12 @@ fun EmptyAccountOnboardingView(
     isTvEdition: Boolean = false,
     preferredVodLanguage: String = VodGroupingNormalizer.VOD_LANG_AUTO,
     onSelectPreferredVodLanguage: (String) -> Unit = {},
-    onOpenTvLanguageDrawer: () -> Unit = {}
+    onOpenTvLanguageDrawer: () -> Unit = {},
+    selectedBufferProfile: BufferProfile = BufferProfile.BALANCED,
+    onSelectBufferProfile: (BufferProfile) -> Unit = {},
+    onOpenTvBufferDrawer: () -> Unit = {},
+    backgroundLiveAudioEnabled: Boolean = false,
+    onToggleBackgroundLiveAudio: (Boolean) -> Unit = {}
 ) {
     var name by remember { mutableStateOf("") }
     var serverUrl by remember { mutableStateOf("") }
@@ -1144,6 +1208,18 @@ fun EmptyAccountOnboardingView(
                 isTvEdition = isTvEdition,
                 onSelectLanguage = onSelectPreferredVodLanguage,
                 onOpenTvDrawer = onOpenTvLanguageDrawer
+            )
+        }
+
+        item(key = "playback_settings_card") {
+            Spacer(modifier = Modifier.height(14.dp))
+            PlaybackSettingsCard(
+                selectedBufferProfile = selectedBufferProfile,
+                onSelectBufferProfile = onSelectBufferProfile,
+                isTvEdition = isTvEdition,
+                onOpenTvBufferDrawer = onOpenTvBufferDrawer,
+                backgroundLiveAudioEnabled = backgroundLiveAudioEnabled,
+                onToggleBackgroundLiveAudio = onToggleBackgroundLiveAudio
             )
         }
 
@@ -1648,4 +1724,263 @@ internal fun PreferredVodLanguageDrawerOptions(
         }
     }
 }
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PlaybackSettingsCard(
+    selectedBufferProfile: BufferProfile,
+    onSelectBufferProfile: (BufferProfile) -> Unit,
+    isTvEdition: Boolean,
+    onOpenTvBufferDrawer: (() -> Unit)? = null,
+    backgroundLiveAudioEnabled: Boolean = false,
+    onToggleBackgroundLiveAudio: (Boolean) -> Unit = {}
+) {
+    val profileOptions = remember {
+        listOf(
+            Triple(BufferProfile.FAST_ZAP, "Low Latency", "Fast Zap (1.5s)"),
+            Triple(BufferProfile.BALANCED, "Balanced", "Balanced (5s)"),
+            Triple(BufferProfile.STABLE_4K, "High Stability", "Ultra Stable 4K (15s)")
+        )
+    }
+
+    Card(
+        shape = RoundedCornerShape(14.dp),
+        colors = CardDefaults.cardColors(containerColor = CinemaSurface),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("playback_settings_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .background(NeonCyan.copy(alpha = 0.14f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.NetworkCheck,
+                            contentDescription = "Playback Settings",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Playback Settings",
+                            color = TextPrimary,
+                            fontSize = if (isTvEdition) 16.sp else 14.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "Live Buffer Profile: ${selectedBufferProfile.label}",
+                            color = TextSecondary,
+                            fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (isTvEdition && onOpenTvBufferDrawer != null) {
+                    Surface(
+                        color = NeonCyan.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .tvFocusableControl(
+                                accentColor = NeonCyan,
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = onOpenTvBufferDrawer
+                            )
+                            .testTag("playback_buffer_tv_drawer_btn")
+                    ) {
+                        Text(
+                            text = "Buffer Drawer",
+                            color = NeonCyan,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                profileOptions.forEach { (profile, shortTitle, subtitle) ->
+                    val isSelected = selectedBufferProfile == profile
+                    val chipModifier = if (isTvEdition) {
+                        Modifier.tvFocusableControl(
+                            accentColor = NeonCyan,
+                            shape = RoundedCornerShape(50),
+                            onClick = { onSelectBufferProfile(profile) }
+                        )
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onSelectBufferProfile(profile) }
+                    }
+                    Surface(
+                        color = if (isSelected) NeonCyan.copy(alpha = 0.22f) else CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            width = if (isSelected) 1.2.dp else 0.8.dp,
+                            color = if (isSelected) NeonCyan else Color.White.copy(alpha = 0.14f)
+                        ),
+                        modifier = chipModifier.testTag("playback_buffer_chip_${profile.name.lowercase(Locale.ROOT)}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Selected",
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Text(
+                                text = "$shortTitle • $subtitle",
+                                color = if (isSelected) NeonCyan else TextPrimary,
+                                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Phone-only Background Live Audio toggle (key "background_live_audio_enabled", default false per D2)
+            if (!isTvEdition) {
+                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onToggleBackgroundLiveAudio(!backgroundLiveAudioEnabled) }
+                        .padding(vertical = 4.dp)
+                        .testTag("background_live_audio_toggle"),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Background Live Audio",
+                            color = TextPrimary,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "Keep Live TV audio playing when app is in background (default Off)",
+                            color = TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Surface(
+                        color = if (backgroundLiveAudioEnabled) NeonCyan.copy(alpha = 0.22f) else CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            width = 1.dp,
+                            color = if (backgroundLiveAudioEnabled) NeonCyan else Color.White.copy(alpha = 0.18f)
+                        )
+                    ) {
+                        Text(
+                            text = if (backgroundLiveAudioEnabled) "ON" else "OFF",
+                            color = if (backgroundLiveAudioEnabled) NeonCyan else TextSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PlaybackBufferProfileDrawerOptions(
+    selectedProfile: BufferProfile,
+    onSelectProfile: (BufferProfile) -> Unit
+) {
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("tv_playback_buffer_drawer_list")
+    ) {
+        items(BufferProfile.entries, key = { it.name }) { profile ->
+            val isSelected = selectedProfile == profile
+            Surface(
+                color = if (isSelected) NeonCyan.copy(alpha = 0.20f) else CinemaSurfaceElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    width = if (isSelected) 1.3.dp else 0.8.dp,
+                    color = if (isSelected) NeonCyan else Color.White.copy(alpha = 0.12f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFocusableControl(
+                        accentColor = NeonCyan,
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = { onSelectProfile(profile) }
+                    )
+                    .testTag("tv_playback_buffer_option_${profile.name.lowercase(Locale.ROOT)}")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = profile.label,
+                            color = if (isSelected) NeonCyan else TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = profile.description,
+                            color = TextSecondary,
+                            fontSize = TV_MIN_BODY_SP.sp
+                        )
+                    }
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Selected buffer profile",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 

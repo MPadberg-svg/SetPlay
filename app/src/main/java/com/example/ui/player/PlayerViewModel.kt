@@ -28,6 +28,7 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.local.StreamVaultDatabase
+import com.example.data.model.CategoryEntity
 import com.example.data.model.EpgProgramEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
@@ -39,8 +40,22 @@ import com.example.data.remote.WyzieSubtitleService
 import com.example.data.remote.XtreamClient
 import com.example.data.repository.IptvRepository
 import com.example.data.sync.PlaybackResourceGovernor
+import com.example.data.sync.TitleIdentityEngine
+import androidx.media3.common.TrackGroup
+import com.example.player.core.AudioTrackCandidate
+import com.example.player.core.EpisodeAdvanceController
+import com.example.player.core.EpisodeResolver
+import com.example.player.core.ErrorClassifier
+import com.example.player.core.LiveSessionController
+import com.example.player.core.PlaybackEngine
+import com.example.player.core.PlaybackLoadGenerationGuard
+import com.example.player.core.PlaybackRecoveryAction
+import com.example.player.core.PlaybackService
+import com.example.player.core.PlayerTrackManager
+import com.example.player.core.StreamUrlBuilder
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
+import com.example.util.StreamMetadataParser
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,13 +87,32 @@ data class TrackItem(
     val language: String,
     val isSelected: Boolean,
     val groupIndex: Int,
-    val trackIndex: Int
+    val trackIndex: Int,
+    val mediaTrackGroup: TrackGroup? = null,
+    val isSupported: Boolean = true
 )
 
 data class PlaybackProgressState(
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val bufferedPositionMs: Long = 0L
+)
+
+enum class TvBrowserSortMode {
+    PROVIDER_ORDER,
+    ALPHABETICAL
+}
+
+data class TvBrowserState(
+    val categories: List<CategoryEntity> = emptyList(),
+    val selectedCategoryId: String? = null,
+    val channels: List<StreamEntity> = emptyList(),
+    val isLoadingChannels: Boolean = false,
+    val sortMode: TvBrowserSortMode = TvBrowserSortMode.PROVIDER_ORDER,
+    val searchQuery: String = "",
+    val focusedChannel: StreamEntity? = null,
+    val focusedChannelNowProgram: EpgProgramEntity? = null,
+    val focusedChannelNextProgram: EpgProgramEntity? = null
 )
 
 data class PlayerUiState(
@@ -134,7 +168,10 @@ data class PlayerUiState(
     val subtitleScaleFactor: Float = 1.0f,
     val showSubtitleLanguagePrompt: Boolean = false,
     val subtitlePromptRemainingSeconds: Int = 12,
+    val preferredAudioLanguageCode: String? = null,
     val lastSelectedSubtitleLanguageCode: String? = null,
+    val subtitlesEnabled: Boolean = false,
+    val unsupportedAudioNotice: String? = null,
     val pendingPreferredSubtitleLanguageCode: String? = null,
     val subtitleActivationBannerMessage: String? = null,
     // 15-Minute Halftime Explorer Timer
@@ -145,10 +182,14 @@ data class PlayerUiState(
     // 3-Stage ExoPlayer Auto-Reconnect & Quality-Tier Step-Down
     val reconnectStage: Int = 0,
     val qualityFallbackNotice: String? = null,
-    // Series 90% "Up Next" 10-Second Countdown & Auto-Play
+    // Series "Up Next" 10-Second Countdown & Auto-Play (ADR-013)
     val nextSeriesEpisodeStream: StreamEntity? = null,
     val showNextEpisodePrompt: Boolean = false,
-    val nextEpisodeCountdownSec: Int = 10
+    val nextEpisodeCountdownSec: Int = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC,
+    val isSeriesComplete: Boolean = false,
+    // Movie completion & Live TV debounced zap preview (ADR-014, ADR-017)
+    val isMovieComplete: Boolean = false,
+    val zapPreviewLabel: String? = null
 )
 
 @OptIn(UnstableApi::class)
@@ -157,6 +198,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     val repository = IptvRepository.getInstance(application)
     private val wyzieSubtitleService = WyzieSubtitleService(IptvRepository.playbackOkHttpClient)
     private val subtitlePrefs = application.getSharedPreferences(SUBTITLE_PREFS_NAME, Context.MODE_PRIVATE)
+    private val playerPrefs = application.getSharedPreferences(PLAYER_PREFS_NAME, Context.MODE_PRIVATE)
 
     private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var activePlaylistCache: PlaylistEntity? = null
@@ -170,66 +212,45 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var liveAutoReconnectJob: Job? = null
     private var qualityFallbackNoticeFadeJob: Job? = null
     private var nextEpisodeCountdownJob: Job? = null
+    private var metadataLoadJob: Job? = null
+    private var nextEpisodeResolveJob: Job? = null
     private var halftimeTimerJob: Job? = null
     private var hasAutoRetriedCurrentLiveStream: Boolean = false
+    private var hasMarkedCurrentMovieCompleted: Boolean = false
     private val triedFallbackStreamIds = mutableSetOf<Long>()
     private var seriesEpisodeQueue: List<StreamEntity> = emptyList()
-    private var dismissedUpNextForStreamId: Long? = null
+    private val loadGenerationGuard = PlaybackLoadGenerationGuard()
+    internal val episodeAdvanceController = EpisodeAdvanceController()
+    internal val liveSessionController = LiveSessionController()
+    private var isOverlayDrawerOpen: Boolean = false
+
+    fun setOverlayDrawerOpen(isOpen: Boolean) {
+        isOverlayDrawerOpen = isOpen
+    }
+
+    internal fun currentActiveLoadId(): Long = loadGenerationGuard.currentLoadId()
+
+    fun isBackgroundLiveAudioEnabled(): Boolean {
+        return playerPrefs.getBoolean(KEY_BACKGROUND_LIVE_AUDIO_ENABLED, false)
+    }
+
+    fun setBackgroundLiveAudioEnabled(enabled: Boolean) {
+        playerPrefs.edit().putBoolean(KEY_BACKGROUND_LIVE_AUDIO_ENABLED, enabled).apply()
+    }
+
+    fun isBackgroundLiveAudioPermitted(): Boolean {
+        val state = _uiState.value
+        return isBackgroundLiveAudioEnabled() &&
+            state.currentStream != null &&
+            state.isLive &&
+            state.isPlaying
+    }
 
     val player: ExoPlayer by lazy {
-        val okHttpDataSourceFactory = OkHttpDataSource.Factory(IptvRepository.playbackOkHttpClient)
-            .setUserAgent("SetPlay-IPTV/3.0")
-
-        val dataSourceFactory = DefaultDataSource.Factory(application, okHttpDataSourceFactory)
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-
-        val renderersFactory = DefaultRenderersFactory(application)
-            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
-            .setEnableDecoderFallback(true)
-
-        val activityManager = application.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val isTvOrLowRam = EditionResolver.resolveEdition(application) == SetPlayEdition.TV ||
-            activityManager?.isLowRamDevice == true
-
-        val loadControl = if (isTvOrLowRam) {
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 10_000,
-                    /* maxBufferMs = */ 25_000,
-                    /* bufferForPlaybackMs = */ 1_500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 3_000
-                )
-                .setTargetBufferBytes(24 * 1024 * 1024)
-                .setPrioritizeTimeOverSizeThresholds(false)
-                .build()
-        } else {
-            DefaultLoadControl.Builder()
-                .setBufferDurationsMs(
-                    /* minBufferMs = */ 15_000,
-                    /* maxBufferMs = */ 45_000,
-                    /* bufferForPlaybackMs = */ 1_500,
-                    /* bufferForPlaybackAfterRebufferMs = */ 3_000
-                )
-                .setPrioritizeTimeOverSizeThresholds(true)
-                .build()
+        PlaybackEngine.getOrCreatePlayer(getApplication()).apply {
+            removeListener(playerListener)
+            addListener(playerListener)
         }
-
-        val audioAttributes = AudioAttributes.Builder()
-            .setUsage(C.USAGE_MEDIA)
-            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-            .build()
-
-        ExoPlayer.Builder(application, renderersFactory)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .setLoadControl(loadControl)
-            .setAudioAttributes(audioAttributes, true)
-            .setHandleAudioBecomingNoisy(true)
-            .setSeekBackIncrementMs(10000)
-            .setSeekForwardIncrementMs(10000)
-            .build().apply {
-                playWhenReady = true
-                addListener(playerListener)
-            }
     }
 
     fun pausePlayback() {
@@ -237,12 +258,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (state.currentStream != null && state.isPlaying) {
             player.pause()
         }
+        stopProgressTracking()
         flushCurrentPlaybackProgressToStorage(state)
+    }
+
+    private fun resolveSeriesTitleKey(stream: StreamEntity): String {
+        if (stream.canonicalGroupKey.isNotBlank()) return stream.canonicalGroupKey
+        val showBaseName = stream.name
+            .substringBefore(" • S")
+            .substringBefore(" - S")
+            .trim()
+            .ifBlank { stream.name }
+        return TitleIdentityEngine.computeCanonicalTitleKey(
+            streamType = "series",
+            rawName = showBaseName,
+            tmdbId = stream.tmdbId,
+            releaseYear = stream.releaseYear,
+            streamId = stream.id
+        )
     }
 
     private fun flushCurrentPlaybackProgressToStorage(state: PlayerUiState = _uiState.value) {
         val stream = state.currentStream ?: return
-        if (state.isLive) return
+        if (state.isLive || hasMarkedCurrentMovieCompleted) return
         val pos = _playbackProgress.value.currentPositionMs
             .takeIf { it > 0L }
             ?: state.currentPositionMs
@@ -250,10 +288,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             .takeIf { it > 0L }
             ?: state.durationMs
         if (pos <= 0L) return
-        if (stream.streamType.equals("series", ignoreCase = true)) {
+        val isSeries = stream.streamType.equals("series", ignoreCase = true)
+        if (isSeries) {
             repository.saveEpisodePositionMs(stream.playlistId, stream.streamId, pos, dur)
         }
         viewModelScope.launch {
+            if (isSeries) {
+                val parsed = EpisodeResolver.parseEpisode(stream)
+                if (parsed.seasonNumber > 0 && parsed.episodeNumber > 0) {
+                    repository.saveEpisodeResume(
+                        playlistId = stream.playlistId,
+                        showTitleKey = resolveSeriesTitleKey(stream),
+                        seasonNumber = parsed.seasonNumber,
+                        episodeNumber = parsed.episodeNumber,
+                        episodeId = stream.streamId,
+                        positionMs = pos,
+                        durationMs = dur
+                    )
+                }
+            }
             repository.savePlaybackProgressTick(
                 playlistId = stream.playlistId,
                 streamId = stream.streamId,
@@ -267,6 +320,44 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun markCurrentMovieCompleted(stream: StreamEntity, durationMs: Long) {
+        if (hasMarkedCurrentMovieCompleted) return
+        hasMarkedCurrentMovieCompleted = true
+        _uiState.value = _uiState.value.copy(isMovieComplete = true)
+        val safeDur = durationMs.coerceAtLeast(0L)
+        viewModelScope.launch {
+            repository.savePlaybackProgressTick(
+                playlistId = stream.playlistId,
+                streamId = stream.streamId,
+                streamType = stream.streamType,
+                positionMs = 0L,
+                durationMs = safeDur
+            )
+            if (stream.id > 0L) {
+                repository.updatePlaybackPosition(stream.id, 0L)
+                repository.updateWatchHistory(stream.id)
+            }
+        }
+    }
+
+    fun replayCurrentMovie() {
+        val stream = _uiState.value.currentStream ?: return
+        if (_uiState.value.isLive) return
+        hasMarkedCurrentMovieCompleted = false
+        _playbackProgress.value = _playbackProgress.value.copy(currentPositionMs = 0L)
+        _uiState.value = _uiState.value.copy(
+            isMovieComplete = false,
+            currentPositionMs = 0L,
+            error = null
+        )
+        runCatching {
+            player.seekTo(0L)
+            player.prepare()
+            player.play()
+        }
+        startProgressTracking()
+    }
+
     private val _uiState = MutableStateFlow(PlayerUiState())
     val uiState: StateFlow<PlayerUiState> = _uiState.asStateFlow()
 
@@ -276,15 +367,32 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private val _zapperChannelList = MutableStateFlow<List<StreamEntity>>(emptyList())
     val zapperChannelList: StateFlow<List<StreamEntity>> = _zapperChannelList.asStateFlow()
 
+    private val _tvBrowserState = MutableStateFlow(TvBrowserState())
+    val tvBrowserState: StateFlow<TvBrowserState> = _tvBrowserState.asStateFlow()
+
+    private val _seriesEpisodes = MutableStateFlow<List<StreamEntity>>(emptyList())
+    val seriesEpisodes: StateFlow<List<StreamEntity>> = _seriesEpisodes.asStateFlow()
+
+    private val _numericChannelBuffer = MutableStateFlow("")
+    val numericChannelBuffer: StateFlow<String> = _numericChannelBuffer.asStateFlow()
+
     private var progressTrackingJob: Job? = null
     private var controlsFadeJob: Job? = null
     private var gestureFadeJob: Job? = null
     private var sleepTimerJob: Job? = null
+    private var tvBrowserCategoryLoadJob: Job? = null
+    private var tvBrowserEpgJob: Job? = null
+    private var numericChannelJumpJob: Job? = null
 
     private val playerListener = object : Player.Listener {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             PlaybackResourceGovernor.setPlaybackActive(isPlaying)
             _uiState.value = _uiState.value.copy(isPlaying = isPlaying)
+            if (isPlaying) {
+                startProgressTracking()
+            } else {
+                stopProgressTracking()
+            }
         }
 
         override fun onAudioSessionIdChanged(audioSessionId: Int) {
@@ -311,11 +419,27 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     if (player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
                         setupAudioBoostEnhancer(player.audioSessionId)
                     }
+                    if (player.isPlaying) {
+                        startProgressTracking()
+                    }
                 }
                 Player.STATE_ENDED -> {
+                    stopProgressTracking()
                     _uiState.value = _uiState.value.copy(isPlaying = false, isBuffering = false)
+                    val endedState = _uiState.value
+                    val endedStream = endedState.currentStream
+                    val pos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
+                        ?: endedState.currentPositionMs
+                    val dur = _playbackProgress.value.durationMs.takeIf { it > 0L }
+                        ?: endedState.durationMs
+                    if (endedStream != null && endedStream.streamType.equals("series", ignoreCase = true)) {
+                        evaluateSeriesUpNextTrigger(positionMs = pos, durationMs = dur, playbackEnded = true)
+                    } else if (endedStream != null && !endedState.isLive) {
+                        markCurrentMovieCompleted(endedStream, dur)
+                    }
                 }
                 Player.STATE_IDLE -> {
+                    stopProgressTracking()
                     _uiState.value = _uiState.value.copy(isBuffering = false)
                 }
             }
@@ -343,7 +467,11 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         override fun onPlayerError(error: PlaybackException) {
-            handlePlayerErrorRecovery(error.localizedMessage ?: "Tap Retry to reconnect")
+            handlePlayerErrorRecovery(
+                errorReason = error.localizedMessage ?: "Tap Retry to reconnect",
+                skipDelaysForTesting = false,
+                playbackException = error
+            )
         }
     }
 
@@ -353,61 +481,255 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         catchupStartEpoch: Long? = null,
         catchupDurationMin: Int? = null
     ): Pair<MediaItem, Boolean> {
-        val streamUrl = if (catchupStartEpoch != null && catchupDurationMin != null) {
-            XtreamClient.buildCatchupUrl(
-                serverUrl = playlist.serverUrl,
-                username = playlist.username,
-                password = playlist.password,
-                streamId = stream.streamId,
-                startEpochSeconds = catchupStartEpoch,
-                durationMinutes = catchupDurationMin
-            )
-        } else {
-            XtreamClient.buildStreamUrl(
-                serverUrl = playlist.serverUrl,
-                username = playlist.username,
-                password = playlist.password,
-                streamType = stream.streamType,
-                streamId = stream.streamId,
-                containerExtension = stream.containerExtension
-            )
-        }
-        val isLiveStream = stream.streamType.equals("live", ignoreCase = true) && catchupStartEpoch == null
-        val mediaItemBuilder = MediaItem.Builder()
-            .setUri(Uri.parse(streamUrl))
-            .setMediaId("${stream.id}_${stream.streamId}")
+        val built = StreamUrlBuilder.buildMediaItem(
+            stream = stream,
+            playlist = playlist,
+            bufferProfile = _uiState.value.bufferProfile,
+            catchupStartEpoch = catchupStartEpoch,
+            catchupDurationMin = catchupDurationMin
+        )
+        return built.mediaItem to built.isLive
+    }
 
-        if (isLiveStream) {
-            val targetOffsetMs = when (_uiState.value.bufferProfile) {
-                BufferProfile.FAST_ZAP -> 1_500L
-                BufferProfile.BALANCED -> 5_000L
-                BufferProfile.STABLE_4K -> 15_000L
-            }
-            mediaItemBuilder.setLiveConfiguration(
-                MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(targetOffsetMs)
-                    .setMinPlaybackSpeed(0.97f)
-                    .setMaxPlaybackSpeed(1.03f)
-                    .build()
-            )
+    private fun trySwitchToAlternateQualityFeed(
+        state: PlayerUiState,
+        current: StreamEntity?,
+        playlist: PlaylistEntity?
+    ): Boolean {
+        val feeds = state.alternateQualityFeeds
+        if (current == null || feeds.size <= 1) return false
+        triedFallbackStreamIds.add(current.streamId)
+        val currentIdx = feeds.indexOfFirst { it.streamId == current.streamId }
+        val afterCurrent = if (currentIdx >= 0 && currentIdx + 1 < feeds.size) {
+            feeds.subList(currentIdx + 1, feeds.size).firstOrNull { it.streamId !in triedFallbackStreamIds }
+        } else {
+            null
         }
-        return mediaItemBuilder.build() to isLiveStream
+        val fallbackFeed = afterCurrent ?: feeds.firstOrNull {
+            it.streamId != current.streamId && it.streamId !in triedFallbackStreamIds
+        } ?: return false
+
+        triedFallbackStreamIds.add(fallbackFeed.streamId)
+        val badge = StreamMetadataParser.extractCompactQualityBadge(fallbackFeed.name)
+            ?: "Backup Feed"
+        val notice = "⚡ Quality adjusted to $badge for stream stability"
+        val applyQualityFallback: (PlaylistEntity) -> Unit = { resolvedPlaylist ->
+            val (fallbackMediaItem, isLiveFallback) = buildMediaItemForStream(fallbackFeed, resolvedPlaylist)
+            _uiState.value = _uiState.value.copy(
+                currentStream = fallbackFeed,
+                previousStream = current,
+                reconnectStage = 3,
+                isBuffering = true,
+                error = null,
+                qualityFallbackNotice = notice
+            )
+            runCatching {
+                player.setMediaItem(fallbackMediaItem)
+                player.prepare()
+                val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
+                    ?: state.currentPositionMs
+                if (!isLiveFallback && resumePos > 5_000L) {
+                    player.seekTo(resumePos)
+                }
+                player.play()
+            }
+            qualityFallbackNoticeFadeJob?.cancel()
+            qualityFallbackNoticeFadeJob = viewModelScope.launch {
+                delay(5000L)
+                if (_uiState.value.qualityFallbackNotice == notice) {
+                    _uiState.value = _uiState.value.copy(qualityFallbackNotice = null)
+                }
+            }
+        }
+
+        if (playlist != null) {
+            applyQualityFallback(playlist)
+        } else {
+            val expectedLoadId = loadGenerationGuard.currentLoadId()
+            viewModelScope.launch {
+                val resolvedPlaylist = runCatching {
+                    database.playlistDao().getPlaylistById(fallbackFeed.playlistId)
+                        ?: database.playlistDao().getActivePlaylistOnce()
+                }.getOrNull()
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                if (resolvedPlaylist != null) {
+                    activePlaylistCache = resolvedPlaylist
+                    applyQualityFallback(resolvedPlaylist)
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        isBuffering = false,
+                        error = "Stream quality switch failed: active playlist unavailable."
+                    )
+                }
+            }
+        }
+        return true
+    }
+
+    private fun scheduleMediaSessionRebuild(
+        state: PlayerUiState,
+        current: StreamEntity?,
+        playlist: PlaylistEntity?,
+        nextStage: Int,
+        delayMs: Long,
+        skipDelaysForTesting: Boolean
+    ) {
+        _uiState.value = state.copy(
+            reconnectStage = nextStage,
+            isBuffering = true,
+            error = null
+        )
+        liveAutoReconnectJob?.cancel()
+        val rebuildBlock: () -> Unit = {
+            runCatching {
+                if (current != null && playlist != null) {
+                    val (freshMediaItem, isLiveStream) = buildMediaItemForStream(current, playlist)
+                    player.setMediaItem(freshMediaItem)
+                    player.prepare()
+                    val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
+                        ?: state.currentPositionMs
+                    if (!isLiveStream && resumePos > 5_000L) {
+                        player.seekTo(resumePos)
+                    }
+                    player.play()
+                } else {
+                    player.prepare()
+                    player.play()
+                }
+            }
+        }
+        if (skipDelaysForTesting) {
+            rebuildBlock()
+        } else {
+            liveAutoReconnectJob = viewModelScope.launch {
+                delay(delayMs)
+                rebuildBlock()
+            }
+        }
     }
 
     /**
-     * 3-Stage Auto-Recovery State Machine for ExoPlayer `PlaybackException`:
-     * - Stage 1 (800ms Immediate Re-Arm): `reconnectStage = 1`, wait 800ms, `player.prepare(); player.play()`.
-     * - Stage 2 (1800ms Fresh Session & Header Rebuild): `reconnectStage = 2`, wait 1800ms, rebuild `MediaItem` from `currentStream` and `activePlaylist`, `player.setMediaItem(mediaItem); player.prepare(); player.play()`.
-     * - Stage 3 (Automatic Quality-Tier Step-Down: `4K UHD` -> `1080p FHD` -> `HD` -> `SD`): switch seamlessly to the next lower-tier feed in `alternateQualityFeeds` without closing `PlayerScreen`, setting `qualityFallbackNotice`.
-     * - Only surfaces a user-facing `error` banner if all 3 stages (and available alternate feeds) fail.
+     * Structured ErrorClassifier & 3-Stage Auto-Recovery State Machine (ADR-014):
+     * - When [playbackException] is supplied, classifies HTTP 401/403 (0 retries), HTTP 404/410
+     *   (alternate feed step-down), `BehindLiveWindow` (auto live-edge re-sync), decoder fallback,
+     *   and bounded transient backoff (`1s / 2s / 4s`, max 3).
+     * - When [playbackException] is null (legacy test path), executes Stage 1 (800ms re-arm) ->
+     *   Stage 2 (1800ms session rebuild) -> Stage 3 (quality-tier step-down).
      */
     internal fun handlePlayerErrorRecovery(
         errorReason: String = "Tap Retry to reconnect",
-        skipDelaysForTesting: Boolean = false
+        skipDelaysForTesting: Boolean = false,
+        playbackException: PlaybackException? = null
     ) {
         val state = _uiState.value
         val current = state.currentStream
         val playlist = activePlaylistCache
+
+        if (playbackException != null) {
+            when (val action = ErrorClassifier.classify(playbackException, attemptIndex = state.reconnectStage)) {
+                is PlaybackRecoveryAction.AccountOrLinkExpired -> {
+                    liveAutoReconnectJob?.cancel()
+                    _uiState.value = state.copy(
+                        isBuffering = false,
+                        error = action.userMessage
+                    )
+                    return
+                }
+                is PlaybackRecoveryAction.StreamUnavailable -> {
+                    liveAutoReconnectJob?.cancel()
+                    if (!trySwitchToAlternateQualityFeed(state, current, playlist)) {
+                        _uiState.value = state.copy(
+                            isBuffering = false,
+                            error = action.userMessage
+                        )
+                    }
+                    return
+                }
+                is PlaybackRecoveryAction.BehindLiveWindow -> {
+                    liveAutoReconnectJob?.cancel()
+                    _uiState.value = state.copy(
+                        isBuffering = true,
+                        error = null
+                    )
+                    runCatching {
+                        player.seekToDefaultPosition()
+                        player.prepare()
+                        player.play()
+                    }
+                    return
+                }
+                is PlaybackRecoveryAction.DecoderFallback -> {
+                    liveAutoReconnectJob?.cancel()
+                    if (!trySwitchToAlternateQualityFeed(state, current, playlist)) {
+                        _uiState.value = state.copy(
+                            isBuffering = false,
+                            error = action.userMessage
+                        )
+                    }
+                    return
+                }
+                is PlaybackRecoveryAction.TransientNetwork -> {
+                    when (action.attemptIndex) {
+                        0 -> {
+                            hasAutoRetriedCurrentLiveStream = true
+                            _uiState.value = state.copy(
+                                reconnectStage = 1,
+                                isBuffering = true,
+                                error = null
+                            )
+                            liveAutoReconnectJob?.cancel()
+                            if (skipDelaysForTesting) {
+                                runCatching {
+                                    player.prepare()
+                                    player.play()
+                                }
+                            } else {
+                                liveAutoReconnectJob = viewModelScope.launch {
+                                    delay(action.retryDelayMs)
+                                    runCatching {
+                                        player.prepare()
+                                        player.play()
+                                    }
+                                }
+                            }
+                        }
+                        1 -> {
+                            scheduleMediaSessionRebuild(
+                                state = state,
+                                current = current,
+                                playlist = playlist,
+                                nextStage = 2,
+                                delayMs = action.retryDelayMs,
+                                skipDelaysForTesting = skipDelaysForTesting
+                            )
+                        }
+                        else -> {
+                            if (!trySwitchToAlternateQualityFeed(state, current, playlist)) {
+                                scheduleMediaSessionRebuild(
+                                    state = state,
+                                    current = current,
+                                    playlist = playlist,
+                                    nextStage = action.attemptIndex + 1,
+                                    delayMs = action.retryDelayMs,
+                                    skipDelaysForTesting = skipDelaysForTesting
+                                )
+                            }
+                        }
+                    }
+                    return
+                }
+                is PlaybackRecoveryAction.FatalError -> {
+                    liveAutoReconnectJob?.cancel()
+                    if (!trySwitchToAlternateQualityFeed(state, current, playlist)) {
+                        _uiState.value = state.copy(
+                            isBuffering = false,
+                            error = action.userMessage
+                        )
+                    }
+                    return
+                }
+            }
+        }
 
         when (state.reconnectStage) {
             0 -> {
@@ -436,97 +758,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
             1 -> {
                 // Stage 2: 1800ms Fresh Session & Header Rebuild
-                _uiState.value = state.copy(
-                    reconnectStage = 2,
-                    isBuffering = true,
-                    error = null
+                scheduleMediaSessionRebuild(
+                    state = state,
+                    current = current,
+                    playlist = playlist,
+                    nextStage = 2,
+                    delayMs = 1800L,
+                    skipDelaysForTesting = skipDelaysForTesting
                 )
-                liveAutoReconnectJob?.cancel()
-                val rebuildBlock: () -> Unit = {
-                    runCatching {
-                        if (current != null && playlist != null) {
-                            val (freshMediaItem, isLiveStream) = buildMediaItemForStream(current, playlist)
-                            player.setMediaItem(freshMediaItem)
-                            player.prepare()
-                            val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
-                                ?: state.currentPositionMs
-                            if (!isLiveStream && resumePos > 5_000L) {
-                                player.seekTo(resumePos)
-                            }
-                            player.play()
-                        } else {
-                            player.prepare()
-                            player.play()
-                        }
-                    }
-                }
-                if (skipDelaysForTesting) {
-                    rebuildBlock()
-                } else {
-                    liveAutoReconnectJob = viewModelScope.launch {
-                        delay(1800L)
-                        rebuildBlock()
-                    }
-                }
             }
             else -> {
                 // Stage 3: Automatic Quality-Tier Step-Down (4K UHD -> 1080p FHD -> HD -> SD)
-                val feeds = state.alternateQualityFeeds
-                if (current != null && feeds.size > 1) {
-                    triedFallbackStreamIds.add(current.streamId)
-                    val currentIdx = feeds.indexOfFirst { it.streamId == current.streamId }
-                    val afterCurrent = if (currentIdx >= 0 && currentIdx + 1 < feeds.size) {
-                        feeds.subList(currentIdx + 1, feeds.size).firstOrNull { it.streamId !in triedFallbackStreamIds }
-                    } else {
-                        null
-                    }
-                    val fallbackFeed = afterCurrent ?: feeds.firstOrNull {
-                        it.streamId != current.streamId && it.streamId !in triedFallbackStreamIds
-                    }
-
-                    if (fallbackFeed != null) {
-                        triedFallbackStreamIds.add(fallbackFeed.streamId)
-                        val badge = com.example.util.StreamMetadataParser.extractCompactQualityBadge(fallbackFeed.name)
-                            ?: "Backup Feed"
-                        val notice = "⚡ Quality adjusted to $badge for stream stability"
-                        val resolvedPlaylist = playlist ?: PlaylistEntity(
-                            id = fallbackFeed.playlistId,
-                            name = "Active Vault",
-                            serverUrl = "http://localhost",
-                            username = "user",
-                            password = "pass",
-                            isActive = true
-                        )
-                        val (fallbackMediaItem, isLiveFallback) = buildMediaItemForStream(fallbackFeed, resolvedPlaylist)
-                        _uiState.value = state.copy(
-                            currentStream = fallbackFeed,
-                            previousStream = current,
-                            reconnectStage = 3,
-                            isBuffering = true,
-                            error = null,
-                            qualityFallbackNotice = notice
-                        )
-                        runCatching {
-                            player.setMediaItem(fallbackMediaItem)
-                            player.prepare()
-                            val resumePos = _playbackProgress.value.currentPositionMs.takeIf { it > 0L }
-                                ?: state.currentPositionMs
-                            if (!isLiveFallback && resumePos > 5_000L) {
-                                player.seekTo(resumePos)
-                            }
-                            player.play()
-                        }
-                        qualityFallbackNoticeFadeJob?.cancel()
-                        qualityFallbackNoticeFadeJob = viewModelScope.launch {
-                            delay(5000L)
-                            if (_uiState.value.qualityFallbackNotice == notice) {
-                                _uiState.value = _uiState.value.copy(qualityFallbackNotice = null)
-                            }
-                        }
-                        return
-                    }
+                if (trySwitchToAlternateQualityFeed(state, current, playlist)) {
+                    return
                 }
-
                 // All 3 stages (and all available alternate feeds) failed — surface user-facing error banner
                 _uiState.value = state.copy(
                     isBuffering = false,
@@ -537,20 +782,29 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     init {
-        val savedSubLang = subtitlePrefs.getString(KEY_LAST_SUBTITLE_LANG, null)
-            ?.trim()
-            ?.takeIf { it.isNotEmpty() }
-        if (savedSubLang != null) {
-            _uiState.value = _uiState.value.copy(lastSelectedSubtitleLanguageCode = savedSubLang)
-        }
+        val persistedPrefs = PlayerTrackManager.readTrackPreferences(playerPrefs, subtitlePrefs)
+        val persistedBuffer = PlayerTrackManager.readBufferProfile(playerPrefs)
+        _uiState.value = _uiState.value.copy(
+            preferredAudioLanguageCode = persistedPrefs.preferredAudioLanguage,
+            lastSelectedSubtitleLanguageCode = persistedPrefs.preferredSubtitleLanguage,
+            subtitlesEnabled = persistedPrefs.subtitlesEnabled,
+            bufferProfile = persistedBuffer
+        )
         syncInitialSystemVolume()
-        startProgressTracking()
     }
 
-    private fun saveLastSelectedSubtitleLanguage(languageCode: String?) {
-        val normalized = languageCode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
-        subtitlePrefs.edit().putString(KEY_LAST_SUBTITLE_LANG, normalized).apply()
-        _uiState.value = _uiState.value.copy(lastSelectedSubtitleLanguageCode = normalized)
+    private fun saveLastSelectedSubtitleLanguage(languageCode: String?, enabled: Boolean = true) {
+        val normalized = languageCode?.trim()?.lowercase()?.takeIf { it.isNotEmpty() }
+        val updated = PlayerTrackManager.savePreferredSubtitlePreference(
+            playerPrefs = playerPrefs,
+            legacySubtitlePrefs = subtitlePrefs,
+            languageCode = normalized,
+            enabled = enabled
+        )
+        _uiState.value = _uiState.value.copy(
+            lastSelectedSubtitleLanguageCode = normalized ?: updated.preferredSubtitleLanguage,
+            subtitlesEnabled = updated.subtitlesEnabled
+        )
     }
 
     private fun syncInitialSystemVolume() {
@@ -587,32 +841,31 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         catchupDurationMin: Int? = null
     ) {
         flushCurrentPlaybackProgressToStorage(_uiState.value)
+        liveSessionController.cancelPendingZap()
+        val expectedLoadId = loadGenerationGuard.beginNextLoad()
+        metadataLoadJob?.cancel()
+        nextEpisodeResolveJob?.cancel()
         activePlaylistCache = playlist
         hasAutoRetriedCurrentLiveStream = false
+        hasMarkedCurrentMovieCompleted = false
         liveAutoReconnectJob?.cancel()
         val previous = _uiState.value.currentStream?.takeIf { it.id != stream.id } ?: _uiState.value.previousStream
 
-        val streamUrl = if (catchupStartEpoch != null && catchupDurationMin != null) {
-            XtreamClient.buildCatchupUrl(
-                serverUrl = playlist.serverUrl,
-                username = playlist.username,
-                password = playlist.password,
-                streamId = stream.streamId,
-                startEpochSeconds = catchupStartEpoch,
-                durationMinutes = catchupDurationMin
-            )
+        val persistedTrackPrefs = PlayerTrackManager.readTrackPreferences(playerPrefs, subtitlePrefs)
+        val persistedBufferProfile = PlayerTrackManager.readBufferProfile(playerPrefs)
+        val effectiveBufferProfile = if (_uiState.value.bufferProfile != BufferProfile.BALANCED) {
+            _uiState.value.bufferProfile
         } else {
-            XtreamClient.buildStreamUrl(
-                serverUrl = playlist.serverUrl,
-                username = playlist.username,
-                password = playlist.password,
-                streamType = stream.streamType,
-                streamId = stream.streamId,
-                containerExtension = stream.containerExtension
-            )
+            persistedBufferProfile
         }
-
-        val isLiveStream = stream.streamType.equals("live", ignoreCase = true) && catchupStartEpoch == null
+        val builtMedia = StreamUrlBuilder.buildMediaItem(
+            stream = stream,
+            playlist = playlist,
+            bufferProfile = effectiveBufferProfile,
+            catchupStartEpoch = catchupStartEpoch,
+            catchupDurationMin = catchupDurationMin
+        )
+        val isLiveStream = builtMedia.isLive
         val isSeriesStream = stream.streamType.equals("series", ignoreCase = true)
 
         // Resolve per-episode resume timestamp for Series using stream.streamId (episodeId),
@@ -642,24 +895,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         if (isLiveStream && _uiState.value.playbackSpeed != 1.0f) {
             player.playbackParameters = PlaybackParameters(1.0f)
         }
-
-        val mediaItemBuilder = MediaItem.Builder()
-            .setUri(Uri.parse(streamUrl))
-            .setMediaId("${stream.id}_${stream.streamId}")
-
         if (isLiveStream) {
-            val targetOffsetMs = when (_uiState.value.bufferProfile) {
-                BufferProfile.FAST_ZAP -> 1_500L
-                BufferProfile.BALANCED -> 5_000L
-                BufferProfile.STABLE_4K -> 15_000L
-            }
-            mediaItemBuilder.setLiveConfiguration(
-                MediaItem.LiveConfiguration.Builder()
-                    .setTargetOffsetMs(targetOffsetMs)
-                    .setMinPlaybackSpeed(0.97f)
-                    .setMaxPlaybackSpeed(1.03f)
-                    .build()
-            )
+            liveSessionController.onChannelPlaying(effectiveStream)
         }
 
         val isReturningToHalftimeStream = _uiState.value.halftimeSavedStream?.streamId == stream.streamId
@@ -668,9 +905,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         qualityFallbackNoticeFadeJob?.cancel()
         nextEpisodeCountdownJob?.cancel()
         triedFallbackStreamIds.clear()
-        if (dismissedUpNextForStreamId != stream.streamId) {
-            dismissedUpNextForStreamId = null
+        val resolvedNextInMemory = if (isSeriesStream) {
+            EpisodeResolver.resolveNextEpisode(effectiveStream, seriesEpisodeQueue)
+        } else {
+            null
         }
+        episodeAdvanceController.onEpisodeStarted(
+            episodeId = effectiveStream.streamId,
+            nextEpisodeId = resolvedNextInMemory?.streamId
+        )
         val initialPosMs = if (!isLiveStream && resolvedResumePositionMs > 5000L) resolvedResumePositionMs else 0L
         _playbackProgress.value = PlaybackProgressState(
             currentPositionMs = initialPosMs,
@@ -681,6 +924,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             currentStream = effectiveStream,
             previousStream = previous,
             isLive = isLiveStream,
+            bufferProfile = effectiveBufferProfile,
             alternateQualityFeeds = if (isLiveStream) listOf(effectiveStream) else emptyList(),
             currentPositionMs = initialPosMs,
             durationMs = resolvedDurationMs,
@@ -688,9 +932,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             error = null,
             reconnectStage = 0,
             qualityFallbackNotice = null,
-            nextSeriesEpisodeStream = if (isSeriesStream) findNextEpisodeInMemoryQueue(effectiveStream) else null,
+            unsupportedAudioNotice = null,
+            nextSeriesEpisodeStream = resolvedNextInMemory,
             showNextEpisodePrompt = false,
-            nextEpisodeCountdownSec = 10,
+            nextEpisodeCountdownSec = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC,
+            isSeriesComplete = false,
+            isMovieComplete = false,
+            zapPreviewLabel = null,
             isBuffering = true,
             resolutionLabel = "",
             videoCodecLabel = "",
@@ -712,8 +960,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             subtitleSyncOffsetMs = 0L,
             showSubtitleLanguagePrompt = !isLiveStream,
             subtitlePromptRemainingSeconds = SUBTITLE_PROMPT_AUTO_HIDE_SECONDS,
+            preferredAudioLanguageCode = persistedTrackPrefs.preferredAudioLanguage,
             lastSelectedSubtitleLanguageCode = _uiState.value.lastSelectedSubtitleLanguageCode
-                ?: subtitlePrefs.getString(KEY_LAST_SUBTITLE_LANG, null)?.trim()?.takeIf { it.isNotEmpty() },
+                ?: persistedTrackPrefs.preferredSubtitleLanguage,
+            subtitlesEnabled = persistedTrackPrefs.subtitlesEnabled,
             pendingPreferredSubtitleLanguageCode = null,
             subtitleActivationBannerMessage = null,
             showHalftimeReturnPrompt = if (isReturningToHalftimeStream) false else _uiState.value.showHalftimeReturnPrompt
@@ -722,18 +972,24 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _zapperChannelList.value = listOf(effectiveStream)
         } else {
             _zapperChannelList.value = emptyList()
-            startSubtitleLanguagePromptCountdown()
-            if (isSeriesStream) {
-                viewModelScope.launch {
+            if (isSeriesStream && resolvedNextInMemory == null) {
+                nextEpisodeResolveJob = viewModelScope.launch {
                     val resolvedNext = resolveNextEpisodeForCurrentStream(effectiveStream)
+                    if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                     if (resolvedNext != null && _uiState.value.currentStream?.streamId == effectiveStream.streamId) {
+                        episodeAdvanceController.armNextEpisode(effectiveStream.streamId, resolvedNext.streamId)
                         _uiState.value = _uiState.value.copy(nextSeriesEpisodeStream = resolvedNext)
                     }
                 }
             }
         }
 
-        player.setMediaItem(mediaItemBuilder.build())
+        PlaybackService.startForPlayback(getApplication())
+        player.trackSelectionParameters = PlayerTrackManager.applyTrackPreferencesToParameters(
+            baseParameters = player.trackSelectionParameters,
+            prefs = persistedTrackPrefs
+        )
+        player.setMediaItem(builtMedia.mediaItem)
         player.prepare()
         if (!isLiveStream && resolvedResumePositionMs > 5000L) {
             player.seekTo(resolvedResumePositionMs)
@@ -741,12 +997,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         player.play()
 
         // Update watch history, sibling channels & alternate quality feeds for fast zapping, or Wyzie VOD subtitles (no EPG network overhead)
-        viewModelScope.launch {
+        metadataLoadJob = viewModelScope.launch {
             if (stream.id > 0L) {
                 repository.updateWatchHistory(stream.id)
             }
+            if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
             if (stream.streamType.equals("live", ignoreCase = true)) {
                 val categorySiblings = repository.getSiblingLiveChannels(playlist.id, stream.categoryId)
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                 val fallbackAllLive = if (categorySiblings.size <= 1) {
                     runCatching {
                         repository.queryStreamsFast(playlist.id, "live", null, "").firstOrNull().orEmpty()
@@ -754,6 +1012,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     emptyList()
                 }
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                 val combinedSiblings = (categorySiblings + fallbackAllLive + listOf(effectiveStream))
                     .distinctBy { it.streamId }
                     .take(180)
@@ -762,6 +1021,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     emptyList()
                 }
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                 val searchKeyword = extractPrimaryChannelSearchKeyword(stream.name)
                 val crossCategoryMatches = if (searchKeyword.length >= 2) {
                     runCatching {
@@ -770,10 +1030,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 } else {
                     emptyList()
                 }
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                 val feeds = resolveAlternateQualityFeeds(
                     current = effectiveStream,
                     candidates = (combinedSiblings + crossCategoryMatches)
                 )
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                liveSessionController.setChannelRing(combinedSiblings, effectiveStream)
                 _zapperChannelList.value = combinedSiblings
                 _uiState.value = _uiState.value.copy(
                     siblingChannels = combinedSiblings,
@@ -781,19 +1044,36 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     catchupPrograms = catchupList
                 )
             } else {
-                // Hydrate newer resume point from dedicated playback_progress table if needed
+                // Hydrate newer resume point from playback_progress and Room v14 title_user_state (ADR-017)
                 if (resolvedResumePositionMs <= 5000L) {
-                    val savedMs = runCatching {
+                    var savedMs = runCatching {
                         repository.getSavedPlaybackProgressMs(playlist.id, stream.streamId, stream.streamType)
                     }.getOrDefault(0L)
+                    if (savedMs <= 5000L && isSeriesStream) {
+                        val parsed = EpisodeResolver.parseEpisode(stream)
+                        if (parsed.seasonNumber > 0 && parsed.episodeNumber > 0) {
+                            savedMs = runCatching {
+                                repository.getEpisodeResumeForShow(
+                                    playlistId = playlist.id,
+                                    showTitleKey = resolveSeriesTitleKey(stream),
+                                    seasonNumber = parsed.seasonNumber,
+                                    episodeNumber = parsed.episodeNumber,
+                                    fallbackEpisodeId = stream.streamId
+                                )?.positionMs ?: 0L
+                            }.getOrDefault(0L)
+                        }
+                    }
+                    if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                     if (savedMs > 5000L && _uiState.value.currentStream?.streamId == stream.streamId) {
                         player.seekTo(savedMs)
                         _playbackProgress.value = _playbackProgress.value.copy(currentPositionMs = savedMs)
                         _uiState.value = _uiState.value.copy(currentPositionMs = savedMs)
                     }
                 }
-                // Pre-resolve and fetch Wyzie online subtitles for Movies & Series
-                searchOnlineSubtitles()
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                if (PlayerTrackManager.shouldAutoSearchOnlineSubtitlesOnVodStart()) {
+                    searchOnlineSubtitles()
+                }
             }
         }
 
@@ -926,6 +1206,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
      */
     fun stopAndClosePlayer() {
         flushCurrentPlaybackProgressToStorage(_uiState.value)
+        stopProgressTracking()
         sleepTimerJob?.cancel()
         controlsFadeJob?.cancel()
         gestureFadeJob?.cancel()
@@ -935,16 +1216,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         subtitlePromptCountdownJob?.cancel()
         liveAutoReconnectJob?.cancel()
         qualityFallbackNoticeFadeJob?.cancel()
+        loadGenerationGuard.invalidate()
+        metadataLoadJob?.cancel()
+        nextEpisodeResolveJob?.cancel()
         nextEpisodeCountdownJob?.cancel()
         halftimeTimerJob?.cancel()
+        tvBrowserCategoryLoadJob?.cancel()
+        tvBrowserEpgJob?.cancel()
+        numericChannelJumpJob?.cancel()
+        _numericChannelBuffer.value = ""
         hasAutoRetriedCurrentLiveStream = false
+        hasMarkedCurrentMovieCompleted = false
         triedFallbackStreamIds.clear()
-        dismissedUpNextForStreamId = null
+        episodeAdvanceController.resetAll()
+        liveSessionController.reset()
         try {
             loudnessEnhancer?.enabled = false
         } catch (_: Exception) {}
         player.stop()
         player.clearMediaItems()
+        PlaybackService.stopServiceIfRunning(getApplication())
         PlaybackResourceGovernor.setPlaybackActive(false)
         _playbackProgress.value = PlaybackProgressState()
         _uiState.value = _uiState.value.copy(
@@ -957,7 +1248,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             qualityFallbackNotice = null,
             nextSeriesEpisodeStream = null,
             showNextEpisodePrompt = false,
-            nextEpisodeCountdownSec = 10,
+            nextEpisodeCountdownSec = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC,
+            isSeriesComplete = false,
+            isMovieComplete = false,
+            zapPreviewLabel = null,
             isChannelZapperOpen = false,
             isTouchLocked = false,
             videoZoomScale = 1.0f,
@@ -985,17 +1279,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     /**
      * Populates the ordered list of episodes across all seasons for the active series
-     * so 90% / last-45s "Up Next" auto-play can advance seamlessly from episode to episode
+     * so final-window "Up Next" auto-play can advance strictly within the same series
      * (including across season boundaries).
      */
     fun setSeriesEpisodeQueue(episodes: List<StreamEntity>) {
         seriesEpisodeQueue = episodes
+        _seriesEpisodes.value = episodes
         val current = _uiState.value.currentStream
         if (current != null && current.streamType.equals("series", ignoreCase = true)) {
-            val nextInMemory = findNextEpisodeInMemoryQueue(current)
-            if (nextInMemory != null) {
-                _uiState.value = _uiState.value.copy(nextSeriesEpisodeStream = nextInMemory)
-            }
+            val nextInMemory = EpisodeResolver.resolveNextEpisode(current, episodes)
+            episodeAdvanceController.armNextEpisode(current.streamId, nextInMemory?.streamId)
+            _uiState.value = _uiState.value.copy(nextSeriesEpisodeStream = nextInMemory)
         }
     }
 
@@ -1003,125 +1297,130 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.value = _uiState.value.copy(alternateQualityFeeds = feeds)
     }
 
-    private fun extractSeriesEpisodeTripletKey(epgChannelId: String): String {
-        val parts = epgChannelId.trim().split(":")
-        return if (parts.size >= 3) "${parts[0]}:${parts[1]}:${parts[2]}" else ""
-    }
-
-    private fun findNextEpisodeInMemoryQueue(current: StreamEntity): StreamEntity? {
-        if (seriesEpisodeQueue.isEmpty()) return null
-        val targetTriplet = extractSeriesEpisodeTripletKey(current.epgChannelId)
-        val idx = seriesEpisodeQueue.indexOfFirst { candidate ->
-            candidate.streamId == current.streamId ||
-                (targetTriplet.isNotEmpty() && extractSeriesEpisodeTripletKey(candidate.epgChannelId) == targetTriplet)
-        }
-        return if (idx >= 0 && idx + 1 < seriesEpisodeQueue.size) {
-            seriesEpisodeQueue[idx + 1]
-        } else {
-            null
-        }
-    }
-
     suspend fun resolveNextEpisodeForCurrentStream(current: StreamEntity? = _uiState.value.currentStream): StreamEntity? {
         val target = current ?: return null
         if (!target.streamType.equals("series", ignoreCase = true)) return null
-        findNextEpisodeInMemoryQueue(target)?.let { return it }
-        return runCatching {
-            database.streamDao().getNextSeriesStreamFallback(
-                playlistId = target.playlistId,
-                categoryId = target.categoryId,
-                currentStreamId = target.streamId
-            )
-        }.getOrNull()
+        return EpisodeResolver.resolveNextEpisode(target, seriesEpisodeQueue)
     }
 
     /**
-     * Evaluates whether a Series episode has reached >= 90% completion (or the final 45 seconds),
-     * resolves `nextSeriesEpisodeStream` if needed, displays the "Up Next" prompt card, and starts
-     * the 10-second auto-play countdown.
+     * Evaluates whether a Series episode has entered its final Up Next trigger window
+     * (`1..max(20s, min(45s, 3% of duration))`) or reached `Player.STATE_ENDED`, resolves
+     * `nextSeriesEpisodeStream` strictly within the same series, and drives the 10-second
+     * countdown via [EpisodeAdvanceController].
      */
-    fun evaluateSeriesUpNextTrigger(positionMs: Long, durationMs: Long) {
+    fun evaluateSeriesUpNextTrigger(
+        positionMs: Long,
+        durationMs: Long,
+        playbackEnded: Boolean = false
+    ) {
         val state = _uiState.value
         val current = state.currentStream ?: return
-        if (!current.streamType.equals("series", ignoreCase = true) || durationMs <= 0L) return
-        if (dismissedUpNextForStreamId == current.streamId) return
-        if (state.showNextEpisodePrompt) return
+        if (!current.streamType.equals("series", ignoreCase = true)) return
+        if (!playbackEnded && durationMs <= 0L) return
+        if (!EpisodeAdvanceController.shouldTriggerUpNext(positionMs, durationMs, playbackEnded)) return
 
-        val progressRatio = positionMs.toDouble() / durationMs.toDouble()
-        val remainingMs = durationMs - positionMs
-        val shouldTrigger = progressRatio >= 0.90 || remainingMs in 1..45_000L
-        if (!shouldTrigger) return
+        val anyOverlayOpen = isOverlayDrawerOpen || state.isChannelZapperOpen
+        val nextEpisode = state.nextSeriesEpisodeStream
+            ?: EpisodeResolver.resolveNextEpisode(current, seriesEpisodeQueue)
 
-        val immediateNext = state.nextSeriesEpisodeStream ?: findNextEpisodeInMemoryQueue(current)
-        if (immediateNext != null) {
-            _uiState.value = _uiState.value.copy(
-                nextSeriesEpisodeStream = immediateNext,
-                showNextEpisodePrompt = true,
-                nextEpisodeCountdownSec = 10
-            )
-            startNextEpisodeCountdown(current.streamId)
-        } else {
-            viewModelScope.launch {
-                val resolved = resolveNextEpisodeForCurrentStream(current) ?: return@launch
-                if (_uiState.value.currentStream?.streamId == current.streamId &&
-                    dismissedUpNextForStreamId != current.streamId &&
-                    !_uiState.value.showNextEpisodePrompt
-                ) {
-                    _uiState.value = _uiState.value.copy(
-                        nextSeriesEpisodeStream = resolved,
-                        showNextEpisodePrompt = true,
-                        nextEpisodeCountdownSec = 10
-                    )
-                    startNextEpisodeCountdown(current.streamId)
-                }
+        if (nextEpisode == null) {
+            if (playbackEnded) {
+                _uiState.value = state.copy(
+                    nextSeriesEpisodeStream = null,
+                    showNextEpisodePrompt = false,
+                    isSeriesComplete = true
+                )
             }
+            return
         }
+
+        val started = episodeAdvanceController.tryStartCountdown(
+            currentEpisodeId = current.streamId,
+            nextEpisodeId = nextEpisode.streamId,
+            positionMs = positionMs,
+            durationMs = durationMs,
+            playbackEnded = playbackEnded,
+            isOverlayOpen = anyOverlayOpen
+        )
+        if (!started) return
+
+        _uiState.value = _uiState.value.copy(
+            nextSeriesEpisodeStream = nextEpisode,
+            showNextEpisodePrompt = true,
+            isSeriesComplete = false,
+            nextEpisodeCountdownSec = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC
+        )
+        startNextEpisodeCountdown(current.streamId)
     }
 
     private fun startNextEpisodeCountdown(forStreamId: Long) {
         nextEpisodeCountdownJob?.cancel()
         nextEpisodeCountdownJob = viewModelScope.launch {
-            var remaining = 10
-            while (remaining > 0 && isActive) {
+            while (isActive) {
                 delay(1000L)
                 val currentState = _uiState.value
                 if (!currentState.showNextEpisodePrompt || currentState.currentStream?.streamId != forStreamId) {
                     return@launch
                 }
-                remaining--
+                if (isOverlayDrawerOpen || currentState.isChannelZapperOpen) {
+                    continue
+                }
+                val remaining = episodeAdvanceController.onCountdownTick(forStreamId) ?: return@launch
                 _uiState.value = currentState.copy(nextEpisodeCountdownSec = remaining)
-            }
-            if (remaining <= 0 && _uiState.value.showNextEpisodePrompt && _uiState.value.currentStream?.streamId == forStreamId) {
-                playNextSeriesEpisode()
+                if (remaining <= 0) {
+                    playNextSeriesEpisode()
+                    return@launch
+                }
             }
         }
     }
 
     fun playNextSeriesEpisode() {
+        val state = _uiState.value
+        val currentStreamId = state.currentStream?.streamId ?: -1L
+        val nextEpisode = state.nextSeriesEpisodeStream ?: return
+        if (!episodeAdvanceController.requestAdvance(currentStreamId, nextEpisode.streamId)) {
+            return
+        }
         nextEpisodeCountdownJob?.cancel()
-        val nextEpisode = _uiState.value.nextSeriesEpisodeStream ?: return
-        val playlist = activePlaylistCache ?: PlaylistEntity(
-            id = nextEpisode.playlistId,
-            name = "Active Vault",
-            serverUrl = "http://localhost",
-            username = "user",
-            password = "pass",
-            isActive = true
-        )
-        dismissedUpNextForStreamId = null
-        _uiState.value = _uiState.value.copy(
+        _uiState.value = state.copy(
             showNextEpisodePrompt = false,
-            nextEpisodeCountdownSec = 10
+            isSeriesComplete = false,
+            nextEpisodeCountdownSec = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC
         )
-        playStream(nextEpisode, playlist)
+        val cachedPlaylist = activePlaylistCache
+        if (cachedPlaylist != null) {
+            playStream(nextEpisode, cachedPlaylist)
+        } else {
+            val expectedLoadId = loadGenerationGuard.currentLoadId()
+            viewModelScope.launch {
+                val resolvedPlaylist = runCatching {
+                    database.playlistDao().getPlaylistById(nextEpisode.playlistId)
+                        ?: database.playlistDao().getActivePlaylistOnce()
+                }.getOrNull()
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                if (resolvedPlaylist != null) {
+                    activePlaylistCache = resolvedPlaylist
+                    playStream(nextEpisode, resolvedPlaylist)
+                } else {
+                    episodeAdvanceController.onAdvanceFailed()
+                    _uiState.value = _uiState.value.copy(
+                        showNextEpisodePrompt = false,
+                        isBuffering = false,
+                        error = "Unable to play next episode: active playlist unavailable."
+                    )
+                }
+            }
+        }
     }
 
     fun cancelNextEpisodePrompt() {
         nextEpisodeCountdownJob?.cancel()
-        dismissedUpNextForStreamId = _uiState.value.currentStream?.streamId
+        episodeAdvanceController.cancelCountdown(_uiState.value.currentStream?.streamId)
         _uiState.value = _uiState.value.copy(
             showNextEpisodePrompt = false,
-            nextEpisodeCountdownSec = 10
+            nextEpisodeCountdownSec = EpisodeAdvanceController.DEFAULT_COUNTDOWN_SEC
         )
     }
 
@@ -1132,8 +1431,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun recallPreviousChannel() {
-        val prev = _uiState.value.previousStream ?: return
+        val prev = liveSessionController.recallPreviousChannel() ?: _uiState.value.previousStream ?: return
         val playlist = activePlaylistCache ?: return
+        _uiState.value = _uiState.value.copy(zapPreviewLabel = null)
         playStream(prev, playlist)
     }
 
@@ -1143,16 +1443,25 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val playlist = activePlaylistCache ?: return
         if (siblings.isEmpty()) return
 
-        val currentIndex = siblings.indexOfFirst { it.id == current.id }
-        val nextIndex = if (currentIndex == -1) {
-            0
-        } else {
-            (currentIndex + offset + siblings.size) % siblings.size
+        liveSessionController.setChannelRing(siblings, current)
+        val target = liveSessionController.zapByOffset(
+            offset = offset,
+            scope = viewModelScope
+        ) { settledChannel ->
+            _uiState.value = _uiState.value.copy(zapPreviewLabel = null)
+            playStream(settledChannel, playlist)
         }
-        playStream(siblings[nextIndex], playlist)
+        val preview = liveSessionController.pendingZapPreview.value
+        if (preview != null && target != null) {
+            val cleanName = StreamMetadataParser.cleanDisplayTitle(target.name).ifBlank { target.name }
+            _uiState.value = _uiState.value.copy(
+                zapPreviewLabel = "#${preview.channelNumber} $cleanName"
+            )
+        }
     }
 
     fun setBufferProfile(profile: BufferProfile) {
+        PlayerTrackManager.saveBufferProfile(playerPrefs, profile)
         _uiState.value = _uiState.value.copy(bufferProfile = profile)
         if (_uiState.value.isLive) {
             retryCurrentStream()
@@ -1305,32 +1614,69 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectAudioTrack(track: TrackItem) {
-        val trackGroup = player.currentTracks.groups.getOrNull(track.groupIndex) ?: return
-        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-            .setOverrideForType(
-                TrackSelectionOverride(trackGroup.mediaTrackGroup, track.trackIndex)
-            )
-            .build()
+        val updatedPrefs = PlayerTrackManager.savePreferredAudioLanguage(playerPrefs, track.language)
+        _uiState.value = _uiState.value.copy(
+            preferredAudioLanguageCode = updatedPrefs.preferredAudioLanguage
+        )
+        val override = PlayerTrackManager.buildTrackOverride(player.currentTracks, track) ?: return
+        val paramsBuilder = player.trackSelectionParameters.buildUpon()
+            .setOverrideForType(override)
+        if (updatedPrefs.preferredAudioLanguage != null) {
+            paramsBuilder.setPreferredAudioLanguage(updatedPrefs.preferredAudioLanguage)
+        }
+        player.trackSelectionParameters = paramsBuilder.build()
     }
 
     fun selectSubtitleTrack(track: TrackItem?) {
         // When selecting an embedded track or turning all subtitles off, clear active online Wyzie cues
+        val updatedPrefs = PlayerTrackManager.savePreferredSubtitlePreference(
+            playerPrefs = playerPrefs,
+            legacySubtitlePrefs = subtitlePrefs,
+            languageCode = track?.language,
+            enabled = track != null
+        )
         _uiState.value = _uiState.value.copy(
             activeWyzieOption = null,
             activeWyzieCues = emptyList(),
-            currentSubtitleText = null
+            currentSubtitleText = null,
+            lastSelectedSubtitleLanguageCode = updatedPrefs.preferredSubtitleLanguage
+                ?: _uiState.value.lastSelectedSubtitleLanguageCode,
+            subtitlesEnabled = updatedPrefs.subtitlesEnabled
         )
         val paramsBuilder = player.trackSelectionParameters.buildUpon()
         if (track == null) {
-            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+            paramsBuilder
+                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
         } else {
-            val trackGroup = player.currentTracks.groups.getOrNull(track.groupIndex) ?: return
-            paramsBuilder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
-                .setOverrideForType(
-                    TrackSelectionOverride(trackGroup.mediaTrackGroup, track.trackIndex)
-                )
+            val override = PlayerTrackManager.buildTrackOverride(player.currentTracks, track) ?: return
+            paramsBuilder
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+                .setOverrideForType(override)
+            if (updatedPrefs.preferredSubtitleLanguage != null) {
+                paramsBuilder.setPreferredTextLanguage(updatedPrefs.preferredSubtitleLanguage)
+            }
         }
         player.trackSelectionParameters = paramsBuilder.build()
+    }
+
+    /**
+     * Triggered when the user opens the Subtitles sheet/drawer. Searches online subtitles
+     * on demand ONLY when no matching embedded subtitle track is active.
+     */
+    fun onSubtitlesMenuOpened() {
+        val state = _uiState.value
+        val shouldSearch = PlayerTrackManager.shouldTriggerOnDemandOnlineSubtitleSearch(
+            isLive = state.isLive,
+            embeddedSubtitleTracks = state.subtitleTracks,
+            preferredSubtitleLanguage = state.lastSelectedSubtitleLanguageCode,
+            hasActiveOnlineSubtitle = state.activeWyzieOption != null || state.activeWyzieCues.isNotEmpty(),
+            existingOnlineLanguageGroupsCount = state.wyzieLanguageGroups.size,
+            isSearchingOnlineSubtitles = state.isSearchingOnlineSubtitles
+        )
+        if (shouldSearch) {
+            searchOnlineSubtitles()
+        }
     }
 
     /**
@@ -1678,19 +2024,340 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         scheduleControlsFade()
     }
 
+    fun hideControls() {
+        controlsFadeJob?.cancel()
+        _uiState.value = _uiState.value.copy(isControlsVisible = false)
+    }
+
+    fun resetControlsAutoHideTimer(timeoutMs: Long = 4500L) {
+        if (_uiState.value.isControlsVisible) {
+            scheduleControlsFade(timeoutMs)
+        }
+    }
+
     fun toggleControls() {
         if (_uiState.value.isControlsVisible) {
-            _uiState.value = _uiState.value.copy(isControlsVisible = false)
+            hideControls()
         } else {
             showControls()
         }
     }
 
-    private fun scheduleControlsFade() {
+    fun playExplicit() {
+        if (!player.isPlaying) {
+            player.play()
+        }
+        showControls()
+    }
+
+    fun pauseExplicit() {
+        pausePlayback()
+        showControls()
+    }
+
+    fun toggleSubtitlesQuick(): Boolean {
+        val state = _uiState.value
+        if (state.isLive) return false
+        val hasActiveOnline = state.activeWyzieOption != null || state.activeWyzieCues.isNotEmpty()
+        val hasActiveEmbedded = state.subtitleTracks.any { it.isSelected }
+        if (hasActiveOnline || hasActiveEmbedded) {
+            selectSubtitleTrack(null)
+            return true
+        }
+        val firstEmbedded = state.subtitleTracks.firstOrNull()
+        if (firstEmbedded != null) {
+            selectSubtitleTrack(firstEmbedded)
+            return true
+        }
+        val preferredCode = state.lastSelectedSubtitleLanguageCode
+        val group = state.wyzieLanguageGroups.firstOrNull {
+            preferredCode != null && it.languageCode.equals(preferredCode, ignoreCase = true)
+        } ?: state.wyzieLanguageGroups.firstOrNull()
+        val option = group?.options?.firstOrNull()
+        if (option != null) {
+            applyOnlineSubtitleOption(option)
+            return true
+        }
+        return false
+    }
+
+    fun stepNextMedia() {
+        val state = _uiState.value
+        if (state.isLive) {
+            zapChannelOffset(+1)
+            return
+        }
+        val current = state.currentStream ?: return
+        if (current.streamType.equals("series", ignoreCase = true)) {
+            val next = state.nextSeriesEpisodeStream ?: EpisodeResolver.resolveNextEpisode(current, seriesEpisodeQueue)
+            val playlist = activePlaylistCache
+            if (next != null && playlist != null) {
+                playStream(next, playlist)
+            }
+        }
+    }
+
+    fun stepPreviousMedia() {
+        val state = _uiState.value
+        if (state.isLive) {
+            zapChannelOffset(-1)
+            return
+        }
+        val current = state.currentStream ?: return
+        val playlist = activePlaylistCache ?: return
+        if (current.streamType.equals("series", ignoreCase = true) && seriesEpisodeQueue.isNotEmpty()) {
+            val idx = seriesEpisodeQueue.indexOfFirst { it.streamId == current.streamId }
+            if (idx > 0) {
+                playStream(seriesEpisodeQueue[idx - 1], playlist)
+            }
+        }
+    }
+
+    fun onTvNumericDigitPressed(digit: Int) {
+        if (digit !in 0..9 || !_uiState.value.isLive) return
+        val updated = (_numericChannelBuffer.value + digit.toString()).takeLast(4)
+        _numericChannelBuffer.value = updated
+        numericChannelJumpJob?.cancel()
+        numericChannelJumpJob = viewModelScope.launch {
+            delay(NUMERIC_JUMP_SETTLE_MS)
+            commitNumericChannelJump()
+        }
+    }
+
+    fun clearNumericChannelBuffer() {
+        numericChannelJumpJob?.cancel()
+        _numericChannelBuffer.value = ""
+    }
+
+    fun commitNumericChannelJump(): Boolean {
+        numericChannelJumpJob?.cancel()
+        val raw = _numericChannelBuffer.value
+        _numericChannelBuffer.value = ""
+        val number = raw.toIntOrNull() ?: return false
+        if (number <= 0) return false
+        val playlist = activePlaylistCache ?: return false
+        val ring = _uiState.value.siblingChannels
+            .ifEmpty { _tvBrowserState.value.channels }
+        if (ring.isEmpty()) return false
+        val target = ring.getOrNull(number - 1)
+            ?: ring.firstOrNull { it.streamId == number.toLong() }
+            ?: return false
+        playStream(target, playlist)
+        return true
+    }
+
+    fun loadTvDualRailBrowser(playlistId: Long, currentStream: StreamEntity? = _uiState.value.currentStream) {
+        if (playlistId <= 0L) return
+        val activeCategoryId = currentStream?.categoryId?.takeIf { it.isNotBlank() }
+        val sortMode = _tvBrowserState.value.sortMode
+        _tvBrowserState.value = _tvBrowserState.value.copy(
+            selectedCategoryId = activeCategoryId ?: _tvBrowserState.value.selectedCategoryId,
+            searchQuery = "",
+            isLoadingChannels = true,
+            focusedChannel = currentStream
+        )
+        tvBrowserCategoryLoadJob?.cancel()
+        tvBrowserCategoryLoadJob = viewModelScope.launch {
+            val rawCategories = runCatching {
+                when (sortMode) {
+                    TvBrowserSortMode.PROVIDER_ORDER ->
+                        database.categoryDao().getCategoriesInProviderOrderOnce(playlistId, "live")
+                    TvBrowserSortMode.ALPHABETICAL ->
+                        database.categoryDao().getCategoriesOnce(playlistId, "live")
+                }
+            }.getOrDefault(emptyList())
+
+            val pinnedCategories = if (activeCategoryId != null) {
+                val activeCat = rawCategories.firstOrNull { it.categoryId == activeCategoryId }
+                if (activeCat != null) {
+                    listOf(activeCat) + rawCategories.filterNot { it.categoryId == activeCategoryId }
+                } else {
+                    rawCategories
+                }
+            } else {
+                rawCategories
+            }
+
+            val resolvedCategoryId = activeCategoryId ?: pinnedCategories.firstOrNull()?.categoryId
+            val channels = queryTvBrowserChannels(
+                playlistId = playlistId,
+                categoryId = resolvedCategoryId,
+                sortMode = sortMode,
+                searchQuery = "",
+                pinCurrentStream = currentStream
+            )
+            _tvBrowserState.value = _tvBrowserState.value.copy(
+                categories = pinnedCategories,
+                selectedCategoryId = resolvedCategoryId,
+                channels = channels,
+                isLoadingChannels = false,
+                focusedChannel = currentStream ?: channels.firstOrNull()
+            )
+            (currentStream ?: channels.firstOrNull())?.let { focused ->
+                onTvBrowserChannelFocused(playlistId, focused)
+            }
+        }
+    }
+
+    fun onTvBrowserCategoryFocused(
+        playlistId: Long,
+        categoryId: String?,
+        debounceMs: Long = 250L
+    ) {
+        if (playlistId <= 0L) return
+        if (_tvBrowserState.value.selectedCategoryId == categoryId &&
+            _tvBrowserState.value.searchQuery.isBlank() &&
+            _tvBrowserState.value.channels.isNotEmpty()
+        ) {
+            return
+        }
+        tvBrowserCategoryLoadJob?.cancel()
+        _tvBrowserState.value = _tvBrowserState.value.copy(
+            selectedCategoryId = categoryId,
+            searchQuery = "",
+            isLoadingChannels = true
+        )
+        tvBrowserCategoryLoadJob = viewModelScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
+            }
+            val channels = queryTvBrowserChannels(
+                playlistId = playlistId,
+                categoryId = categoryId,
+                sortMode = _tvBrowserState.value.sortMode,
+                searchQuery = "",
+                pinCurrentStream = _uiState.value.currentStream
+            )
+            _tvBrowserState.value = _tvBrowserState.value.copy(
+                channels = channels,
+                isLoadingChannels = false
+            )
+        }
+    }
+
+    fun toggleTvBrowserSortMode(playlistId: Long) {
+        val nextSort = if (_tvBrowserState.value.sortMode == TvBrowserSortMode.PROVIDER_ORDER) {
+            TvBrowserSortMode.ALPHABETICAL
+        } else {
+            TvBrowserSortMode.PROVIDER_ORDER
+        }
+        _tvBrowserState.value = _tvBrowserState.value.copy(sortMode = nextSort)
+        loadTvDualRailBrowser(playlistId, _uiState.value.currentStream)
+    }
+
+    fun setTvBrowserSearchQuery(playlistId: Long, query: String) {
+        val trimmed = query.trim()
+        _tvBrowserState.value = _tvBrowserState.value.copy(
+            searchQuery = query,
+            isLoadingChannels = true
+        )
+        tvBrowserCategoryLoadJob?.cancel()
+        tvBrowserCategoryLoadJob = viewModelScope.launch {
+            if (trimmed.isNotEmpty()) {
+                delay(200L)
+            }
+            val channels = queryTvBrowserChannels(
+                playlistId = playlistId,
+                categoryId = if (trimmed.isNotEmpty()) null else _tvBrowserState.value.selectedCategoryId,
+                sortMode = _tvBrowserState.value.sortMode,
+                searchQuery = trimmed,
+                pinCurrentStream = if (trimmed.isEmpty()) _uiState.value.currentStream else null
+            )
+            _tvBrowserState.value = _tvBrowserState.value.copy(
+                channels = channels,
+                isLoadingChannels = false
+            )
+        }
+    }
+
+    fun onTvBrowserChannelFocused(playlistId: Long, channel: StreamEntity) {
+        _tvBrowserState.value = _tvBrowserState.value.copy(focusedChannel = channel)
+        tvBrowserEpgJob?.cancel()
+        tvBrowserEpgJob = viewModelScope.launch {
+            val nowSec = System.currentTimeMillis() / 1000L
+            val programs = runCatching {
+                database.epgDao().getNowAndNextProgramsOnce(playlistId, channel.streamId, nowSec)
+            }.getOrDefault(emptyList())
+            if (_tvBrowserState.value.focusedChannel?.streamId == channel.streamId) {
+                _tvBrowserState.value = _tvBrowserState.value.copy(
+                    focusedChannelNowProgram = programs.getOrNull(0),
+                    focusedChannelNextProgram = programs.getOrNull(1)
+                )
+            }
+        }
+    }
+
+    private suspend fun queryTvBrowserChannels(
+        playlistId: Long,
+        categoryId: String?,
+        sortMode: TvBrowserSortMode,
+        searchQuery: String,
+        pinCurrentStream: StreamEntity?
+    ): List<StreamEntity> {
+        val raw = runCatching {
+            if (searchQuery.isNotBlank()) {
+                database.streamDao().searchLiveChannelsOnce(
+                    playlistId = playlistId,
+                    query = searchQuery,
+                    categoryId = categoryId,
+                    limit = 200
+                )
+            } else {
+                when (sortMode) {
+                    TvBrowserSortMode.PROVIDER_ORDER ->
+                        database.streamDao().getLiveChannelsByCategoryProviderOrder(
+                            playlistId = playlistId,
+                            categoryId = categoryId,
+                            limit = 200
+                        )
+                    TvBrowserSortMode.ALPHABETICAL ->
+                        database.streamDao().getLiveChannelsByCategoryAlphabetical(
+                            playlistId = playlistId,
+                            categoryId = categoryId,
+                            limit = 200
+                        )
+                }
+            }
+        }.getOrDefault(emptyList())
+
+        val fallback = if (raw.isEmpty() && searchQuery.isBlank()) {
+            _uiState.value.siblingChannels
+        } else {
+            raw
+        }
+
+        return if (pinCurrentStream != null &&
+            (categoryId == null || pinCurrentStream.categoryId == categoryId)
+        ) {
+            val match = fallback.firstOrNull { it.streamId == pinCurrentStream.streamId }
+            if (match != null) {
+                listOf(match) + fallback.filterNot { it.streamId == pinCurrentStream.streamId }
+            } else if (pinCurrentStream.categoryId == categoryId) {
+                listOf(pinCurrentStream) + fallback
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        }
+    }
+
+    fun isCurrentStreamSportsChannel(): Boolean {
+        val state = _uiState.value
+        val stream = state.currentStream ?: return false
+        if (!state.isLive) return false
+        val categoryName = _tvBrowserState.value.categories
+            .firstOrNull { it.categoryId == stream.categoryId }
+            ?.categoryName
+            .orEmpty()
+        return isSportsLiveChannel(stream.name, categoryName)
+    }
+
+    private fun scheduleControlsFade(timeoutMs: Long = 4500L) {
         controlsFadeJob?.cancel()
         controlsFadeJob = viewModelScope.launch {
-            delay(4500)
-            if (_uiState.value.isPlaying && !_uiState.value.isChannelZapperOpen) {
+            delay(timeoutMs)
+            if (_uiState.value.isPlaying && !_uiState.value.isChannelZapperOpen && !isOverlayDrawerOpen) {
                 _uiState.value = _uiState.value.copy(isControlsVisible = false)
             }
         }
@@ -1709,7 +2376,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun extractTracks(tracks: Tracks) {
-        val audioList = mutableListOf<TrackItem>()
+        val audioCandidates = mutableListOf<AudioTrackCandidate>()
         val subtitleList = mutableListOf<TrackItem>()
         var vCodec = ""
         var aCodec = ""
@@ -1732,30 +2399,37 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     val format = group.getTrackFormat(tIndex)
                     val lang = format.language ?: "Default"
                     val codecTag = formatMimeToCodecBadge(format.sampleMimeType)
-                    if (group.isTrackSelected(tIndex)) {
+                    val isSupported = group.isTrackSupported(tIndex)
+                    val isSelected = group.isTrackSelected(tIndex)
+                    if (isSelected && isSupported) {
                         aCodec = codecTag
                     }
                     val channelsLabel = if (format.channelCount >= 6) "5.1ch" else if (format.channelCount == 2) "Stereo" else ""
                     val label = buildString {
-                        append(format.label ?: "Audio ${audioList.size + 1}")
+                        append(format.label ?: "Audio ${audioCandidates.size + 1}")
                         append(" ($lang")
                         if (codecTag.isNotEmpty()) append(" • $codecTag")
                         if (channelsLabel.isNotEmpty()) append(" $channelsLabel")
                         append(")")
                     }
-                    audioList.add(
-                        TrackItem(
+                    audioCandidates.add(
+                        AudioTrackCandidate(
                             id = format.id ?: "$gIndex-$tIndex",
-                            name = label,
+                            label = label,
                             language = lang,
-                            isSelected = group.isTrackSelected(tIndex),
+                            sampleMimeType = format.sampleMimeType,
+                            channelCount = format.channelCount,
+                            isSupported = isSupported,
+                            isSelected = isSelected,
                             groupIndex = gIndex,
-                            trackIndex = tIndex
+                            trackIndex = tIndex,
+                            mediaTrackGroup = group.mediaTrackGroup
                         )
                     )
                 }
             } else if (group.type == C.TRACK_TYPE_TEXT) {
                 for (tIndex in 0 until group.length) {
+                    if (!group.isTrackSupported(tIndex)) continue
                     val format = group.getTrackFormat(tIndex)
                     val lang = format.language ?: "Sub"
                     val label = format.label ?: "Subtitle ${subtitleList.size + 1} ($lang)"
@@ -1766,11 +2440,48 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             language = lang,
                             isSelected = group.isTrackSelected(tIndex),
                             groupIndex = gIndex,
-                            trackIndex = tIndex
+                            trackIndex = tIndex,
+                            mediaTrackGroup = group.mediaTrackGroup,
+                            isSupported = true
                         )
                     )
                 }
             }
+        }
+
+        val filteredAudio = PlayerTrackManager.filterSupportedAudioTracks(
+            candidates = audioCandidates,
+            preferredAudioLanguage = _uiState.value.preferredAudioLanguageCode
+        )
+        val hasSelectedSupportedAudio = filteredAudio.supportedTracks.any { it.isSelected }
+        val fallbackSupportedAudio = if (!hasSelectedSupportedAudio) filteredAudio.preferredTrack else null
+        if (fallbackSupportedAudio?.mediaTrackGroup != null) {
+            runCatching {
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .setOverrideForType(
+                        TrackSelectionOverride(
+                            fallbackSupportedAudio.mediaTrackGroup,
+                            fallbackSupportedAudio.trackIndex
+                        )
+                    )
+                    .build()
+            }
+            if (aCodec.isEmpty()) {
+                aCodec = formatMimeToCodecBadge(fallbackSupportedAudio.sampleMimeType)
+            }
+        }
+
+        val audioList = filteredAudio.supportedTracks.map { candidate ->
+            TrackItem(
+                id = candidate.id,
+                name = candidate.label,
+                language = candidate.language,
+                isSelected = candidate.isSelected || (fallbackSupportedAudio?.id == candidate.id),
+                groupIndex = candidate.groupIndex,
+                trackIndex = candidate.trackIndex,
+                mediaTrackGroup = candidate.mediaTrackGroup,
+                isSupported = true
+            )
         }
 
         _uiState.value = _uiState.value.copy(
@@ -1778,7 +2489,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             subtitleTracks = subtitleList,
             videoCodecLabel = vCodec,
             audioCodecLabel = aCodec,
-            fpsLabel = fps
+            fpsLabel = fps,
+            unsupportedAudioNotice = filteredAudio.unsupportedCodecNotice
         )
     }
 
@@ -1855,39 +2567,63 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (!state.isLive && safeDur > 0L) {
             evaluateSeriesUpNextTrigger(safePos, safeDur)
+            val currentStream = state.currentStream
+            if (currentStream != null &&
+                !currentStream.streamType.equals("series", ignoreCase = true) &&
+                !hasMarkedCurrentMovieCompleted &&
+                safePos.toDouble() / safeDur.toDouble() >= MOVIE_COMPLETION_THRESHOLD_RATIO
+            ) {
+                markCurrentMovieCompleted(currentStream, safeDur)
+            }
         }
     }
 
-    private fun startProgressTracking() {
+    private fun stopProgressTracking() {
         progressTrackingJob?.cancel()
+        progressTrackingJob = null
+    }
+
+    private fun startProgressTracking() {
+        if (progressTrackingJob?.isActive == true) return
         progressTrackingJob = viewModelScope.launch {
             var tickCount = 0
-            while (isActive) {
-                if (player.isPlaying) {
-                    val pos = player.currentPosition
-                    val rawDur = player.duration
-                    val dur = if (rawDur > 0 && rawDur != C.TIME_UNSET) {
-                        rawDur
-                    } else {
-                        _playbackProgress.value.durationMs.takeIf { it > 0L } ?: _uiState.value.durationMs
-                    }
-                    val buf = player.bufferedPosition.coerceAtLeast(0L)
-                    applyPlaybackProgressTick(positionMs = pos, durationMs = dur, bufferedPositionMs = buf)
-                    tickCount++
-                    val state = _uiState.value
-                    if (tickCount % 20 == 0 && !state.isLive) {
-                        state.currentStream?.let { s ->
-                            if (s.streamType.equals("series", ignoreCase = true)) {
-                                repository.saveEpisodePositionMs(s.playlistId, s.streamId, pos, dur)
+            while (isActive && player.isPlaying) {
+                val pos = player.currentPosition
+                val rawDur = player.duration
+                val dur = if (rawDur > 0 && rawDur != C.TIME_UNSET) {
+                    rawDur
+                } else {
+                    _playbackProgress.value.durationMs.takeIf { it > 0L } ?: _uiState.value.durationMs
+                }
+                val buf = player.bufferedPosition.coerceAtLeast(0L)
+                applyPlaybackProgressTick(positionMs = pos, durationMs = dur, bufferedPositionMs = buf)
+                tickCount++
+                val state = _uiState.value
+                if (tickCount % 20 == 0 && !state.isLive && !hasMarkedCurrentMovieCompleted) {
+                    state.currentStream?.let { s ->
+                        val isSeries = s.streamType.equals("series", ignoreCase = true)
+                        if (isSeries) {
+                            repository.saveEpisodePositionMs(s.playlistId, s.streamId, pos, dur)
+                            val parsed = EpisodeResolver.parseEpisode(s)
+                            if (parsed.seasonNumber > 0 && parsed.episodeNumber > 0) {
+                                repository.saveEpisodeResume(
+                                    playlistId = s.playlistId,
+                                    showTitleKey = resolveSeriesTitleKey(s),
+                                    seasonNumber = parsed.seasonNumber,
+                                    episodeNumber = parsed.episodeNumber,
+                                    episodeId = s.streamId,
+                                    positionMs = pos,
+                                    durationMs = dur
+                                )
                             }
-                            repository.savePlaybackProgressTick(
-                                playlistId = s.playlistId,
-                                streamId = s.streamId,
-                                streamType = s.streamType,
-                                positionMs = pos,
-                                durationMs = dur
-                            )
                         }
+                        repository.savePlaybackProgressTick(
+                            playlistId = s.playlistId,
+                            streamId = s.streamId,
+                            streamType = s.streamType,
+                            positionMs = pos,
+                            durationMs = dur
+                        )
                     }
                 }
                 delay(250)
@@ -1898,7 +2634,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     override fun onCleared() {
         super.onCleared()
         PlaybackResourceGovernor.setPlaybackActive(false)
-        progressTrackingJob?.cancel()
+        stopProgressTracking()
         controlsFadeJob?.cancel()
         gestureFadeJob?.cancel()
         sleepTimerJob?.cancel()
@@ -1908,19 +2644,41 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         subtitlePromptCountdownJob?.cancel()
         liveAutoReconnectJob?.cancel()
         qualityFallbackNoticeFadeJob?.cancel()
+        metadataLoadJob?.cancel()
+        nextEpisodeResolveJob?.cancel()
         nextEpisodeCountdownJob?.cancel()
         halftimeTimerJob?.cancel()
+        tvBrowserCategoryLoadJob?.cancel()
+        tvBrowserEpgJob?.cancel()
+        numericChannelJumpJob?.cancel()
+        liveSessionController.reset()
         try {
             loudnessEnhancer?.release()
         } catch (_: Exception) {}
         player.removeListener(playerListener)
-        player.release()
+        val isTvEdition = EditionResolver.resolveEdition(getApplication()) == SetPlayEdition.TV
+        if (isTvEdition || !PlaybackService.isRunning()) {
+            PlaybackEngine.releasePlayer()
+        }
     }
 
     companion object {
         internal const val SUBTITLE_PREFS_NAME = "setplay_subtitle_prefs"
         internal const val KEY_LAST_SUBTITLE_LANG = "last_selected_subtitle_lang"
         internal const val SUBTITLE_PROMPT_AUTO_HIDE_SECONDS = 12
+        internal const val PLAYER_PREFS_NAME = "setplay_player_prefs"
+        internal const val KEY_BACKGROUND_LIVE_AUDIO_ENABLED = "background_live_audio_enabled"
+        internal const val MOVIE_COMPLETION_THRESHOLD_RATIO = 0.95
+        internal const val NUMERIC_JUMP_SETTLE_MS = 1500L
+
+        private val SPORTS_CHANNEL_REGEX = Regex(
+            """(?i)\b(sport|sports|bein|espn|dazn|ssc|alkass|sky\s*sport|tnt\s*sport|bt\s*sport|eurosport|fox\s*sport|cbs\s*sport|nbc\s*sport|supersport|canal\+?\s*sport|rmc\s*sport|sportklub|arena\s*sport|movistar\s*(liga|deportes)|football|soccer|premier\s*league|champions|laliga|bundesliga|serie\s*a|nba|nfl|ufc|f1|formula\s*1|tennis|golf|cricket|match\s*tv)\b|(رياض|سبورت|الكأس|الكاس|بين\s*سبورت)"""
+        )
+
+        fun isSportsLiveChannel(channelName: String, categoryName: String = ""): Boolean {
+            return SPORTS_CHANNEL_REGEX.containsMatchIn(channelName) ||
+                (categoryName.isNotBlank() && SPORTS_CHANNEL_REGEX.containsMatchIn(categoryName))
+        }
     }
 }
 

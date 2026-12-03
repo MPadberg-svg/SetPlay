@@ -3115,14 +3115,29 @@ class ExampleRobolectricTest {
             )
             db.streamDao().insertStreamsBatch(listOf(ep1, ep2))
 
-            // Verify DAO fallback query
-            val daoNext = db.streamDao().getNextSeriesStreamFallback(
+            // Verify strictly series-scoped EpisodeResolver (cross-series DAO fallback removed in ADR-013)
+            val otherShow = StreamEntity(
+                id = 503L,
                 playlistId = playlistId,
+                streamId = 503L,
+                name = "EN | Dark S01E01",
+                streamType = "series",
                 categoryId = "cat_scifi",
-                currentStreamId = 501L
+                containerExtension = "mp4"
             )
-            assertNotNull(daoNext)
-            assertEquals(502L, daoNext?.streamId)
+            val resolvedNext = com.example.player.core.EpisodeResolver.resolveNextEpisode(
+                current = ep1,
+                candidates = listOf(ep1, ep2, otherShow)
+            )
+            assertNotNull(resolvedNext)
+            assertEquals(502L, resolvedNext?.streamId)
+            assertEquals(
+                null,
+                com.example.player.core.EpisodeResolver.resolveNextEpisode(
+                    current = ep2,
+                    candidates = listOf(ep1, ep2, otherShow)
+                )
+            )
 
             val playlist = db.playlistDao().getPlaylistById(playlistId)!!
             playerVm.setSeriesEpisodeQueue(listOf(ep1, ep2))
@@ -3131,19 +3146,19 @@ class ExampleRobolectricTest {
             assertEquals(502L, playerVm.uiState.value.nextSeriesEpisodeStream?.streamId)
             assertFalse(playerVm.uiState.value.showNextEpisodePrompt)
 
-            // Below 90% threshold -> prompt stays hidden
-            playerVm.evaluateSeriesUpNextTrigger(positionMs = 800_000L, durationMs = 1_000_000L)
+            // Outside final 30s window (91% = 90s remaining on 1000s episode) -> prompt stays hidden
+            playerVm.evaluateSeriesUpNextTrigger(positionMs = 910_000L, durationMs = 1_000_000L)
             assertFalse(playerVm.uiState.value.showNextEpisodePrompt)
 
-            // At 91% threshold -> prompt appears with 10s countdown
-            playerVm.evaluateSeriesUpNextTrigger(positionMs = 910_000L, durationMs = 1_000_000L)
+            // Inside final 30s window (25s remaining on 1000s episode) -> prompt appears with 10s countdown
+            playerVm.evaluateSeriesUpNextTrigger(positionMs = 975_000L, durationMs = 1_000_000L)
             assertTrue(playerVm.uiState.value.showNextEpisodePrompt)
             assertEquals(10, playerVm.uiState.value.nextEpisodeCountdownSec)
 
             // Cancel hides prompt and prevents re-triggering for the same episode
             playerVm.cancelNextEpisodePrompt()
             assertFalse(playerVm.uiState.value.showNextEpisodePrompt)
-            playerVm.evaluateSeriesUpNextTrigger(positionMs = 950_000L, durationMs = 1_000_000L)
+            playerVm.evaluateSeriesUpNextTrigger(positionMs = 990_000L, durationMs = 1_000_000L)
             assertFalse(playerVm.uiState.value.showNextEpisodePrompt)
 
             // Play Next Episode transitions seamlessly to S01E02

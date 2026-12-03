@@ -108,6 +108,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -151,7 +152,15 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.remote.WyzieSubtitleOption
 import com.example.data.repository.FootballMatch
+import androidx.compose.ui.platform.LocalDensity
 import com.example.ui.components.TvRightSideDrawer
+import com.example.ui.player.phone.DoubleTapSeekAccumulator
+import com.example.ui.player.phone.PhoneEdgeLevelBarHud
+import com.example.ui.player.phone.PhoneLiveChannelBrowserBottomSheet
+import com.example.ui.player.phone.PhoneSeriesEpisodesBottomSheet
+import com.example.ui.player.phone.PhoneTouchLockOverlay
+import com.example.ui.player.phone.RememberAndRestoreWindowBrightnessEffect
+import com.example.ui.player.phone.phoneSafeDragGestures
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.DarkGraphite
 import com.example.ui.theme.LiveRed
@@ -198,6 +207,19 @@ fun PlayerScreen(
     activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current),
     modifier: Modifier = Modifier
 ) {
+    if (activeEdition == SetPlayEdition.TV) {
+        com.example.ui.player.tv.TvPlayerScreen(
+            viewModel = viewModel,
+            playlist = playlist,
+            onBack = onBack,
+            onToggleFavorite = onToggleFavorite,
+            activeGoalAlert = activeGoalAlert,
+            onWatchGoalMatch = onWatchGoalMatch,
+            onDismissGoalAlert = onDismissGoalAlert,
+            modifier = modifier
+        )
+        return
+    }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val view = LocalView.current
@@ -261,43 +283,75 @@ fun PlayerScreen(
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    RememberAndRestoreWindowBrightnessEffect(activity)
+
     var showAudioSheet by remember { mutableStateOf(false) }
     var showSubtitleSheet by remember { mutableStateOf(false) }
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showCatchupSheet by remember { mutableStateOf(false) }
-    var showBufferSheet by remember { mutableStateOf(false) }
     var showSleepTimerSheet by remember { mutableStateOf(false) }
     var showFeedSwitcherSheet by remember { mutableStateOf(false) }
     var showLiveChannelZapperDrawer by remember { mutableStateOf(false) }
+    var showSeriesEpisodesSheet by remember { mutableStateOf(false) }
+    var touchLockPillPeekTick by remember { mutableIntStateOf(0) }
+    var isTouchLockPillVisible by remember { mutableStateOf(false) }
+
+    LaunchedEffect(uiState.isTouchLocked, touchLockPillPeekTick) {
+        if (uiState.isTouchLocked) {
+            isTouchLockPillVisible = true
+            delay(3_000L)
+            isTouchLockPillVisible = false
+        } else {
+            isTouchLockPillVisible = false
+        }
+    }
 
     val zapperChannelList by viewModel.zapperChannelList.collectAsStateWithLifecycle()
+    val tvBrowserState by viewModel.tvBrowserState.collectAsStateWithLifecycle()
+    val seriesEpisodes by viewModel.seriesEpisodes.collectAsStateWithLifecycle()
+    val isSeriesStream = uiState.currentStream?.streamType?.equals("series", ignoreCase = true) == true
+    LaunchedEffect(uiState.isLive, uiState.currentStream?.id, showLiveChannelZapperDrawer, uiState.isChannelZapperOpen) {
+        if (uiState.isLive && (showLiveChannelZapperDrawer || uiState.isChannelZapperOpen || tvBrowserState.categories.isEmpty())) {
+            viewModel.loadTvDualRailBrowser(playlist.id, uiState.currentStream)
+        }
+    }
+    val isSportsLive = remember(uiState.currentStream?.id, uiState.isLive, tvBrowserState.categories.size) {
+        viewModel.isCurrentStreamSportsChannel()
+    }
 
-    // Double-tap left/right VOD ripple state (-1 = left -10s, +1 = right +10s)
+    // Double-tap left/right VOD ripple state (-1 = left -10s, +1 = right +10s) backed by DoubleTapSeekAccumulator
+    val doubleTapAccumulator = remember { DoubleTapSeekAccumulator() }
     var doubleTapRippleSide by remember { mutableStateOf<Int?>(null) }
     var doubleTapAccumulatedSec by remember { mutableIntStateOf(0) }
     var doubleTapRippleTick by remember { mutableIntStateOf(0) }
 
     LaunchedEffect(doubleTapRippleTick) {
         if (doubleTapRippleSide != null) {
-            delay(650L)
+            delay(700L)
             doubleTapRippleSide = null
             doubleTapAccumulatedSec = 0
+            doubleTapAccumulator.reset()
         }
     }
 
     val playerFocusRequester = remember { FocusRequester() }
     var hasFocusedHudChild by remember { mutableStateOf(false) }
 
-    val hasOpenOverlayOrSheet = uiState.showSubtitleLanguagePrompt ||
-        uiState.isChannelZapperOpen ||
+    val hasOpenMenuDrawerOrZapper = uiState.isChannelZapperOpen ||
         showLiveChannelZapperDrawer ||
+        showSeriesEpisodesSheet ||
         showAudioSheet ||
         showSubtitleSheet ||
         showSpeedSheet ||
         showCatchupSheet ||
-        showBufferSheet ||
         showSleepTimerSheet ||
         showFeedSwitcherSheet
+
+    val hasOpenOverlayOrSheet = hasOpenMenuDrawerOrZapper
+
+    LaunchedEffect(hasOpenMenuDrawerOrZapper) {
+        viewModel.setOverlayDrawerOpen(hasOpenMenuDrawerOrZapper)
+    }
 
     LaunchedEffect(uiState.isControlsVisible, hasOpenOverlayOrSheet) {
         if (!uiState.isControlsVisible && !hasOpenOverlayOrSheet) {
@@ -342,13 +396,12 @@ fun PlayerScreen(
                     onToggleTvSettingsDrawer = if (activeEdition == SetPlayEdition.TV) {
                         {
                             val anyDrawerOpen = showAudioSheet || showSubtitleSheet || showSpeedSheet ||
-                                showCatchupSheet || showBufferSheet || showSleepTimerSheet || showFeedSwitcherSheet
+                                showCatchupSheet || showSleepTimerSheet || showFeedSwitcherSheet
                             if (anyDrawerOpen) {
                                 showAudioSheet = false
                                 showSubtitleSheet = false
                                 showSpeedSheet = false
                                 showCatchupSheet = false
-                                showBufferSheet = false
                                 showSleepTimerSheet = false
                                 showFeedSwitcherSheet = false
                             } else {
@@ -388,6 +441,9 @@ fun PlayerScreen(
                     AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 }
             },
+            onRelease = { playerView ->
+                playerView.player = null
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer(
@@ -398,14 +454,24 @@ fun PlayerScreen(
                 )
         )
 
-        // 2. Gesture Layer (Tap to show/hide controls; Phone-only: Double-Tap +/-10s with ripple, Left Swipe Brightness, Right Swipe Volume, Pinch Zoom)
+        // 2. Gesture Layer (Tap to show/hide controls; Phone-only: Double-Tap +/-10s/+20s/+30s with ripple, Safe GestureZones Brightness/Volume/Scrub, Pinch Zoom)
+        val currentVideoZoomScale by rememberUpdatedState(uiState.videoZoomScale)
+        val currentIsLive by rememberUpdatedState(uiState.isLive)
+        val currentIsTouchLocked by rememberUpdatedState(uiState.isTouchLocked)
+        val currentIsChannelZapperOpen by rememberUpdatedState(uiState.isChannelZapperOpen)
+        val densityValue = LocalDensity.current.density
+        val isLandscapeViewport = screenWidth >= screenHeight
+
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(uiState.isTouchLocked, uiState.isLive, activeEdition) {
+                .pointerInput(activeEdition) {
                     detectTapGestures(
                         onTap = {
-                            if (uiState.isChannelZapperOpen) {
+                            if (currentIsTouchLocked) {
+                                touchLockPillPeekTick++
+                                isTouchLockPillVisible = true
+                            } else if (currentIsChannelZapperOpen) {
                                 viewModel.toggleChannelZapper(false)
                             } else {
                                 viewModel.toggleControls()
@@ -413,75 +479,64 @@ fun PlayerScreen(
                         },
                         onDoubleTap = { offset ->
                             if (activeEdition != SetPlayEdition.PHONE) return@detectTapGestures
-                            if (!uiState.isTouchLocked && !uiState.isLive) {
-                                if (offset.x < screenWidth / 2f) {
-                                    viewModel.seekRelative(-10)
-                                    doubleTapAccumulatedSec = if (doubleTapRippleSide == -1) doubleTapAccumulatedSec + 10 else 10
-                                    doubleTapRippleSide = -1
-                                    doubleTapRippleTick++
-                                } else {
-                                    viewModel.seekRelative(10)
-                                    doubleTapAccumulatedSec = if (doubleTapRippleSide == 1) doubleTapAccumulatedSec + 10 else 10
-                                    doubleTapRippleSide = 1
-                                    doubleTapRippleTick++
-                                }
-                            } else if (!uiState.isTouchLocked && uiState.isLive) {
+                            if (currentIsTouchLocked) {
+                                touchLockPillPeekTick++
+                                isTouchLockPillVisible = true
+                                return@detectTapGestures
+                            }
+                            if (!currentIsLive) {
+                                val sign = if (offset.x < screenWidth / 2f) -1 else +1
+                                val cumulativeSec = doubleTapAccumulator.onSeekTap(
+                                    directionSign = sign,
+                                    nowMs = System.currentTimeMillis()
+                                )
+                                viewModel.seekRelative(if (sign < 0) -10L else 10L)
+                                doubleTapAccumulatedSec = kotlin.math.abs(cumulativeSec.toInt()).coerceAtLeast(10)
+                                doubleTapRippleSide = sign
+                                doubleTapRippleTick++
+                            } else {
                                 viewModel.toggleAspectRatio()
                             }
                         }
                     )
                 }
-                .pointerInput(uiState.isTouchLocked, activeEdition) {
-                    if (activeEdition != SetPlayEdition.PHONE || uiState.isTouchLocked) return@pointerInput
+                .pointerInput(activeEdition) {
+                    if (activeEdition != SetPlayEdition.PHONE) return@pointerInput
                     detectTransformGestures { _, pan, zoom, _ ->
-                        if (abs(zoom - 1.0f) > 0.01f || uiState.videoZoomScale > 1.02f) {
+                        if (currentIsTouchLocked) return@detectTransformGestures
+                        if (abs(zoom - 1.0f) > 0.01f || currentVideoZoomScale > 1.02f) {
                             viewModel.onTransformGesture(zoom, pan.x, pan.y)
                         }
                     }
                 }
-                .pointerInput(uiState.isTouchLocked, uiState.isLive, activeEdition) {
-                    if (activeEdition != SetPlayEdition.PHONE || uiState.isTouchLocked) return@pointerInput
-                    var totalDragY = 0f
-                    var totalDragX = 0f
-                    var isHorizontal = false
-                    detectDragGestures(
-                        onDragStart = {
-                            totalDragY = 0f
-                            totalDragX = 0f
-                            isHorizontal = false
-                        },
-                        onDragEnd = {
-                            if (isHorizontal) {
-                                viewModel.onScrubComplete()
-                            }
-                        },
-                        onDragCancel = {
-                            if (isHorizontal) {
-                                viewModel.onScrubComplete()
-                            }
-                        },
-                        onDrag = { change, dragAmount ->
-                            if (uiState.videoZoomScale > 1.05f) return@detectDragGestures
-                            change.consume()
-                            totalDragX += dragAmount.x
-                            totalDragY += dragAmount.y
-
-                            if (!uiState.isLive && abs(totalDragX) > abs(totalDragY) && abs(totalDragX) > 24f) {
-                                isHorizontal = true
-                                val scrubDeltaSec = (dragAmount.x / 10f).toLong()
-                                viewModel.onScrubSwipe(scrubDeltaSec)
-                            } else if (!isHorizontal && abs(totalDragY) > 6f) {
-                                val positionX = change.position.x
-                                val normalizedDelta = -dragAmount.y / screenHeight
-                                if (positionX < screenWidth * 0.45f) {
-                                    viewModel.onBrightnessSwipe(normalizedDelta, activity)
-                                } else if (positionX > screenWidth * 0.55f) {
-                                    viewModel.onVolumeSwipeRatio(normalizedDelta)
-                                }
-                            }
-                        }
-                    )
-                }
+                .phoneSafeDragGestures(
+                    enabled = activeEdition == SetPlayEdition.PHONE,
+                    isTouchLocked = currentIsTouchLocked,
+                    isZoomedIn = currentVideoZoomScale > 1.05f,
+                    isLive = currentIsLive,
+                    isLandscape = isLandscapeViewport,
+                    screenWidthPx = screenWidth,
+                    screenHeightPx = screenHeight,
+                    density = densityValue,
+                    topSystemGestureInsetPx = 0f,
+                    bottomSystemGestureInsetPx = 0f,
+                    leftSystemGestureInsetPx = 0f,
+                    rightSystemGestureInsetPx = 0f,
+                    videoBoxTopPx = 0f,
+                    videoBoxBottomPx = screenHeight,
+                    onBrightnessDelta = { delta ->
+                        viewModel.onBrightnessSwipe(delta, activity)
+                    },
+                    onVolumeDelta = { delta ->
+                        viewModel.onVolumeSwipeRatio(delta)
+                    },
+                    onScrubDeltaSeconds = { sec ->
+                        viewModel.onScrubSwipe(sec)
+                    },
+                    onScrubFinished = {
+                        viewModel.onScrubComplete()
+                    }
+                )
         )
 
         // 2b. Double-Tap Left/Right Seek Ripple Indicator (-10s / +10s) on VOD Playback
@@ -593,248 +648,8 @@ fun PlayerScreen(
             }
         }
 
-        // 3b. Floating Auto-Prompt: "Subtitles — Choose Your Language" (Movies & Series)
-        var promptRemainingSeconds by remember(uiState.showSubtitleLanguagePrompt, uiState.currentStream?.id) {
-            mutableIntStateOf(uiState.subtitlePromptRemainingSeconds.coerceAtLeast(1))
-        }
-        LaunchedEffect(uiState.subtitlePromptRemainingSeconds) {
-            if (uiState.subtitlePromptRemainingSeconds in 0..12) {
-                promptRemainingSeconds = uiState.subtitlePromptRemainingSeconds
-            }
-        }
-        LaunchedEffect(uiState.showSubtitleLanguagePrompt, uiState.currentStream?.id) {
-            if (!uiState.isLive && uiState.showSubtitleLanguagePrompt) {
-                promptRemainingSeconds = uiState.subtitlePromptRemainingSeconds.coerceIn(1, 12)
-                while (promptRemainingSeconds > 0 && uiState.showSubtitleLanguagePrompt) {
-                    delay(1_000L)
-                    promptRemainingSeconds--
-                }
-                if (promptRemainingSeconds <= 0 && uiState.showSubtitleLanguagePrompt) {
-                    viewModel.dismissSubtitleLanguagePrompt()
-                }
-            }
-        }
+        // (12s start-of-playback subtitle language prompt removed per T-047: persisted TrackSelectionParameters applied silently)
 
-        if (!uiState.isLive && uiState.showSubtitleLanguagePrompt) {
-            val coreLanguagePills = listOf(
-                Triple("ar", "🇸🇦", "Arabic"),
-                Triple("en", "🇬🇧", "English"),
-                Triple("fr", "🇫🇷", "Français"),
-                Triple("es", "🇪🇸", "Español"),
-                Triple("tr", "🇹🇷", "Türkçe")
-            )
-            val coreCodes = coreLanguagePills.map { it.first }.toSet()
-            val extraLanguagePills = uiState.wyzieLanguageGroups
-                .filter { it.languageCode.lowercase(Locale.ROOT) !in coreCodes }
-                .map { group ->
-                    Triple(
-                        group.languageCode,
-                        group.flagEmoji,
-                        group.languageDisplay.substringBefore(" (").trim().ifBlank { group.languageCode.uppercase(Locale.ROOT) }
-                    )
-                }
-            val preferredLang = uiState.lastSelectedSubtitleLanguageCode?.lowercase(Locale.ROOT)
-            val allLanguagePills = (coreLanguagePills + extraLanguagePills).sortedByDescending { (code, _, _) ->
-                preferredLang != null && code.equals(preferredLang, ignoreCase = true)
-            }
-
-            Surface(
-                color = Color(0xEB0A0E17),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.45f)),
-                shadowElevation = 14.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(
-                        start = 20.dp,
-                        end = 20.dp,
-                        bottom = if (uiState.isControlsVisible && !uiState.isTouchLocked) 96.dp else 28.dp
-                    )
-                    .widthIn(max = 560.dp)
-                    .onFocusChanged { focusState ->
-                        if (focusState.hasFocus) {
-                            hasFocusedHudChild = true
-                        }
-                    }
-                    .testTag("subtitle_language_prompt_card")
-            ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Subtitles,
-                                    contentDescription = "Subtitles",
-                                    tint = AmberGold,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "Subtitles — Choose Your Language",
-                                    color = PlayerTextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                if (uiState.isSearchingOnlineSubtitles) {
-                                    CircularProgressIndicator(
-                                        color = AmberGold,
-                                        strokeWidth = 1.8.dp,
-                                        modifier = Modifier.size(13.dp)
-                                    )
-                                }
-                            }
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Surface(
-                                    color = Color.White.copy(alpha = 0.08f),
-                                    shape = RoundedCornerShape(50),
-                                    border = BorderStroke(0.6.dp, AmberGold.copy(alpha = 0.35f)),
-                                    modifier = Modifier.testTag("subtitle_prompt_countdown_badge")
-                                ) {
-                                    Text(
-                                        text = "${promptRemainingSeconds}s",
-                                        color = PaleGold,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        style = TabularNumeralTextStyle,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                    )
-                                }
-                                Text(
-                                    text = "All Options ›",
-                                    color = AmberGold,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .tvFocusablePill(
-                                            accentColor = AmberGold,
-                                            shape = RoundedCornerShape(8.dp),
-                                            onClick = {
-                                                viewModel.dismissSubtitleLanguagePrompt()
-                                                showSubtitleSheet = true
-                                                if (uiState.wyzieLanguageGroups.isEmpty() && !uiState.isSearchingOnlineSubtitles) {
-                                                    viewModel.searchOnlineSubtitles()
-                                                }
-                                            }
-                                        )
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        allLanguagePills.forEach { (code, flag, name) ->
-                            val isPreferred = preferredLang != null && code.equals(preferredLang, ignoreCase = true)
-                            val matchingGroup = uiState.wyzieLanguageGroups.find {
-                                it.languageCode.equals(code, ignoreCase = true)
-                            }
-                            val countSuffix = matchingGroup?.options?.size?.takeIf { it > 0 }?.let { " ($it)" } ?: ""
-                            Surface(
-                                color = if (isPreferred) Color(0xFF1F2418) else Color(0xFF141C2B),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(
-                                    width = if (isPreferred) 1.5.dp else 1.dp,
-                                    color = when {
-                                        isPreferred -> AmberGold
-                                        matchingGroup != null -> AmberGold.copy(alpha = 0.55f)
-                                        else -> Color(0x26FFFFFF)
-                                    }
-                                ),
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .tvFocusablePill(
-                                        accentColor = AmberGold,
-                                        shape = RoundedCornerShape(50),
-                                        onClick = { viewModel.chooseSubtitleLanguageFromPrompt(code) }
-                                    )
-                                    .testTag("subtitle_prompt_lang_$code")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(text = flag, fontSize = 13.sp)
-                                    Text(
-                                        text = "$name$countSuffix",
-                                        color = if (isPreferred) PaleGold else PlayerTextPrimary,
-                                        fontSize = 12.sp,
-                                        fontWeight = if (isPreferred) FontWeight.ExtraBold else FontWeight.SemiBold
-                                    )
-                                    if (isPreferred) {
-                                        Text(
-                                            text = "★ Preferred",
-                                            color = AmberGold,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        // Off Pill
-                        Surface(
-                            color = Color(0xFF1A1418),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(1.dp, Color(0x33FF6B6B)),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(50))
-                                .tvFocusablePill(
-                                    accentColor = LiveRed,
-                                    shape = RoundedCornerShape(50),
-                                    onClick = { viewModel.chooseSubtitleLanguageFromPrompt(null) }
-                                )
-                                .testTag("subtitle_prompt_lang_off")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Text(text = "🚫", fontSize = 12.sp)
-                                Text(
-                                    text = "Off",
-                                    color = PlayerTextSecondary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            }
-                        }
-                    }
-                    }
-
-                    // 12-Second Countdown Progress Bar along bottom edge of prompt card
-                    LinearProgressIndicator(
-                        progress = { (promptRemainingSeconds.toFloat() / 12f).coerceIn(0f, 1f) },
-                        color = AmberGold,
-                        trackColor = Color.White.copy(alpha = 0.08f),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(2.5.dp)
-                    )
-                }
-            }
-        }
 
         // 3c. Brief Confirmation Pill When Online Subtitles Activate
         if (!uiState.isLive && !uiState.subtitleActivationBannerMessage.isNullOrBlank()) {
@@ -873,9 +688,9 @@ fun PlayerScreen(
             }
         }
 
-        // 3d. Flagship In-Player Live Goal Alert Banner (5-second Frosted Glass at Top-Right)
+        // 3d. Flagship In-Player Live Goal Alert Banner (strictly Live Sport channels per D4)
         AnimatedVisibility(
-            visible = activeGoalAlert != null,
+            visible = isSportsLive && activeGoalAlert != null,
             enter = fadeIn(tween(200)) + slideInHorizontally(initialOffsetX = { it / 2 }),
             exit = fadeOut(tween(200)) + slideOutHorizontally(targetOffsetX = { it / 2 }),
             modifier = Modifier
@@ -1132,27 +947,96 @@ fun PlayerScreen(
             }
         }
 
-        // 4. Minimal Gesture Feedback Pill (only visible while swiping Brightness, Volume, or Scrubbing)
-        if (uiState.gestureBrightness != null) {
-            MinimalGesturePill(
-                icon = Icons.Default.BrightnessMedium,
-                label = "${uiState.brightnessPercent}%",
-                progress = uiState.brightnessPercent / 100f,
-                isBoosted = false,
-                modifier = Modifier.align(Alignment.Center)
-            )
+        // 3h. Series Complete / "Back to Episodes" Card (when series finale ends with no next episode)
+        val backToEpisodesFocusRequester = remember { FocusRequester() }
+        LaunchedEffect(uiState.isSeriesComplete, activeEdition) {
+            if (uiState.isSeriesComplete && activeEdition == SetPlayEdition.TV) {
+                runCatching { backToEpisodesFocusRequester.requestFocus() }
+            }
+        }
+        AnimatedVisibility(
+            visible = uiState.isSeriesComplete && !uiState.showNextEpisodePrompt,
+            enter = fadeIn(tween(200)) + slideInHorizontally(initialOffsetX = { it / 2 }),
+            exit = fadeOut(tween(200)) + slideOutHorizontally(targetOffsetX = { it / 2 }),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .displayCutoutPadding()
+                .padding(
+                    end = 24.dp,
+                    start = 24.dp,
+                    bottom = if (uiState.isControlsVisible && !uiState.isTouchLocked) 104.dp else 32.dp
+                )
+                .testTag("player_series_complete_card")
+        ) {
+            Surface(
+                color = Color(0xF20B1622),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.2.dp, AmberGold),
+                shadowElevation = 16.dp,
+                modifier = Modifier.widthIn(max = 360.dp)
+            ) {
+                Column(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = "End of Series",
+                        color = PlayerTextPrimary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                    Surface(
+                        color = AmberGold,
+                        shape = RoundedCornerShape(50),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(50))
+                            .focusRequester(backToEpisodesFocusRequester)
+                            .tvFocusablePill(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(50),
+                                onClick = onBack
+                            )
+                            .testTag("player_back_to_episodes_btn")
+                    ) {
+                        Text(
+                            text = "Back to Episodes",
+                            color = Color.Black,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+            }
         }
 
-        if (uiState.gestureVolume != null) {
-            val volPct = uiState.gestureVolume!!
-            MinimalGesturePill(
-                icon = if (volPct == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                label = "$volPct%",
-                progress = (volPct / 200f).coerceIn(0f, 1f),
-                isBoosted = volPct > 100,
-                modifier = Modifier.align(Alignment.Center)
-            )
-        }
+        // 4. Edge-Anchored Vertical Level Bar HUD (Brightness Left / Volume Right) + Center Scrub Pill
+        PhoneEdgeLevelBarHud(
+            visible = uiState.gestureBrightness != null,
+            icon = Icons.Default.BrightnessMedium,
+            label = "${uiState.brightnessPercent}%",
+            progressFraction = uiState.brightnessPercent / 100f,
+            isBoosted = false,
+            isLeftEdge = true,
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 24.dp)
+                .testTag("phone_brightness_level_hud")
+        )
+
+        val volPct = uiState.gestureVolume ?: uiState.volumePercent
+        PhoneEdgeLevelBarHud(
+            visible = uiState.gestureVolume != null,
+            icon = if (volPct == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+            label = "$volPct%",
+            progressFraction = (volPct / 200f).coerceIn(0f, 1f),
+            isBoosted = volPct > 100,
+            isLeftEdge = false,
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 24.dp)
+                .testTag("phone_volume_level_hud")
+        )
 
         if (uiState.gestureSeekSeconds != null) {
             val sec = uiState.gestureSeekSeconds!!
@@ -1251,39 +1135,15 @@ fun PlayerScreen(
             }
         }
 
-        // 7. Touch Lock Capsule (Phone & Tablet touch edition only)
-        if (shouldShowMobilePlayerControls(activeEdition) && uiState.isTouchLocked && uiState.isControlsVisible) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .displayCutoutPadding()
-                    .padding(20.dp)
-            ) {
-                Surface(
-                    color = Color(0xCC000000),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.3f)),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .clickable { viewModel.toggleTouchLock() }
-                        .testTag("player_unlock_touch_button")
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Lock, contentDescription = "Unlock", tint = AmberGold, modifier = Modifier.size(16.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Screen Locked • Tap to Unlock",
-                            color = Color.White,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
+        // 7. 600ms Long-Press Touch Lock Capsule (Phone & Tablet touch edition only)
+        PhoneTouchLockOverlay(
+            visible = shouldShowMobilePlayerControls(activeEdition) &&
+                uiState.isTouchLocked &&
+                (isTouchLockPillVisible || uiState.isControlsVisible),
+            onUnlockControls = {
+                viewModel.toggleTouchLock()
             }
-        }
+        )
 
         // 8. Clean, Simple, Professional Cinema Player Controls Overlay
         AnimatedVisibility(
@@ -1734,11 +1594,8 @@ fun PlayerScreen(
                                     label = subLabel,
                                     isActive = hasActiveSub,
                                     onClick = {
-                                        viewModel.dismissSubtitleLanguagePrompt()
                                         showSubtitleSheet = true
-                                        if (uiState.wyzieLanguageGroups.isEmpty() && !uiState.isSearchingOnlineSubtitles) {
-                                            viewModel.searchOnlineSubtitles()
-                                        }
+                                        viewModel.onSubtitlesMenuOpened()
                                     },
                                     modifier = Modifier.testTag("player_subtitle_tracks")
                                 )
@@ -1780,18 +1637,28 @@ fun PlayerScreen(
                                     modifier = Modifier.testTag("player_catchup_button")
                                 )
 
-                                val htRem = uiState.halftimeTimerRemainingSeconds
-                                val htLabel = if (htRem != null && htRem > 0) {
-                                    String.format(Locale.US, "%02d:%02d HT", htRem / 60, htRem % 60)
-                                } else {
-                                    "15m HT Timer"
+                                if (isSportsLive) {
+                                    val htRem = uiState.halftimeTimerRemainingSeconds
+                                    val htLabel = if (htRem != null && htRem > 0) {
+                                        String.format(Locale.US, "%02d:%02d HT", htRem / 60, htRem % 60)
+                                    } else {
+                                        "15m HT Timer"
+                                    }
+                                    PrimaryLabeledHudPill(
+                                        icon = Icons.Default.Timer,
+                                        label = htLabel,
+                                        isActive = htRem != null && htRem > 0,
+                                        onClick = { viewModel.startOrToggleHalftimeTimer() },
+                                        modifier = Modifier.testTag("player_halftime_timer_button")
+                                    )
                                 }
+                            } else if (isSeriesStream && seriesEpisodes.isNotEmpty()) {
                                 PrimaryLabeledHudPill(
-                                    icon = Icons.Default.Timer,
-                                    label = htLabel,
-                                    isActive = htRem != null && htRem > 0,
-                                    onClick = { viewModel.startOrToggleHalftimeTimer() },
-                                    modifier = Modifier.testTag("player_halftime_timer_button")
+                                    icon = Icons.Default.Tv,
+                                    label = "Episodes (${seriesEpisodes.size})",
+                                    isActive = showSeriesEpisodesSheet,
+                                    onClick = { showSeriesEpisodesSheet = true },
+                                    modifier = Modifier.testTag("phone_player_episodes_button")
                                 )
                             }
                         }
@@ -1831,21 +1698,6 @@ fun PlayerScreen(
                                 )
                             }
 
-                            // Buffer Mode
-                            val bufferBadge = when (uiState.bufferProfile) {
-                                BufferProfile.FAST_ZAP -> "FAST"
-                                BufferProfile.BALANCED -> null
-                                BufferProfile.STABLE_4K -> "4K"
-                            }
-                            CompactIconHudPill(
-                                icon = Icons.Default.Memory,
-                                contentDescription = "Stream Buffer",
-                                badgeText = bufferBadge,
-                                isActive = uiState.bufferProfile != BufferProfile.BALANCED,
-                                onClick = { showBufferSheet = true },
-                                modifier = Modifier.testTag("player_buffer_button")
-                            )
-
                             // Sleep Timer
                             CompactIconHudPill(
                                 icon = Icons.Default.Bedtime,
@@ -1883,134 +1735,42 @@ fun PlayerScreen(
             }
         }
 
-        // 8b. 10-Foot & Touch Live TV Channel Zapper Left Sidebar (`player_live_channel_zapper_drawer`)
-        if (showLiveChannelZapperDrawer && isLiveMode) {
-            val channelsToRender = when {
-                zapperChannelList.isNotEmpty() -> zapperChannelList
-                uiState.siblingChannels.isNotEmpty() -> uiState.siblingChannels
-                uiState.currentStream != null -> listOf(uiState.currentStream!!)
-                else -> emptyList()
+        // 8b. Phone Live TV 60%-height Bottom Sheet (expandable to 100%, category chips + search + pinned active channel)
+        PhoneLiveChannelBrowserBottomSheet(
+            visible = (showLiveChannelZapperDrawer || uiState.isChannelZapperOpen) && isLiveMode,
+            browserState = tvBrowserState,
+            siblingFallbackChannels = if (zapperChannelList.isNotEmpty()) zapperChannelList else uiState.siblingChannels,
+            currentStream = uiState.currentStream,
+            onSelectCategory = { catId ->
+                viewModel.onTvBrowserCategoryFocused(playlist.id, catId, debounceMs = 0L)
+            },
+            onSearchQueryChanged = { query ->
+                viewModel.setTvBrowserSearchQuery(playlist.id, query)
+            },
+            onSelectChannel = { channel ->
+                showLiveChannelZapperDrawer = false
+                viewModel.toggleChannelZapper(false)
+                viewModel.playStream(channel, playlist)
+            },
+            onDismiss = {
+                showLiveChannelZapperDrawer = false
+                viewModel.toggleChannelZapper(false)
             }
-            TvLiveChannelZapperOverlay(
-                channels = channelsToRender,
-                currentStreamId = uiState.currentStream?.streamId ?: -1L,
-                onSelectChannel = { channel ->
-                    viewModel.playStream(channel, playlist)
-                },
-                onClose = { showLiveChannelZapperDrawer = false },
-                modifier = Modifier.align(Alignment.CenterStart)
-            )
-        }
+        )
 
-        // 9. Quick Channel Zapper Drawer (Live TV)
-        AnimatedVisibility(
-            visible = uiState.isChannelZapperOpen,
-            enter = slideInHorizontally(initialOffsetX = { it }),
-            exit = slideOutHorizontally(targetOffsetX = { it }),
-            modifier = Modifier.align(Alignment.CenterEnd)
-        ) {
-            Surface(
-                color = Color(0xF210131A),
-                modifier = Modifier
-                    .width(290.dp)
-                    .fillMaxHeight()
-                    .testTag("in_player_channel_zapper")
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .displayCutoutPadding()
-                        .padding(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Channels (${uiState.siblingChannels.size})",
-                            color = PlayerTextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Text(
-                            text = "Close",
-                            color = AmberGold,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            modifier = Modifier
-                                .clickable { viewModel.toggleChannelZapper(false) }
-                                .padding(4.dp)
-                        )
-                    }
-
-                    Spacer(modifier = Modifier.height(12.dp))
-
-                    LazyColumn(
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        items(uiState.siblingChannels, key = { it.id }) { ch ->
-                            val isCurrent = ch.id == uiState.currentStream?.id
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(
-                                        if (isCurrent) AmberGold.copy(alpha = 0.18f) else PlayerSheetCardBg
-                                    )
-                                    .border(
-                                        width = if (isCurrent) 1.dp else 0.dp,
-                                        color = if (isCurrent) AmberGold else Color.Transparent,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .tvFocusableControl(
-                                        accentColor = AmberGold,
-                                        shape = RoundedCornerShape(8.dp),
-                                        onClick = {
-                                            viewModel.playStream(ch, playlist)
-                                            viewModel.toggleChannelZapper(false)
-                                        }
-                                    )
-                                    .padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(32.dp)
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Color.Black.copy(alpha = 0.35f)),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    if (ch.streamIcon.isNotEmpty()) {
-                                        AsyncImage(
-                                            model = ch.streamIcon,
-                                            contentDescription = ch.name,
-                                            contentScale = ContentScale.Fit,
-                                            modifier = Modifier
-                                                .fillMaxSize()
-                                                .padding(2.dp)
-                                        )
-                                    } else {
-                                        Icon(Icons.Default.Tv, contentDescription = null, tint = PlayerTextSecondary, modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Text(
-                                    text = ch.name,
-                                    color = if (isCurrent) AmberGold else PlayerTextPrimary,
-                                    fontSize = 13.sp,
-                                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                            }
-                        }
-                    }
-                }
+        // 9. Phone Series Episode Selector Bottom Sheet (season chips + highlighted active episode)
+        PhoneSeriesEpisodesBottomSheet(
+            visible = showSeriesEpisodesSheet && isSeriesStream && seriesEpisodes.isNotEmpty(),
+            episodes = seriesEpisodes,
+            currentStream = uiState.currentStream,
+            onSelectEpisode = { episode ->
+                showSeriesEpisodesSheet = false
+                viewModel.playStream(episode, playlist)
+            },
+            onDismiss = {
+                showSeriesEpisodesSheet = false
             }
-        }
+        )
     }
 
     // =================================================================================
@@ -2062,8 +1822,8 @@ fun PlayerScreen(
                 Spacer(modifier = Modifier.height(8.dp))
                 if (uiState.audioTracks.isEmpty()) {
                     Text(
-                        text = "Default Audio Track",
-                        color = PlayerTextSecondary,
+                        text = uiState.unsupportedAudioNotice ?: "Default Audio Track",
+                        color = if (uiState.unsupportedAudioNotice != null) LiveRed else PlayerTextSecondary,
                         fontSize = 14.sp,
                         modifier = Modifier.padding(vertical = 8.dp)
                     )
@@ -2262,58 +2022,8 @@ fun PlayerScreen(
         }
     }
 
-    // 4. Buffer Profile Sheet / TV Right-Side Drawer
-    if (showBufferSheet) {
-        PlayerAdaptiveOverlayContainer(
-            activeEdition = activeEdition,
-            title = "Stream Buffer",
-            subtitle = "Choose playback buffer profile",
-            onDismiss = { showBufferSheet = false }
-        ) {
-            Column(
-                modifier = Modifier
-                    .padding(horizontal = if (activeEdition == SetPlayEdition.TV) 0.dp else 20.dp, vertical = 8.dp)
-                    .navigationBarsPadding()
-            ) {
-                if (activeEdition != SetPlayEdition.TV) {
-                    Text("Stream Buffer", color = PlayerTextPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(modifier = Modifier.height(10.dp))
-                }
-                BufferProfile.entries.forEach { profile ->
-                    val isSelected = uiState.bufferProfile == profile
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .tvFocusableControl(
-                                accentColor = AmberGold,
-                                shape = RoundedCornerShape(10.dp),
-                                onClick = {
-                                    viewModel.setBufferProfile(profile)
-                                    showBufferSheet = false
-                                }
-                            )
-                            .padding(horizontal = 8.dp, vertical = 12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = profile.label,
-                                color = if (isSelected) AmberGold else PlayerTextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal
-                            )
-                            Text(text = profile.description, color = PlayerTextSecondary, fontSize = 12.sp)
-                        }
-                        if (isSelected) {
-                            Icon(Icons.Default.Check, contentDescription = null, tint = AmberGold, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-                Spacer(modifier = Modifier.height(12.dp))
-            }
-        }
-    }
+    // (Buffer Profile moved to Playback Settings in PlaylistsScreen per T-047)
+
 
     // 5. Sleep Timer & 15m Halftime Explorer Sheet / TV Right-Side Drawer
     if (showSleepTimerSheet) {
@@ -2935,7 +2645,7 @@ private fun MinimalGesturePill(
  */
 @ExperimentalMaterial3Api
 @Composable
-private fun WyzieSubtitleStudioSheet(
+internal fun WyzieSubtitleStudioSheet(
     uiState: PlayerUiState,
     onDismiss: () -> Unit,
     onSearchCustom: (String, Int?, Int?) -> Unit,
@@ -3444,7 +3154,7 @@ private fun SmallTextButton(
     }
 }
 
-private fun formatTime(millis: Long): String {
+internal fun formatTime(millis: Long): String {
     val totalSeconds = (millis / 1000).coerceAtLeast(0)
     val seconds = totalSeconds % 60
     val minutes = (totalSeconds / 60) % 60
