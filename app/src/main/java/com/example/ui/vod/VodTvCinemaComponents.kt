@@ -77,8 +77,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -143,7 +145,8 @@ internal fun TvVodTopControlStrip(
     onToggleViewMode: () -> Unit,
     onSyncCatalog: () -> Unit,
     modifier: Modifier = Modifier,
-    onDismissPendingUpdate: () -> Unit = {}
+    onDismissPendingUpdate: () -> Unit = {},
+    isCatalogUpdating: Boolean = false
 ) {
     val categoryButtonLabel = if (selectedCategoryId == null) {
         if (isMovies) "Categories • All Movies" else "Categories • All Series"
@@ -424,6 +427,14 @@ internal fun TvVodTopControlStrip(
                         }
                     }
                 }
+            }
+
+            if (isCatalogUpdating) {
+                VodCatalogUpdatingChip(
+                    sectionSurface = sectionSurface,
+                    sectionHighlight = sectionHighlight,
+                    isTv = true
+                )
             }
 
             Spacer(modifier = Modifier.weight(1f))
@@ -1296,6 +1307,7 @@ internal fun TvLiveBackdropBanner(
 /**
  * 10-Foot Continue Watching Horizontal Shelf for Android TV Discovery Home.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun TvContinueWatchingShelfRow(
     items: List<StreamEntity>,
@@ -1346,6 +1358,7 @@ internal fun TvContinueWatchingShelfRow(
         Spacer(modifier = Modifier.height(10.dp))
 
         LazyRow(
+            modifier = Modifier.focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -1474,6 +1487,7 @@ internal fun TvContinueWatchingShelfRow(
  * 10-Foot Android TV Horizontal Discovery Shelf with `144.dp`-wide 2:3 poster cards,
  * `1.06f` focus scaling, bright focus borders, and live backdrop focus tracking.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun TvDiscoveryShelfRow(
     shelf: VodDiscoveryShelf,
@@ -1572,6 +1586,7 @@ internal fun TvDiscoveryShelfRow(
 
         LazyRow(
             state = rowState,
+            modifier = Modifier.focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -1580,9 +1595,6 @@ internal fun TvDiscoveryShelfRow(
                 val cleanTitle = remember(stream.name) { VodGroupingNormalizer.extractCleanDisplayTitle(stream.name) }
                 val ratingLabel = remember(stream.ratingNumeric, grouped.versionCount) {
                     formatNormalizedRating(stream, grouped.versionCount)
-                }
-                val showTrendingBadge = remember(stream.ratingNumeric, grouped.versionCount) {
-                    isTrendingPlaceholderRating(stream, grouped.versionCount)
                 }
 
                 Column(
@@ -1677,24 +1689,6 @@ internal fun TvDiscoveryShelfRow(
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
-                            }
-                        } else if (showTrendingBadge) {
-                            Surface(
-                                color = sectionBaseBg.copy(alpha = 0.88f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(0.7.dp, sectionHighlight.copy(alpha = 0.68f)),
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(7.dp)
-                            ) {
-                                Text(
-                                    text = "TRENDING",
-                                    color = sectionHighlight,
-                                    fontSize = 8.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.5.sp,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
                             }
                         }
 
@@ -2082,6 +2076,7 @@ internal fun TvVersionSelectorDrawer(
  * D-Pad focusable stacked box-set cards (`luxuryFocusableCard`) with poster art, franchise title,
  * and movie count pill.
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun TvCollectionsShelfRow(
     collections: List<VodCollectionEntity>,
@@ -2140,6 +2135,7 @@ internal fun TvCollectionsShelfRow(
         Spacer(modifier = Modifier.height(6.dp))
 
         LazyRow(
+            modifier = Modifier.focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {

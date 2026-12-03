@@ -23,6 +23,7 @@ import com.example.data.sync.SyncStage
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
 import com.example.data.sync.TaskPriority
+import com.example.data.sync.TitleIdentityEngine
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
 import kotlinx.coroutines.Job
@@ -35,7 +36,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
@@ -73,6 +74,7 @@ data class CategorizedVodItem(
 
 sealed class VodShelfFilter {
     data object RecentlyAdded : VodShelfFilter()
+    data object InYourLanguage : VodShelfFilter()
     data object TopRated : VodShelfFilter()
     data object Recommended : VodShelfFilter()
     data class Genre(val keyword: String) : VodShelfFilter()
@@ -206,8 +208,11 @@ internal fun formatSyncStatsSubtitle(telemetry: SyncTelemetry): String {
 }
 
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
-class VodViewModel(application: Application) : AndroidViewModel(application) {
-    val repository = IptvRepository.getInstance(application)
+class VodViewModel internal constructor(
+    application: Application,
+    val repository: IptvRepository
+) : AndroidViewModel(application) {
+    constructor(application: Application) : this(application, IptvRepository.getInstance(application))
 
     private val indexedTriggerGuard = ConcurrentHashMap.newKeySet<String>()
     private val autoSectionRecoveryGuard = ConcurrentHashMap.newKeySet<String>()
@@ -491,6 +496,11 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeMovieCollection = MutableStateFlow<VodCollectionEntity?>(null)
     val activeMovieCollection: StateFlow<VodCollectionEntity?> = _activeMovieCollection.asStateFlow()
 
+    private val _selectedSeriesEpisodeStates = MutableStateFlow<Map<Pair<Int, Int>, EpisodeResumeInfo>>(emptyMap())
+    val selectedSeriesEpisodeStates: StateFlow<Map<Pair<Int, Int>, EpisodeResumeInfo>> = _selectedSeriesEpisodeStates.asStateFlow()
+
+    private val backfilledPlaylistIds = ConcurrentHashMap.newKeySet<Long>()
+
     // Persisted per-section SyncTelemetry (survives app restarts, backgrounding, and process death)
     val movieSyncTelemetry: StateFlow<SyncTelemetry> = repository.activePlaylist
         .flatMapLatest { playlist ->
@@ -527,6 +537,27 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         seriesSyncTelemetry
     ) { trigger, telemetry ->
         trigger || telemetry.isActive
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    // Non-blanking stale-while-revalidate updating indicators (Phone + TV compact chip)
+    val isMoviesCatalogUpdating: StateFlow<Boolean> = combine(
+        repository.moviesPipelineState,
+        movieSyncTelemetry
+    ) { pipeline, telemetry ->
+        pipeline.phase == VodPipelinePhase.DOWNLOADING ||
+            pipeline.phase == VodPipelinePhase.ORGANIZING ||
+            telemetry.status == SyncStatus.RUNNING ||
+            telemetry.status == SyncStatus.PENDING
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
+
+    val isSeriesCatalogUpdating: StateFlow<Boolean> = combine(
+        repository.seriesPipelineState,
+        seriesSyncTelemetry
+    ) { pipeline, telemetry ->
+        pipeline.phase == VodPipelinePhase.DOWNLOADING ||
+            pipeline.phase == VodPipelinePhase.ORGANIZING ||
+            telemetry.status == SyncStatus.RUNNING ||
+            telemetry.status == SyncStatus.PENDING
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000L), false)
 
     private val _movieBannerState = MutableStateFlow(VodSyncBannerState())
@@ -612,6 +643,15 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
                     cancelExistingAutoClear = { seriesBannerAutoClearJob?.cancel() },
                     setAutoClearJob = { job -> seriesBannerAutoClearJob = job }
                 )
+            }
+        }
+        viewModelScope.launch {
+            repository.activePlaylist.collect { playlist ->
+                if (playlist != null && playlist.id > 0L && backfilledPlaylistIds.add(playlist.id)) {
+                    runCatching {
+                        repository.backfillTitleUserStateIfNeeded(playlist.id)
+                    }
+                }
             }
         }
     }
@@ -914,7 +954,18 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         val key = "${playlistId}_$streamType"
         if (indexedTriggerGuard.add(key)) {
             viewModelScope.launch {
-                repository.ensureVodCatalogIndexed(playlistId, streamType)
+                val needsIndex = repository.needsVodCatalogIndex(playlistId, streamType)
+                if (needsIndex) {
+                    val sectionType = if (streamType.equals("movie", ignoreCase = true)) "MOVIE" else "SERIES"
+                    CatalogTaskOrchestrator.enqueueSection(
+                        context = getApplication(),
+                        playlistId = playlistId,
+                        sectionType = sectionType,
+                        priority = TaskPriority.BACKGROUND_CHECK,
+                        categoryId = null,
+                        forceFull = false
+                    )
+                }
             }
         }
     }
@@ -979,7 +1030,19 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
                     return@launch
                 }
 
-                repository.ensureVodCatalogIndexed(targetPlaylist.id, streamType)
+                val needsIndex = repository.needsVodCatalogIndex(targetPlaylist.id, streamType)
+                if (needsIndex) {
+                    CatalogTaskOrchestrator.enqueueSection(
+                        context = getApplication(),
+                        playlistId = targetPlaylist.id,
+                        sectionType = sectionType,
+                        priority = TaskPriority.BACKGROUND_CHECK,
+                        categoryId = null,
+                        forceFull = false
+                    )
+                    return@launch
+                }
+
                 val rawCount = repository.countStreamsByType(targetPlaylist.id, streamType)
                 val latestPhase = if (isMovies) {
                     repository.moviesPipelineState.value.phase
@@ -1016,26 +1079,52 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         return organizeVodCategoriesStatic(categories, counts)
     }
 
+    private data class ShelfGridQueryKey(
+        val playlistId: Long?,
+        val filter: VodShelfFilter?,
+        val limit: Int,
+        val preferredLanguage: String
+    )
+
     private fun buildShelfGridFlow(
         streamType: String,
         filterFlow: StateFlow<VodShelfFilter?>,
         limitFlow: StateFlow<Int>
     ): Flow<List<GroupedVodStream>> {
-        return combine(repository.activePlaylist, filterFlow, limitFlow) { playlist, filter, limit ->
-            Triple(playlist?.id, filter, limit)
-        }.flatMapLatest { (playlistId, filter, limit) ->
+        return combine(
+            repository.activePlaylist,
+            filterFlow,
+            limitFlow,
+            repository.preferredVodLanguage
+        ) { playlist, filter, limit, preferredLang ->
+            ShelfGridQueryKey(playlist?.id, filter, limit, preferredLang)
+        }.flatMapLatest { (playlistId, filter, limit, preferredLang) ->
             if (playlistId == null || filter == null) {
                 flowOf(emptyList())
             } else {
                 triggerLazyIndexIfNeeded(playlistId, streamType)
                 when (filter) {
                     VodShelfFilter.RecentlyAdded -> repository.getRecentlyAddedVod(playlistId, streamType, limit = limit)
+                    VodShelfFilter.InYourLanguage -> repository.getPreferredLanguageVod(
+                        playlistId = playlistId,
+                        streamType = streamType,
+                        preferredLanguageCode = preferredLang,
+                        limit = limit
+                    )
                     VodShelfFilter.TopRated -> repository.getTopRatedVod(playlistId, streamType, limit = limit)
+                        .map { items -> filterHonestRatedItems(items) }
                     VodShelfFilter.Recommended -> repository.getRecommendedVodForUser(playlistId, streamType, limit = limit)
                     is VodShelfFilter.Genre -> repository.getGenreShelfVod(playlistId, streamType, filter.keyword, limit = limit)
                     is VodShelfFilter.Platform -> repository.getPlatformShelfVod(playlistId, streamType, filter.keyword, limit = limit)
                 }
             }
+        }
+    }
+
+    private fun filterHonestRatedItems(items: List<GroupedVodStream>): List<GroupedVodStream> {
+        return items.filter { grouped ->
+            val r = grouped.stream.ratingNumeric
+            r > 0.0 && r < 9.95 && !VodGroupingNormalizer.isPlaceholderPerfectRating(r, grouped.versionCount)
         }
     }
 
@@ -1062,35 +1151,39 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
             }
     }
 
-    private fun buildDiscoveryShelvesFlow(streamType: String): Flow<List<VodDiscoveryShelf>> {
+    internal fun buildDiscoveryShelvesFlow(streamType: String): Flow<List<VodDiscoveryShelf>> {
         val isMovie = streamType == "movie"
-        val sectionPipelineFlow = if (isMovie) {
-            repository.moviesPipelineState
-        } else {
-            repository.seriesPipelineState
-        }
-        val isSectionBusyFlow = sectionPipelineFlow
-            .map { it.phase == VodPipelinePhase.DOWNLOADING || it.phase == VodPipelinePhase.ORGANIZING }
-            .distinctUntilChanged()
-
-        return combine(repository.activePlaylist, isSectionBusyFlow) { playlist, isBusy ->
-            playlist to isBusy
-        }.flatMapLatest { (playlist, isBusy) ->
+        return combine(
+            repository.activePlaylist.distinctUntilChangedBy { it?.id },
+            repository.preferredVodLanguage
+        ) { playlist, preferredLang ->
+            playlist to preferredLang
+        }.flatMapLatest { (playlist, preferredLang) ->
             when {
                 playlist == null -> flowOf(emptyList())
-                isBusy -> emptyFlow()
                 else -> {
                     triggerLazyIndexIfNeeded(playlist.id, streamType)
 
                     val recentId = "${streamType}_recently_added"
+                    val inYourLangId = "${streamType}_in_your_language"
                     val topRatedId = "${streamType}_top_rated"
                     val recommendedId = "${streamType}_recommended"
+                    val preferredLangLabel = VodGroupingNormalizer.effectiveVodLanguageDisplayName(preferredLang)
 
                     val recentFlow = shelfQueryWithLimit(recentId) { fetchLimit ->
                         repository.getRecentlyAddedVod(playlist.id, streamType, limit = fetchLimit)
                     }
+                    val inYourLangFlow = shelfQueryWithLimit(inYourLangId) { fetchLimit ->
+                        repository.getPreferredLanguageVod(
+                            playlistId = playlist.id,
+                            streamType = streamType,
+                            preferredLanguageCode = preferredLang,
+                            limit = fetchLimit
+                        )
+                    }
                     val topRatedFlow = shelfQueryWithLimit(topRatedId) { fetchLimit ->
-                        repository.getTopRatedVod(playlist.id, streamType, limit = fetchLimit)
+                        repository.getTopRatedVod(playlist.id, streamType, limit = fetchLimit * 2)
+                            .map { fetched -> filterHonestRatedItems(fetched).take(fetchLimit) }
                     }
                     val recommendedFlow = shelfQueryWithLimit(recommendedId) { fetchLimit ->
                         repository.getRecommendedVodForUser(playlist.id, streamType, limit = fetchLimit)
@@ -1116,13 +1209,24 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
                         array.toList()
                     }
 
-                    combine(
+                    val coreShelvesFlow = combine(
                         recentFlow,
+                        inYourLangFlow,
                         topRatedFlow,
-                        recommendedFlow,
+                        recommendedFlow
+                    ) { recent, inYourLang, topRated, recommended ->
+                        listOf(recent, inYourLang, topRated, recommended)
+                    }
+
+                    combine(
+                        coreShelvesFlow,
                         combinedPlatformsFlow,
                         combinedGenresFlow
-                    ) { recent, topRated, recommended, platformPairs, genrePairs ->
+                    ) { corePages, platformPairs, genrePairs ->
+                        val recent = corePages[0]
+                        val inYourLang = corePages[1]
+                        val topRated = corePages[2]
+                        val recommended = corePages[3]
                         val heroCandidate = topRated.items.firstOrNull { it.stream.streamIcon.isNotBlank() }
                             ?: recent.items.firstOrNull { it.stream.streamIcon.isNotBlank() }
                             ?: topRated.items.firstOrNull()
@@ -1144,12 +1248,24 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
                                     )
                                 )
                             }
+                            if (inYourLang.items.isNotEmpty()) {
+                                add(
+                                    VodDiscoveryShelf(
+                                        id = inYourLangId,
+                                        title = "In Your Language",
+                                        subtitle = "Audio & subtitles matching $preferredLangLabel",
+                                        items = inYourLang.items,
+                                        shelfFilter = VodShelfFilter.InYourLanguage,
+                                        canLoadMore = inYourLang.canLoadMore
+                                    )
+                                )
+                            }
                             if (topRated.items.isNotEmpty()) {
                                 add(
                                     VodDiscoveryShelf(
                                         id = topRatedId,
                                         title = if (isMovie) "Top Rated Cinema" else "Acclaimed Series",
-                                        subtitle = "Most popular & highest rated",
+                                        subtitle = "Highest rated in catalog",
                                         items = topRated.items,
                                         shelfFilter = VodShelfFilter.TopRated,
                                         canLoadMore = topRated.canLoadMore,
@@ -1176,7 +1292,7 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
                                         VodDiscoveryShelf(
                                             id = shelfId,
                                             title = platform,
-                                            subtitle = if (isMovie) "Popular on $platform" else "$platform Originals & Series",
+                                            subtitle = "From the $platform category",
                                             items = page.items,
                                             shelfFilter = VodShelfFilter.Platform(platform),
                                             canLoadMore = page.canLoadMore
@@ -1264,13 +1380,22 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         _movieDetails.value = instantFallback
         _isLoadingMovieDetails.value = true
 
-        // 1. Load sibling versions from Room (sorted by preferred language & quality)
+        // 1. Load sibling versions from Room using canonical materialized titleKey (sorted by preferred language & quality)
         viewModelScope.launch {
+            val resolvedGroupKey = repository.resolveCanonicalTitleKeyForStream(movieStream)
+            val resolvedStream = if (resolvedGroupKey.isNotBlank() && resolvedGroupKey != movieStream.canonicalGroupKey) {
+                movieStream.copy(canonicalGroupKey = resolvedGroupKey)
+            } else {
+                movieStream
+            }
+            if (_selectedMovieStream.value?.id == movieStream.id && resolvedStream != movieStream) {
+                _selectedMovieStream.value = resolvedStream
+            }
             val versions = repository.getVodVersionsForGroup(
-                playlistId = movieStream.playlistId,
+                playlistId = resolvedStream.playlistId,
                 streamType = "movie",
-                canonicalGroupKey = movieStream.canonicalGroupKey,
-                fallbackStream = movieStream
+                canonicalGroupKey = resolvedGroupKey,
+                fallbackStream = resolvedStream
             )
             if (_selectedMovieStream.value?.id == movieStream.id) {
                 _availableMovieVersions.value = versions
@@ -1285,16 +1410,7 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         // 1b. Load sibling franchise / collection installments in Release Order when movie belongs to a collection
         if (!isSameGroup) {
             viewModelScope.launch {
-                val resolvedGroupKey = movieStream.canonicalGroupKey.ifBlank {
-                    VodGroupingNormalizer.computeCanonicalGroupKey(
-                        streamType = "movie",
-                        rawName = movieStream.name,
-                        tmdbId = movieStream.tmdbId,
-                        releaseYear = movieStream.releaseYear,
-                        streamId = movieStream.streamId,
-                        posterUrl = movieStream.streamIcon
-                    )
-                }
+                val resolvedGroupKey = repository.resolveCanonicalTitleKeyForStream(movieStream)
                 if (resolvedGroupKey.isNotBlank()) {
                     val group = StreamVaultDatabase.getInstance(getApplication())
                         .vodGroupDao()
@@ -1406,13 +1522,26 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
             _similarSeries.value = emptyList()
         }
 
-        // 1. Load sibling versions from Room (sorted by preferred language & quality)
+        // 1. Load sibling versions + title-level episode resume state using canonical materialized titleKey
         viewModelScope.launch {
+            val resolvedGroupKey = repository.resolveCanonicalTitleKeyForStream(seriesStream)
+            val resolvedStream = if (resolvedGroupKey.isNotBlank() && resolvedGroupKey != seriesStream.canonicalGroupKey) {
+                seriesStream.copy(canonicalGroupKey = resolvedGroupKey)
+            } else {
+                seriesStream
+            }
+            if (_selectedSeriesStream.value?.id == seriesStream.id && resolvedStream != seriesStream) {
+                _selectedSeriesStream.value = resolvedStream
+            }
+            val episodeStates = repository.getEpisodeStatesForShow(resolvedStream.playlistId, resolvedGroupKey)
+            if (_selectedSeriesStream.value?.id == seriesStream.id) {
+                _selectedSeriesEpisodeStates.value = episodeStates
+            }
             val versions = repository.getVodVersionsForGroup(
-                playlistId = seriesStream.playlistId,
+                playlistId = resolvedStream.playlistId,
                 streamType = "series",
-                canonicalGroupKey = seriesStream.canonicalGroupKey,
-                fallbackStream = seriesStream
+                canonicalGroupKey = resolvedGroupKey,
+                fallbackStream = resolvedStream
             )
             if (_selectedSeriesStream.value?.id == seriesStream.id) {
                 _availableSeriesVersions.value = versions
@@ -1473,6 +1602,34 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         openSeriesDetails(versionStream, playlist, autoSelectPreferred = false)
     }
 
+    fun saveEpisodeResumeForSelectedShow(
+        seasonNumber: Int,
+        episodeNumber: Int,
+        episodeId: Long,
+        positionMs: Long,
+        durationMs: Long = 0L
+    ) {
+        val currentShow = _selectedSeriesStream.value ?: return
+        viewModelScope.launch {
+            val showTitleKey = repository.resolveCanonicalTitleKeyForStream(currentShow)
+            repository.saveEpisodeResume(
+                playlistId = currentShow.playlistId,
+                showTitleKey = showTitleKey,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber,
+                episodeId = episodeId,
+                positionMs = positionMs,
+                durationMs = durationMs
+            )
+            if (_selectedSeriesStream.value?.id == currentShow.id) {
+                _selectedSeriesEpisodeStates.value = repository.getEpisodeStatesForShow(
+                    currentShow.playlistId,
+                    showTitleKey
+                )
+            }
+        }
+    }
+
     fun selectSeason(seasonNumber: Int) {
         _selectedSeasonNumber.value = seasonNumber
     }
@@ -1483,6 +1640,7 @@ class VodViewModel(application: Application) : AndroidViewModel(application) {
         _isLoadingSeriesDetails.value = false
         _availableSeriesVersions.value = emptyList()
         _similarSeries.value = emptyList()
+        _selectedSeriesEpisodeStates.value = emptyMap()
     }
 
     fun refreshMovies(playlist: PlaylistEntity? = null, force: Boolean = false) {

@@ -23,20 +23,36 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+
+/**
+ * Typed signal thrown by [IptvRepository.syncPlaylistSection] when a `CATALOG` lane task
+ * observes `yieldRequested == true` at a batch or stage boundary and persists its latest
+ * [checkpointStage] so [CatalogSyncWorker] can transition it `RUNNING -> INTERRUPTED -> PENDING`.
+ */
+class CatalogSyncYieldedException(
+    val checkpointStage: String
+) : Exception("Catalog sync cooperatively yielded at checkpoint $checkpointStage")
 
 /**
  * Room-backed Single Source of Truth (SSOT) catalog task orchestrator.
  *
  * Eliminates RAM-only pending queues, split-brain inline sync loops, and Resume priority
- * inversions by persisting every task's priority, FIFO sequence, lease owner, and heartbeat
- * atomically in Room (`sync_section_state`) behind [orchestrationMutex].
+ * inversions by persisting every task's lane, priority, FIFO sequence, checkpoint, lease owner,
+ * and heartbeat atomically in Room (`sync_section_state`) behind [orchestrationMutex].
  */
 object CatalogTaskOrchestrator {
     private const val TAG = "CatalogTaskOrchestrator"
 
     const val UNIQUE_RUNNER_NAME = "setplay_catalog_sync_queue"
+    const val LANE_LIVE = "LIVE"
+    const val LANE_CATALOG = "CATALOG"
+    const val CHECKPOINT_NONE = "NONE"
+    const val CHECKPOINT_DOWNLOADED = "DOWNLOADED"
+    const val CHECKPOINT_GROUPED = "GROUPED"
+    const val CHECKPOINT_PUBLISHED = "PUBLISHED"
     const val STALE_LEASE_TIMEOUT_MS = 45_000L
     const val HEARTBEAT_INTERVAL_MS = 5_000L
     const val DEFAULT_MAX_AUTO_RETRIES = 3
@@ -47,6 +63,11 @@ object CatalogTaskOrchestrator {
 
     private val orchestrationMutex = Mutex()
     private val sequenceCounter = AtomicLong(0L)
+
+    fun laneForSection(sectionType: String): String {
+        val normalized = SyncTelemetry.normalizeSyncSectionType(sectionType)
+        return if (normalized == "LIVE") LANE_LIVE else LANE_CATALOG
+    }
     private val runnerWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
@@ -102,6 +123,7 @@ object CatalogTaskOrchestrator {
                 return@withContext false
             }
 
+            val lane = laneForSection(normalizedSection)
             val runningTasks = dao.getRunningTasks()
             val anotherSectionRunning = runningTasks.any { running ->
                 running.playlistId != playlistId || running.sectionType != normalizedSection
@@ -109,6 +131,7 @@ object CatalogTaskOrchestrator {
             val summary = if (anotherSectionRunning) STATUS_QUEUED_WAITING else STATUS_STARTING
 
             // 4. If already PENDING, upgrade priority/category/forceFull in-place
+            val effectivePriority: Int
             if (currentStatus == SyncStatus.PENDING && existing != null) {
                 if (!CatalogTaskStateMachine.requireValidTransition(
                         currentStatus,
@@ -129,11 +152,19 @@ object CatalogTaskOrchestrator {
                     existing.requestedCategoryId
                 }
                 val upgradedForceFull = existing.forceFullReconcile || forceFull
+                effectivePriority = upgradedPriority
                 dao.upsert(
                     existing.copy(
+                        lane = lane,
                         queuePriority = upgradedPriority,
                         requestedCategoryId = upgradedCategory,
                         forceFullReconcile = upgradedForceFull,
+                        checkpointStage = if (upgradedForceFull) {
+                            CHECKPOINT_NONE
+                        } else {
+                            existing.checkpointStage.ifBlank { CHECKPOINT_NONE }
+                        },
+                        yieldRequested = false,
                         pendingUpdateSummary = summary,
                         lastAttemptedSyncMs = now,
                         errorMessage = ""
@@ -150,6 +181,12 @@ object CatalogTaskOrchestrator {
                     )
                 ) {
                     return@withContext false
+                }
+                effectivePriority = priority.rank
+                val preservedCheckpoint = if (forceFull || currentStatus == SyncStatus.COMPLETED) {
+                    CHECKPOINT_NONE
+                } else {
+                    existing?.checkpointStage.orEmpty().ifBlank { CHECKPOINT_NONE }
                 }
                 val pendingEntity = SyncSectionStateEntity(
                     playlistId = playlistId,
@@ -182,11 +219,27 @@ object CatalogTaskOrchestrator {
                     requestedCategoryId = cleanCategoryId,
                     forceFullReconcile = forceFull,
                     ownerWorkerId = "",
-                    heartbeatMs = 0L
+                    heartbeatMs = 0L,
+                    lane = lane,
+                    checkpointStage = preservedCheckpoint,
+                    yieldRequested = false,
+                    consecutiveDropRuns = existing?.consecutiveDropRuns ?: 0
                 )
                 dao.upsert(pendingEntity)
                 committedSummary = summary
                 committed = true
+            }
+
+            // 6. Cooperative preemption: if a strictly higher-priority CATALOG task arrives
+            // while a lower-priority CATALOG task is RUNNING, ask the running task to yield cleanly.
+            if (committed && lane == LANE_CATALOG) {
+                val runningCatalogTasks = dao.getRunningByLane(LANE_CATALOG)
+                for (running in runningCatalogTasks) {
+                    val isDifferentTask = running.playlistId != playlistId || running.sectionType != normalizedSection
+                    if (isDifferentTask && effectivePriority < running.queuePriority) {
+                        dao.setYieldRequested(running.playlistId, running.sectionType, true)
+                    }
+                }
             }
         }
 
@@ -331,7 +384,10 @@ object CatalogTaskOrchestrator {
                                     queuePriority = TaskPriority.INITIAL_ACCOUNT_SYNC.rank,
                                     queueSequence = nextMonotonicSeq(),
                                     ownerWorkerId = "",
-                                    heartbeatMs = 0L
+                                    heartbeatMs = 0L,
+                                    lane = laneForSection(section),
+                                    checkpointStage = existing.checkpointStage.ifBlank { CHECKPOINT_NONE },
+                                    yieldRequested = false
                                 )
                             )
                             requeuedCount += 1
@@ -389,11 +445,15 @@ object CatalogTaskOrchestrator {
                             STATUS_STARTING
                         }
 
+                        val lane = laneForSection(section)
                         if (currentStatus == SyncStatus.PENDING && existing != null) {
                             val upgradedPriority = minOf(existing.queuePriority, TaskPriority.INITIAL_ACCOUNT_SYNC.rank)
                             dao.upsert(
                                 existing.copy(
+                                    lane = lane,
                                     queuePriority = upgradedPriority,
+                                    checkpointStage = existing.checkpointStage.ifBlank { CHECKPOINT_NONE },
+                                    yieldRequested = false,
                                     pendingUpdateSummary = summary,
                                     lastAttemptedSyncMs = now,
                                     errorMessage = ""
@@ -407,6 +467,11 @@ object CatalogTaskOrchestrator {
                                 "enqueueAccountSync($playlistId,$section)"
                             )
                         ) {
+                            val preservedCheckpoint = if (currentStatus == SyncStatus.COMPLETED) {
+                                CHECKPOINT_NONE
+                            } else {
+                                existing?.checkpointStage.orEmpty().ifBlank { CHECKPOINT_NONE }
+                            }
                             val pendingEntity = SyncSectionStateEntity(
                                 playlistId = playlistId,
                                 sectionType = section,
@@ -438,7 +503,11 @@ object CatalogTaskOrchestrator {
                                 requestedCategoryId = "",
                                 forceFullReconcile = false,
                                 ownerWorkerId = "",
-                                heartbeatMs = 0L
+                                heartbeatMs = 0L,
+                                lane = lane,
+                                checkpointStage = preservedCheckpoint,
+                                yieldRequested = false,
+                                consecutiveDropRuns = existing?.consecutiveDropRuns ?: 0
                             )
                             dao.upsert(pendingEntity)
                             queuedNotifications.add(section to summary)
@@ -539,6 +608,8 @@ object CatalogTaskOrchestrator {
             val claimed = next.copy(
                 status = SyncStatus.RUNNING.name,
                 stage = SyncStage.CONNECTING_AND_CHECKING.name,
+                lane = laneForSection(next.sectionType),
+                yieldRequested = false,
                 ownerWorkerId = workerId,
                 heartbeatMs = now,
                 lastAttemptedSyncMs = now,
@@ -546,6 +617,150 @@ object CatalogTaskOrchestrator {
             )
             dao.upsert(claimed)
             claimed
+        }
+    }
+
+    /**
+     * Two-lane claim helper (ADR-011): atomically claims the highest-priority `PENDING` task
+     * in [lane] (`LANE_LIVE` or `LANE_CATALOG`) while permitting at most ONE `RUNNING` row per
+     * lane so Live TV sync never stalls behind Movies/Series and `MOVIE`/`SERIES` never overlap.
+     */
+    suspend fun claimNextTaskForLane(
+        context: Context,
+        workerId: String,
+        lane: String
+    ): SyncSectionStateEntity? = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        lastAppContext = appContext
+        val normalizedLane = if (lane.trim().equals(LANE_LIVE, ignoreCase = true)) {
+            LANE_LIVE
+        } else {
+            LANE_CATALOG
+        }
+
+        orchestrationMutex.withLock {
+            val now = System.currentTimeMillis()
+            val dao = StreamVaultDatabase.getInstance(appContext).syncSectionStateDao()
+
+            dao.recoverStaleRunningTasksByLane(
+                lane = normalizedLane,
+                staleBeforeMs = now - STALE_LEASE_TIMEOUT_MS,
+                nowMs = now
+            )
+
+            val runningInLane = dao.getRunningByLane(normalizedLane)
+            if (runningInLane.isNotEmpty()) {
+                return@withLock null
+            }
+
+            val next = dao.getNextPendingByLane(normalizedLane) ?: return@withLock null
+            val currentStatus = CatalogTaskStateMachine.parseStatus(next.status)
+            if (!CatalogTaskStateMachine.requireValidTransition(
+                    currentStatus,
+                    SyncStatus.RUNNING,
+                    "claimNextTaskForLane($normalizedLane,${next.playlistId},${next.sectionType})"
+                )
+            ) {
+                return@withLock null
+            }
+
+            val claimed = next.copy(
+                status = SyncStatus.RUNNING.name,
+                stage = SyncStage.CONNECTING_AND_CHECKING.name,
+                lane = laneForSection(next.sectionType),
+                yieldRequested = false,
+                ownerWorkerId = workerId,
+                heartbeatMs = now,
+                lastAttemptedSyncMs = now,
+                errorMessage = ""
+            )
+            dao.upsert(claimed)
+            claimed
+        }
+    }
+
+    /**
+     * Cooperatively yields a currently `RUNNING` `CATALOG` lane task so a higher-priority
+     * `CATALOG` task can execute immediately.
+     *
+     * Preserves the strict [CatalogTaskStateMachine] invariant by persisting
+     * `RUNNING -> INTERRUPTED` first and then `INTERRUPTED -> PENDING` (NEVER `RUNNING -> PENDING`),
+     * preserving [checkpointStage] and original resume priority while releasing the worker lease.
+     */
+    suspend fun yieldRunningCatalogTask(
+        context: Context,
+        playlistId: Long,
+        sectionType: String,
+        checkpointStage: String,
+        workerId: String? = null
+    ): Boolean = withContext(Dispatchers.IO) {
+        val appContext = context.applicationContext
+        lastAppContext = appContext
+        val normalizedSection = SyncTelemetry.normalizeSyncSectionType(sectionType)
+        val normalizedCheckpoint = checkpointStage.trim().uppercase(Locale.US)
+            .takeIf { it.isNotEmpty() } ?: CHECKPOINT_NONE
+
+        orchestrationMutex.withLock {
+            val dao = StreamVaultDatabase.getInstance(appContext).syncSectionStateDao()
+            val existing = dao.getSectionOnce(playlistId, normalizedSection) ?: return@withLock false
+            val currentStatus = CatalogTaskStateMachine.parseStatus(existing.status)
+            if (currentStatus != SyncStatus.RUNNING) {
+                return@withLock false
+            }
+            if (!workerId.isNullOrBlank() &&
+                existing.ownerWorkerId.isNotBlank() &&
+                existing.ownerWorkerId != workerId
+            ) {
+                return@withLock false
+            }
+
+            // Step 1: Strictly validate RUNNING -> INTERRUPTED
+            if (!CatalogTaskStateMachine.requireValidTransition(
+                    currentStatus,
+                    SyncStatus.INTERRUPTED,
+                    "yieldRunningCatalogTask-step1($playlistId,$normalizedSection)"
+                )
+            ) {
+                return@withLock false
+            }
+            val now = System.currentTimeMillis()
+            val interruptedRow = existing.copy(
+                status = SyncStatus.INTERRUPTED.name,
+                isIndeterminate = false,
+                lastAttemptedSyncMs = now,
+                lane = laneForSection(normalizedSection),
+                checkpointStage = normalizedCheckpoint,
+                yieldRequested = false,
+                ownerWorkerId = "",
+                heartbeatMs = 0L
+            )
+            dao.upsert(interruptedRow)
+
+            // Step 2: Strictly validate INTERRUPTED -> PENDING (preserving priority & checkpoint)
+            if (!CatalogTaskStateMachine.requireValidTransition(
+                    SyncStatus.INTERRUPTED,
+                    SyncStatus.PENDING,
+                    "yieldRunningCatalogTask-step2($playlistId,$normalizedSection)"
+                )
+            ) {
+                return@withLock false
+            }
+            val resumePriority = existing.queuePriority.takeIf { it in 0..98 }
+                ?: TaskPriority.INITIAL_ACCOUNT_SYNC.rank
+            val pendingRow = interruptedRow.copy(
+                status = SyncStatus.PENDING.name,
+                stage = "PENDING",
+                isIndeterminate = true,
+                pendingUpdateSummary = STATUS_QUEUED_WAITING,
+                queuePriority = resumePriority,
+                queueSequence = nextMonotonicSeq(),
+                checkpointStage = normalizedCheckpoint,
+                yieldRequested = false,
+                ownerWorkerId = "",
+                heartbeatMs = 0L
+            )
+            dao.upsert(pendingRow)
+            true
         }
     }
 
@@ -728,7 +943,14 @@ object CatalogTaskOrchestrator {
                     requestedCategoryId = "",
                     forceFullReconcile = false,
                     ownerWorkerId = "",
-                    heartbeatMs = 0L
+                    heartbeatMs = 0L,
+                    lane = laneForSection(normalizedSection),
+                    checkpointStage = if (terminalStatus == SyncStatus.COMPLETED) {
+                        CHECKPOINT_NONE
+                    } else {
+                        existing.checkpointStage.ifBlank { CHECKPOINT_NONE }
+                    },
+                    yieldRequested = false
                 )
             )
         }

@@ -146,6 +146,7 @@ internal fun isTrendingPlaceholderRating(stream: StreamEntity, versionCount: Int
 internal fun vodShelfFilterTitle(filter: VodShelfFilter, isMovies: Boolean): String {
     return when (filter) {
         VodShelfFilter.RecentlyAdded -> "Recently Added"
+        VodShelfFilter.InYourLanguage -> "In Your Language"
         VodShelfFilter.TopRated -> if (isMovies) "Top Rated Cinema" else "Acclaimed Series"
         VodShelfFilter.Recommended -> "Recommended for You"
         is VodShelfFilter.Genre -> filter.keyword
@@ -1092,6 +1093,47 @@ internal fun VodCategoriesSidePanel(
 }
 
 /**
+ * Compact non-blocking stale-while-revalidate indicator shown on Phone and Android TV while
+ * catalog sync/indexing runs in the background without blanking published shelves.
+ */
+@Composable
+internal fun VodCatalogUpdatingChip(
+    sectionSurface: Color,
+    sectionHighlight: Color,
+    isTv: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = sectionSurface.copy(alpha = 0.92f),
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(0.9.dp, sectionHighlight.copy(alpha = 0.65f)),
+        modifier = modifier.testTag("vod_updating_catalog_chip")
+    ) {
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (isTv) 12.dp else 10.dp,
+                vertical = if (isTv) 6.dp else 5.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            CircularProgressIndicator(
+                color = sectionHighlight,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(if (isTv) 14.dp else 12.dp)
+            )
+            Text(
+                text = "Updating catalog...",
+                color = Color.White,
+                fontSize = if (isTv) 14.sp else 11.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+/**
  * Mobile Netflix/Prime-Style Curated Discovery Home:
  * - Featured Hero Spotlight Card (`220.dp`, rounded `18.dp`)
  * - Compact `156.dp` Landscape Continue Watching Rail (only when watch history exists)
@@ -1116,6 +1158,7 @@ internal fun VodMobileDiscoveryHome(
     onLoadMoreShelf: (String) -> Unit = {},
     movieCollections: List<VodCollectionEntity> = emptyList(),
     onOpenCollection: (VodCollectionEntity) -> Unit = {},
+    isCatalogUpdating: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val spotlightItem = remember(discoveryShelves, fallbackGroupedItems) {
@@ -1178,6 +1221,23 @@ internal fun VodMobileDiscoveryHome(
         contentPadding = PaddingValues(top = 6.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
+        if (isCatalogUpdating) {
+            item(key = "vod_catalog_updating_chip_mobile") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    VodCatalogUpdatingChip(
+                        sectionSurface = sectionSurface,
+                        sectionHighlight = sectionHighlight,
+                        isTv = false
+                    )
+                }
+            }
+        }
+
         // a) Featured Hero Spotlight Card
         if (spotlightItem != null) {
             item(key = "vod_hero_spotlight_${spotlightItem.stream.id}") {
@@ -1321,9 +1381,6 @@ private fun VodFeaturedHeroSpotlightCard(
     val ratingLabel = remember(stream.rating, stream.ratingNumeric, grouped.versionCount) {
         formatNormalizedRating(stream, grouped.versionCount)
     }
-    val showTrendingBadge = remember(stream.ratingNumeric, grouped.versionCount) {
-        isTrendingPlaceholderRating(stream, grouped.versionCount)
-    }
     val yearLabel = stream.releaseYear.takeIf { it > 0 }?.toString()
     val metaSubtitle = remember(stream.genres, stream.versionTag, yearLabel) {
         buildList {
@@ -1446,21 +1503,6 @@ private fun VodFeaturedHeroSpotlightCard(
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
-                    }
-                } else if (showTrendingBadge) {
-                    Surface(
-                        color = sectionBaseBg.copy(alpha = 0.84f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(0.7.dp, sectionHighlight.copy(alpha = 0.72f))
-                    ) {
-                        Text(
-                            text = "TRENDING",
-                            color = sectionHighlight,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.5.sp,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                        )
                     }
                 }
 
@@ -1925,9 +1967,6 @@ private fun DiscoveryShelfPosterCard(
     val ratingLabel = remember(stream.rating, stream.ratingNumeric, grouped.versionCount) {
         formatNormalizedRating(stream, grouped.versionCount)
     }
-    val showTrendingBadge = remember(stream.ratingNumeric, grouped.versionCount) {
-        isTrendingPlaceholderRating(stream, grouped.versionCount)
-    }
 
     Column(
         modifier = Modifier
@@ -1978,7 +2017,7 @@ private fun DiscoveryShelfPosterCard(
                     )
             )
 
-            // Top-Start Normalized Rating Pill or TRENDING badge for high-version placeholder 10.0
+            // Top-Start Normalized Rating Pill (only for real ratings; no fabricated TRENDING badge)
             if (ratingLabel != null) {
                 Surface(
                     color = sectionBaseBg.copy(alpha = 0.84f),
@@ -2006,24 +2045,6 @@ private fun DiscoveryShelfPosterCard(
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
-                }
-            } else if (showTrendingBadge) {
-                Surface(
-                    color = sectionBaseBg.copy(alpha = 0.86f),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(0.6.dp, sectionHighlight.copy(alpha = 0.65f)),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp)
-                ) {
-                    Text(
-                        text = "TRENDING",
-                        color = sectionHighlight,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.4.sp,
-                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                    )
                 }
             }
 
@@ -2906,9 +2927,6 @@ internal fun VodSimilarTitlesRow(
                 val ratingLabel = remember(stream.ratingNumeric, grouped.versionCount) {
                     formatNormalizedRating(stream, grouped.versionCount)
                 }
-                val showTrendingBadge = remember(stream.ratingNumeric, grouped.versionCount) {
-                    isTrendingPlaceholderRating(stream, grouped.versionCount)
-                }
 
                 Column(
                     modifier = Modifier
@@ -2990,24 +3008,6 @@ internal fun VodSimilarTitlesRow(
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
-                            }
-                        } else if (showTrendingBadge) {
-                            Surface(
-                                color = sectionBaseBg.copy(alpha = 0.86f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(0.6.dp, sectionHighlight.copy(alpha = 0.65f)),
-                                modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(5.dp)
-                            ) {
-                                Text(
-                                    text = "TRENDING",
-                                    color = sectionHighlight,
-                                    fontSize = 7.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.4.sp,
-                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
-                                )
                             }
                         }
 

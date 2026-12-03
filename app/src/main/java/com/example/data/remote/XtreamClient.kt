@@ -12,8 +12,10 @@ import com.example.util.SecurityManager
 import com.squareup.moshi.JsonReader
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -26,6 +28,7 @@ import java.io.IOException
 import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 data class StreamCatalogResult(
@@ -37,6 +40,12 @@ data class StreamCatalogResult(
 
 class XtreamClient(
     private val okHttpClient: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(
+            Dispatcher().apply {
+                maxRequests = 8
+                maxRequestsPerHost = 2
+            }
+        )
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(150, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
@@ -49,6 +58,33 @@ class XtreamClient(
 
     private val authAdapter = moshi.adapter(XtreamAuthResponse::class.java)
     private val epgAdapter = moshi.adapter(XtreamShortEpgResponse::class.java)
+
+    private val inFlightSeriesDetails = ConcurrentHashMap<String, CompletableDeferred<SeriesDetails>>()
+    private val inFlightVodMovieDetails = ConcurrentHashMap<String, CompletableDeferred<VodMovieDetails>>()
+
+    internal fun maxRequestsPerHost(): Int = okHttpClient.dispatcher.maxRequestsPerHost
+
+    private suspend fun <T> executeSingleFlight(
+        inFlightMap: ConcurrentHashMap<String, CompletableDeferred<T>>,
+        key: String,
+        block: suspend () -> T
+    ): T {
+        val newDeferred = CompletableDeferred<T>()
+        val existing = inFlightMap.putIfAbsent(key, newDeferred)
+        if (existing != null) {
+            return existing.await()
+        }
+        return try {
+            val result = block()
+            newDeferred.complete(result)
+            result
+        } catch (t: Throwable) {
+            newDeferred.completeExceptionally(t)
+            throw t
+        } finally {
+            inFlightMap.remove(key, newDeferred)
+        }
+    }
 
     /**
      * Authenticates with Xtream Codes server and fetches account & server metadata.
@@ -645,7 +681,7 @@ class XtreamClient(
         fallbackTitle: String,
         fallbackCover: String,
         fallbackRating: String
-    ): SeriesDetails = withContext(Dispatchers.IO) {
+    ): SeriesDetails {
         val plainPassword = SecurityManager.decryptCredential(password)
         val targetUrl = buildPlayerApiUrl(
             serverUrl = serverUrl,
@@ -656,7 +692,33 @@ class XtreamClient(
                 "series_id" to seriesId.toString()
             )
         )
+        val singleFlightKey = targetUrl?.toString()
+            ?: "series:${serverUrl.trim().lowercase(Locale.US)}:${username.trim()}:$seriesId"
 
+        return executeSingleFlight(inFlightSeriesDetails, singleFlightKey) {
+            withContext(Dispatchers.IO) {
+                fetchSeriesDetailsInternal(
+                    targetUrl = targetUrl,
+                    username = username,
+                    plainPassword = plainPassword,
+                    seriesId = seriesId,
+                    fallbackTitle = fallbackTitle,
+                    fallbackCover = fallbackCover,
+                    fallbackRating = fallbackRating
+                )
+            }
+        }
+    }
+
+    private fun fetchSeriesDetailsInternal(
+        targetUrl: HttpUrl?,
+        username: String,
+        plainPassword: String,
+        seriesId: Long,
+        fallbackTitle: String,
+        fallbackCover: String,
+        fallbackRating: String
+    ): SeriesDetails {
         var title = fallbackTitle
         var cover = fallbackCover
         var plot = ""
@@ -813,7 +875,7 @@ class XtreamClient(
             )
             resolvedTmdbOrImdbId = tmdbImdb ?: tmdbNum.orEmpty()
         }
-        SeriesDetails(
+        return SeriesDetails(
             seriesId = seriesId,
             title = title,
             coverUrl = cover,
@@ -840,7 +902,7 @@ class XtreamClient(
         fallbackCover: String,
         fallbackRating: String,
         fallbackExtension: String = "mp4"
-    ): VodMovieDetails = withContext(Dispatchers.IO) {
+    ): VodMovieDetails {
         val plainPassword = SecurityManager.decryptCredential(password)
         val targetUrl = buildPlayerApiUrl(
             serverUrl = serverUrl,
@@ -851,7 +913,35 @@ class XtreamClient(
                 "vod_id" to vodId.toString()
             )
         )
+        val singleFlightKey = targetUrl?.toString()
+            ?: "vod:${serverUrl.trim().lowercase(Locale.US)}:${username.trim()}:$vodId"
 
+        return executeSingleFlight(inFlightVodMovieDetails, singleFlightKey) {
+            withContext(Dispatchers.IO) {
+                fetchVodMovieDetailsInternal(
+                    targetUrl = targetUrl,
+                    username = username,
+                    plainPassword = plainPassword,
+                    vodId = vodId,
+                    fallbackTitle = fallbackTitle,
+                    fallbackCover = fallbackCover,
+                    fallbackRating = fallbackRating,
+                    fallbackExtension = fallbackExtension
+                )
+            }
+        }
+    }
+
+    private fun fetchVodMovieDetailsInternal(
+        targetUrl: HttpUrl?,
+        username: String,
+        plainPassword: String,
+        vodId: Long,
+        fallbackTitle: String,
+        fallbackCover: String,
+        fallbackRating: String,
+        fallbackExtension: String
+    ): VodMovieDetails {
         var details = VodMovieDetails(
             vodId = vodId,
             title = fallbackTitle,
@@ -899,7 +989,7 @@ class XtreamClient(
             details = details.copy(backdropUrl = details.coverUrl.ifBlank { fallbackCover })
         }
 
-        details
+        return details
     }
 
     /**

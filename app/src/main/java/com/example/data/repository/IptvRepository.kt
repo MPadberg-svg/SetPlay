@@ -21,6 +21,7 @@ import com.example.data.model.ParentalSettingsEntity
 import com.example.data.model.PlaybackProgressEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.data.model.TitleUserStateEntity
 import com.example.data.model.VodCatalogGroupEntity
 import com.example.data.model.VodCollectionEntity
 import com.example.data.model.VodGroupingNormalizer
@@ -30,6 +31,7 @@ import com.example.data.remote.XtreamAuthResponse
 import com.example.data.remote.XtreamClient
 import com.example.data.sync.CatalogDiffEngine
 import com.example.data.sync.CatalogSyncScheduler
+import com.example.data.sync.CatalogSyncYieldedException
 import com.example.data.sync.CatalogTaskOrchestrator
 import com.example.data.sync.CatalogTaskStateMachine
 import com.example.data.sync.CatalogUpdateCheckWorker
@@ -39,6 +41,7 @@ import com.example.data.sync.SyncStage
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
 import com.example.data.sync.TaskPriority
+import com.example.data.sync.TitleIdentityEngine
 import com.example.data.sync.toSyncTelemetry
 import com.example.util.SecurityManager
 import java.io.IOException
@@ -73,6 +76,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 data class SyncProgress(
@@ -105,6 +109,12 @@ data class EpisodeResumeInfo(
     val updatedAtMs: Long = System.currentTimeMillis()
 )
 
+data class DeletionGuardDecision(
+    val allowDeletion: Boolean,
+    val nextConsecutiveDropRuns: Int,
+    val warningMessage: String
+)
+
 class IptvRepository(
     private val playlistDao: PlaylistDao,
     private val categoryDao: CategoryDao,
@@ -126,16 +136,24 @@ class IptvRepository(
     private val _seriesPipelineState = MutableStateFlow(VodPipelineState())
     val seriesPipelineState: StateFlow<VodPipelineState> = _seriesPipelineState.asStateFlow()
 
+    val preferredVodLanguage: StateFlow<String> = _preferredVodLanguageFlow.asStateFlow()
+
+    internal val adultPurgeInvocationCount = AtomicInteger(0)
+
     private val isSyncInProgress = AtomicBoolean(false)
     private val liveSyncLock = AtomicBoolean(false)
     private val moviesSyncLock = AtomicBoolean(false)
     private val seriesSyncLock = AtomicBoolean(false)
-    private val catalogProcessingMutex = Mutex()
+    private val liveLock = Mutex()
+    private val catalogLock = Mutex()
     private val indexingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val activeIndexJobs = ConcurrentHashMap<String, AtomicBoolean>()
 
     init {
-        appContext?.let { SecurityManager.initPersistence(it.applicationContext) }
+        appContext?.let {
+            SecurityManager.initPersistence(it.applicationContext)
+            initPreferredVodLanguage(it.applicationContext)
+        }
         val stateDao = syncSectionStateDao
         if (stateDao != null) {
             indexingScope.launch(Dispatchers.IO) {
@@ -148,6 +166,21 @@ class IptvRepository(
                 }
             }
         }
+    }
+
+    fun setPreferredVodLanguage(languageCode: String) {
+        val ctx = appContext ?: cachedAppContext
+        if (ctx != null) {
+            setPreferredVodLanguage(ctx, languageCode)
+        } else {
+            val normalized = VodGroupingNormalizer.normalizePreferredVodLanguageCode(languageCode)
+            VodGroupingNormalizer.activePreferredVodLanguage = normalized
+            _preferredVodLanguageFlow.value = normalized
+        }
+    }
+
+    fun getEffectivePreferredVodLanguage(): String {
+        return VodGroupingNormalizer.resolveEffectivePreferredLanguage(_preferredVodLanguageFlow.value)
     }
 
     fun observeSectionSyncState(playlistId: Long, sectionType: String): Flow<SyncTelemetry> {
@@ -188,7 +221,11 @@ class IptvRepository(
                     baseEntity.copy(
                         status = SyncStatus.PENDING.name,
                         stage = "PENDING",
-                        lastAttemptedSyncMs = System.currentTimeMillis()
+                        lastAttemptedSyncMs = System.currentTimeMillis(),
+                        lane = CatalogTaskOrchestrator.laneForSection(normalized),
+                        checkpointStage = existing?.checkpointStage.orEmpty().ifBlank { CatalogTaskOrchestrator.CHECKPOINT_NONE },
+                        yieldRequested = false,
+                        consecutiveDropRuns = existing?.consecutiveDropRuns ?: 0
                     )
                 )
             }
@@ -209,7 +246,11 @@ class IptvRepository(
                 requestedCategoryId = pendingRow?.requestedCategoryId.orEmpty(),
                 forceFullReconcile = pendingRow?.forceFullReconcile ?: false,
                 ownerWorkerId = pendingRow?.ownerWorkerId.orEmpty(),
-                heartbeatMs = pendingRow?.heartbeatMs ?: 0L
+                heartbeatMs = pendingRow?.heartbeatMs ?: 0L,
+                lane = CatalogTaskOrchestrator.laneForSection(normalized),
+                checkpointStage = pendingRow?.checkpointStage.orEmpty().ifBlank { CatalogTaskOrchestrator.CHECKPOINT_NONE },
+                yieldRequested = pendingRow?.yieldRequested ?: false,
+                consecutiveDropRuns = pendingRow?.consecutiveDropRuns ?: 0
             )
             dao.upsert(runningEntity)
         }
@@ -251,7 +292,15 @@ class IptvRepository(
                 requestedCategoryId = if (isTerminal) "" else existing?.requestedCategoryId.orEmpty(),
                 forceFullReconcile = if (isTerminal) false else (existing?.forceFullReconcile ?: false),
                 ownerWorkerId = if (isTerminal) "" else existing?.ownerWorkerId.orEmpty(),
-                heartbeatMs = if (isTerminal) 0L else (existing?.heartbeatMs ?: 0L)
+                heartbeatMs = if (isTerminal) 0L else (existing?.heartbeatMs ?: 0L),
+                lane = CatalogTaskOrchestrator.laneForSection(normalized),
+                checkpointStage = if (telemetry.status == SyncStatus.COMPLETED) {
+                    CatalogTaskOrchestrator.CHECKPOINT_NONE
+                } else {
+                    existing?.checkpointStage.orEmpty().ifBlank { CatalogTaskOrchestrator.CHECKPOINT_NONE }
+                },
+                yieldRequested = if (isTerminal) false else (existing?.yieldRequested ?: false),
+                consecutiveDropRuns = existing?.consecutiveDropRuns ?: 0
             )
             dao.upsert(entity)
         }
@@ -284,7 +333,11 @@ class IptvRepository(
                     requestedCategoryId = "",
                     forceFullReconcile = false,
                     ownerWorkerId = "",
-                    heartbeatMs = 0L
+                    heartbeatMs = 0L,
+                    lane = CatalogTaskOrchestrator.laneForSection(normalized),
+                    checkpointStage = existing?.checkpointStage.orEmpty().ifBlank { CatalogTaskOrchestrator.CHECKPOINT_NONE },
+                    yieldRequested = false,
+                    consecutiveDropRuns = existing?.consecutiveDropRuns ?: 0
                 )
             )
         }
@@ -569,7 +622,7 @@ class IptvRepository(
             var processed = 0
             var totalCount = 0
             try {
-                catalogProcessingMutex.withLock {
+                catalogLock.withLock {
                 totalCount = streamDao.countStreams(playlistId, normalizedType)
                 if (totalCount <= 0) {
                     runInDbTransaction {
@@ -669,6 +722,12 @@ class IptvRepository(
                     }
                 }
 
+                val previousMembershipMap = buildPreviousMembershipMap(
+                    playlistId = playlistId,
+                    streamType = normalizedType,
+                    projections = allProjections
+                )
+
                 var groupPersistJob: Job? = null
                 var lastGroupDbWriteMs = 0L
 
@@ -677,6 +736,7 @@ class IptvRepository(
                     streamType = normalizedType,
                     streams = allProjections,
                     categoryNameMap = categoryNameMap,
+                    previousMembershipMap = previousMembershipMap,
                     onProgress = { groupedCount, totalItems ->
                         val mappedPct = SyncTelemetry.computeStageProgress(
                             stage = SyncStage.GROUPING_AND_ORGANIZING,
@@ -752,6 +812,7 @@ class IptvRepository(
                         }
                     }
                 }
+                hydrateStreamUserStateFromTitleState(playlistId, normalizedType)
 
                 val doneMs = System.currentTimeMillis()
                 persistSyncTelemetry(
@@ -797,12 +858,35 @@ class IptvRepository(
         }
     }
 
+    private suspend fun buildPreviousMembershipMap(
+        playlistId: Long,
+        streamType: String,
+        projections: List<StreamIndexProjection>
+    ): Map<Long, String> {
+        val dao = vodGroupDao ?: return emptyMap()
+        val map = HashMap<Long, String>(projections.size)
+        for (p in projections) {
+            if (p.canonicalGroupKey.isNotBlank()) {
+                map[p.streamId] = p.canonicalGroupKey
+            }
+        }
+        val existingGroups = runCatching {
+            dao.getAllGroupsPaged(playlistId, streamType, limit = 100_000).first()
+        }.getOrDefault(emptyList())
+        for (g in existingGroups) {
+            if (g.groupKey.isNotBlank() && g.representativeStreamId > 0L) {
+                map[g.representativeStreamId] = g.groupKey
+            }
+        }
+        return map
+    }
+
     /**
      * Partial incremental Stage 2 recompute for small Smart Diff deltas (`1..2_000` changed rows).
-     * Re-groups only affected canonical keys and atomically updates `vod_catalog_groups` and
-     * `vod_group_members` without scanning the entire catalog.
+     * Re-groups affected canonical keys + connected siblings via [TitleIdentityEngine] so full
+     * rebuild and incremental recompute produce identical group keys and membership sets.
      */
-    private suspend fun recomputeAffectedVodGroups(
+    internal suspend fun recomputeAffectedVodGroups(
         playlistId: Long,
         streamType: String,
         dirtyGroupKeys: Set<String>,
@@ -814,6 +898,24 @@ class IptvRepository(
         val normalizedType = streamType.trim().lowercase(Locale.US)
         val projectionsById = LinkedHashMap<Long, StreamIndexProjection>()
         val keysToReplace = LinkedHashSet<String>(dirtyGroupKeys)
+        val previousMembershipMap = HashMap<Long, String>()
+
+        fun StreamEntity.toIndexProjection(): StreamIndexProjection = StreamIndexProjection(
+            id = id,
+            streamId = streamId,
+            categoryId = categoryId,
+            name = name,
+            streamIcon = streamIcon,
+            rating = rating,
+            ratingNumeric = ratingNumeric,
+            containerExtension = containerExtension,
+            tmdbId = tmdbId,
+            canonicalGroupKey = canonicalGroupKey,
+            versionTag = versionTag,
+            addedEpoch = addedEpoch,
+            releaseYear = releaseYear,
+            genres = genres
+        )
 
         for (keyChunk in dirtyGroupKeys.chunked(500)) {
             val rows = streamDao.getStreamsByCanonicalKeys(playlistId, normalizedType, keyChunk)
@@ -825,7 +927,7 @@ class IptvRepository(
             }
         }
 
-        // Also include any surviving member streams previously attached to these group keys
+        // Include any surviving member streams previously attached to these group keys
         for (groupKey in dirtyGroupKeys) {
             var existingMembers = dao.getMemberStreamsForGroup(playlistId, normalizedType, groupKey)
             if (existingMembers.isEmpty()) {
@@ -836,26 +938,48 @@ class IptvRepository(
                 }
             }
             for (member in existingMembers) {
+                previousMembershipMap[member.streamId] = groupKey
                 if (!projectionsById.containsKey(member.id)) {
-                    projectionsById[member.id] = StreamIndexProjection(
-                        id = member.id,
-                        streamId = member.streamId,
-                        categoryId = member.categoryId,
-                        name = member.name,
-                        streamIcon = member.streamIcon,
-                        rating = member.rating,
-                        ratingNumeric = member.ratingNumeric,
-                        containerExtension = member.containerExtension,
-                        tmdbId = member.tmdbId,
-                        canonicalGroupKey = member.canonicalGroupKey,
-                        versionTag = member.versionTag,
-                        addedEpoch = member.addedEpoch,
-                        releaseYear = member.releaseYear,
-                        genres = member.genres
-                    )
+                    projectionsById[member.id] = member.toIndexProjection()
                 }
                 if (member.canonicalGroupKey.isNotBlank()) {
                     keysToReplace.add(member.canonicalGroupKey)
+                }
+            }
+        }
+
+        // Expand closure to any sibling streams sharing numeric TMDB ID or normalized title (L1/L2/L3 parity)
+        val initialSnapshot = projectionsById.values.toList()
+        val queriedTmdbIds = HashSet<String>()
+        val queriedTitles = HashSet<String>()
+        for (proj in initialSnapshot) {
+            val cleanTmdb = TitleIdentityEngine.normalizeNumericTmdbId(proj.tmdbId)
+            if (cleanTmdb.isNotEmpty() && queriedTmdbIds.add(cleanTmdb)) {
+                val tmdbSiblings = streamDao.getVersionsByTmdbId(playlistId, normalizedType, cleanTmdb)
+                for (sib in tmdbSiblings) {
+                    if (!projectionsById.containsKey(sib.id)) {
+                        projectionsById[sib.id] = sib.toIndexProjection()
+                    }
+                    if (sib.canonicalGroupKey.isNotBlank()) {
+                        keysToReplace.add(sib.canonicalGroupKey)
+                    }
+                }
+            }
+            val cleanTitle = VodGroupingNormalizer.extractCleanDisplayTitle(proj.name)
+            val normTitle = TitleIdentityEngine.normalizeAccentFoldedTitle(cleanTitle)
+            if (cleanTitle.length >= 2 && normTitle.isNotEmpty() && queriedTitles.add(normTitle)) {
+                val titleSiblings = streamDao.getVersionsByTitleLike(playlistId, normalizedType, cleanTitle)
+                for (sib in titleSiblings) {
+                    val sibClean = VodGroupingNormalizer.extractCleanDisplayTitle(sib.name)
+                    val sibNorm = TitleIdentityEngine.normalizeAccentFoldedTitle(sibClean)
+                    if (sibNorm == normTitle) {
+                        if (!projectionsById.containsKey(sib.id)) {
+                            projectionsById[sib.id] = sib.toIndexProjection()
+                        }
+                        if (sib.canonicalGroupKey.isNotBlank()) {
+                            keysToReplace.add(sib.canonicalGroupKey)
+                        }
+                    }
                 }
             }
         }
@@ -864,7 +988,8 @@ class IptvRepository(
             playlistId = playlistId,
             streamType = normalizedType,
             streams = projectionsById.values.toList(),
-            categoryNameMap = categoryNameMap
+            categoryNameMap = categoryNameMap,
+            previousMembershipMap = previousMembershipMap
         )
         val newGroups = groupingResult.groups.toMutableList()
         val newMembers = groupingResult.members
@@ -969,6 +1094,20 @@ class IptvRepository(
     }
 
     /**
+     * Returns `true` when raw [StreamEntity] rows exist for [streamType] (`"movie"` or `"series"`)
+     * without materialized `vod_catalog_groups` rows yet.
+     */
+    suspend fun needsVodCatalogIndex(playlistId: Long, streamType: String): Boolean {
+        val dao = vodGroupDao ?: return false
+        val normalizedType = streamType.trim().lowercase(Locale.US)
+        if (normalizedType != "movie" && normalizedType != "series") return false
+        val (groupCount, rawCount) = withContext(Dispatchers.IO) {
+            dao.countGroupsByType(playlistId, normalizedType) to streamDao.countStreams(playlistId, normalizedType)
+        }
+        return groupCount == 0 && rawCount > 0
+    }
+
+    /**
      * Automatically builds `vod_catalog_groups` in the background for upgraded databases where
      * raw [StreamEntity] rows exist but materialized group rows have not yet been populated.
      */
@@ -981,19 +1120,18 @@ class IptvRepository(
             dao.countGroupsByType(playlistId, normalizedType) to streamDao.countStreams(playlistId, normalizedType)
         }
         if (groupCount == 0 && rawCount > 0) {
-            val anotherSyncActive = catalogProcessingMutex.isLocked ||
-                liveSyncLock.get() ||
+            val anotherCatalogSyncActive = catalogLock.isLocked ||
                 moviesSyncLock.get() ||
                 seriesSyncLock.get() ||
                 isSyncInProgress.get()
             val ctx = appContext ?: cachedAppContext
-            if (anotherSyncActive && ctx != null) {
+            if (anotherCatalogSyncActive && ctx != null) {
                 val sectionType = if (normalizedType == "movie") "MOVIE" else "SERIES"
                 CatalogTaskOrchestrator.enqueueSection(
                     context = ctx,
                     playlistId = playlistId,
                     sectionType = sectionType,
-                    priority = TaskPriority.INITIAL_ACCOUNT_SYNC
+                    priority = TaskPriority.BACKGROUND_CHECK
                 )
                 return
             }
@@ -1185,10 +1323,13 @@ class IptvRepository(
                             exactKeyMatches.add(candidate)
                         } else {
                             val candidateClean = VodGroupingNormalizer.extractCleanDisplayTitle(candidate.name)
-                            val yearCompatible = fallbackStream.releaseYear == 0 ||
-                                candidateYear == 0 ||
+                            val targetTmdb = effectiveTmdbId.takeIf { it.isNotEmpty() && it != "0" && it.all(Char::isDigit) }.orEmpty()
+                            val candidateTmdb = candidate.tmdbId.trim().takeIf { it.isNotEmpty() && it != "0" && it.all(Char::isDigit) }.orEmpty()
+                            val tmdbCompatible = targetTmdb.isEmpty() || candidateTmdb.isEmpty() || targetTmdb == candidateTmdb
+                            val yearCompatible = fallbackStream.releaseYear > 0 &&
+                                candidateYear > 0 &&
                                 candidateYear == fallbackStream.releaseYear
-                            if (candidateClean.equals(targetCleanTitle, ignoreCase = true) && yearCompatible) {
+                            if (candidateClean.equals(targetCleanTitle, ignoreCase = true) && yearCompatible && tmdbCompatible) {
                                 cleanTitleMatches.add(candidate)
                             }
                         }
@@ -1209,6 +1350,7 @@ class IptvRepository(
         if (versions.isEmpty()) {
             return@withContext listOf(enrichVersionTag(fallbackStream))
         }
+        val preferredLang = getEffectivePreferredVodLanguage()
         versions
             .map { enrichVersionTag(it) }
             .sortedWith(
@@ -1218,10 +1360,62 @@ class IptvRepository(
                         hasPoster = it.streamIcon.isNotBlank(),
                         containerExt = it.containerExtension,
                         ratingNumeric = it.ratingNumeric,
-                        rawName = it.name
+                        rawName = it.name,
+                        preferredLanguageCode = preferredLang
                     )
                 }.thenBy { it.id }
             )
+    }
+
+    fun getPreferredLanguageVod(
+        playlistId: Long,
+        streamType: String,
+        preferredLanguageCode: String = _preferredVodLanguageFlow.value,
+        limit: Int = 20
+    ): Flow<List<GroupedVodStream>> {
+        val safeLimit = limit.coerceAtLeast(1)
+        val oversampleLimit = (safeLimit * 6).coerceIn(60, 240)
+        val effectiveLang = VodGroupingNormalizer.resolveEffectivePreferredLanguage(preferredLanguageCode)
+        return queryGroupsWithFallback(
+            playlistId = playlistId,
+            streamType = streamType,
+            primary = { dao ->
+                dao.getTopPopularGroups(
+                    playlistId = playlistId,
+                    streamType = streamType,
+                    limit = oversampleLimit
+                )
+            },
+            fallback = {
+                streamDao.getTopRatedDeduplicated(
+                    playlistId = playlistId,
+                    streamType = streamType,
+                    limit = oversampleLimit
+                )
+            }
+        ).map { items ->
+            items
+                .filter { grouped ->
+                    VodGroupingNormalizer.matchesPreferredLanguage(
+                        versionTag = grouped.stream.versionTag,
+                        rawName = grouped.stream.name,
+                        preferredLanguageCode = effectiveLang
+                    )
+                }
+                .sortedWith(
+                    compareByDescending<GroupedVodStream> { grouped ->
+                        VodGroupingNormalizer.scoreVersionPreference(
+                            versionTag = grouped.stream.versionTag,
+                            hasPoster = grouped.stream.streamIcon.isNotBlank(),
+                            containerExt = grouped.stream.containerExtension,
+                            ratingNumeric = grouped.stream.ratingNumeric,
+                            rawName = grouped.stream.name,
+                            preferredLanguageCode = effectiveLang
+                        )
+                    }.thenByDescending { it.stream.ratingNumeric }
+                )
+                .take(safeLimit)
+        }
     }
 
     fun getRecentlyAddedVod(
@@ -1524,11 +1718,90 @@ class IptvRepository(
         return queryStreamsFast(playlistId, "live", categoryId, query, limit = limit)
     }
 
-    fun searchAllStreams(playlistId: Long, query: String, streamType: String?): Flow<List<StreamEntity>> {
-        if (streamType != null) {
-            return queryStreamsFast(playlistId, streamType, null, query)
+    private fun searchMaterializedVodAsStreams(
+        playlistId: Long,
+        streamType: String,
+        query: String,
+        limit: Int = 80
+    ): Flow<List<StreamEntity>> {
+        val normalizedType = streamType.trim().lowercase(Locale.US)
+        return queryDeduplicatedVodStreams(
+            playlistId = playlistId,
+            streamType = normalizedType,
+            categoryId = null,
+            query = query,
+            limit = limit
+        ).map { groupedList ->
+            withContext(Dispatchers.IO) {
+                groupedList.map { grouped ->
+                    val base = grouped.stream
+                    val materializedKey = base.canonicalGroupKey.ifBlank {
+                        TitleIdentityEngine.computeCanonicalTitleKey(
+                            streamType = normalizedType,
+                            rawName = base.name,
+                            tmdbId = base.tmdbId,
+                            releaseYear = base.releaseYear,
+                            streamId = base.streamId,
+                            posterUrl = base.streamIcon
+                        )
+                    }
+                    val hydrated = if (base.id > 0L) streamDao.getStreamByDbId(base.id) else null
+                    if (hydrated != null) {
+                        hydrated.copy(canonicalGroupKey = materializedKey)
+                    } else {
+                        base.copy(canonicalGroupKey = materializedKey)
+                    }
+                }
+            }
         }
-        return streamDao.searchAllStreams(playlistId, query.trim(), null)
+    }
+
+    fun searchAllStreams(playlistId: Long, query: String, streamType: String?): Flow<List<StreamEntity>> {
+        val cleanQuery = query.trim()
+        if (cleanQuery.isEmpty()) return flowOf(emptyList())
+        return when (streamType?.trim()?.lowercase(Locale.US)) {
+            "live" -> queryStreamsFast(playlistId, "live", null, cleanQuery)
+            "movie" -> searchMaterializedVodAsStreams(playlistId, "movie", cleanQuery)
+            "series" -> searchMaterializedVodAsStreams(playlistId, "series", cleanQuery)
+            else -> {
+                val liveFlow = queryStreamsFast(playlistId, "live", null, cleanQuery, limit = 60)
+                val movieFlow = searchMaterializedVodAsStreams(playlistId, "movie", cleanQuery, limit = 60)
+                val seriesFlow = searchMaterializedVodAsStreams(playlistId, "series", cleanQuery, limit = 60)
+                combine(liveFlow, movieFlow, seriesFlow) { live, movies, series ->
+                    live + movies + series
+                }
+            }
+        }
+    }
+
+    /**
+     * Resolves the canonical materialized `vod_catalog_groups.groupKey` (`titleKey`) for a VOD
+     * [StreamEntity] so details navigation and `title_user_state` dual-writes hit canonical keys.
+     */
+    suspend fun resolveCanonicalTitleKeyForStream(stream: StreamEntity): String = withContext(Dispatchers.IO) {
+        val cleanType = stream.streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return@withContext stream.canonicalGroupKey
+
+        if (stream.canonicalGroupKey.isNotBlank()) {
+            val matchedGroup = vodGroupDao?.getGroupByKey(stream.playlistId, cleanType, stream.canonicalGroupKey)
+            if (matchedGroup != null) {
+                return@withContext matchedGroup.groupKey
+            }
+        }
+
+        val computed = TitleIdentityEngine.computeCanonicalTitleKey(
+            streamType = cleanType,
+            rawName = stream.name,
+            tmdbId = stream.tmdbId,
+            releaseYear = stream.releaseYear,
+            streamId = stream.streamId,
+            posterUrl = stream.streamIcon
+        )
+        val computedGroup = vodGroupDao?.getGroupByKey(stream.playlistId, cleanType, computed)
+        if (computedGroup != null) {
+            return@withContext computedGroup.groupKey
+        }
+        stream.canonicalGroupKey.ifBlank { computed }
     }
 
     fun getStreamsByCategory(
@@ -1554,15 +1827,89 @@ class IptvRepository(
 
     suspend fun toggleFavorite(streamId: Long, isFavorite: Boolean) {
         streamDao.toggleFavorite(streamId, isFavorite)
+        val userStateDao = database?.titleUserStateDao() ?: return
+        val stream = streamDao.getStreamByDbId(streamId) ?: return
+        val cleanType = stream.streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return
+
+        val titleKey = resolveCanonicalTitleKeyForStream(stream)
+        if (titleKey.isBlank()) return
+        val now = System.currentTimeMillis()
+        val existing = userStateDao.getState(stream.playlistId, cleanType, titleKey, 0, 0)
+        userStateDao.upsert(
+            TitleUserStateEntity(
+                playlistId = stream.playlistId,
+                streamType = cleanType,
+                titleKey = titleKey,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                isFavorite = isFavorite,
+                lastPositionMs = existing?.lastPositionMs ?: stream.lastPositionMs,
+                durationMs = existing?.durationMs ?: 0L,
+                watchHistoryTimestamp = existing?.watchHistoryTimestamp ?: stream.watchHistoryTimestamp,
+                lastPlayedStreamId = existing?.lastPlayedStreamId?.takeIf { it > 0L } ?: stream.streamId,
+                updatedAtMs = now
+            )
+        )
     }
 
     suspend fun updateWatchHistory(streamId: Long) {
-        streamDao.updateWatchHistory(streamId, System.currentTimeMillis())
+        val now = System.currentTimeMillis()
+        streamDao.updateWatchHistory(streamId, now)
+        val userStateDao = database?.titleUserStateDao() ?: return
+        val stream = streamDao.getStreamByDbId(streamId) ?: return
+        val cleanType = stream.streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return
+
+        val titleKey = resolveCanonicalTitleKeyForStream(stream)
+        if (titleKey.isBlank()) return
+        val existing = userStateDao.getState(stream.playlistId, cleanType, titleKey, 0, 0)
+        userStateDao.upsert(
+            TitleUserStateEntity(
+                playlistId = stream.playlistId,
+                streamType = cleanType,
+                titleKey = titleKey,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                isFavorite = existing?.isFavorite ?: stream.isFavorite,
+                lastPositionMs = maxOf(existing?.lastPositionMs ?: 0L, stream.lastPositionMs),
+                durationMs = existing?.durationMs ?: 0L,
+                watchHistoryTimestamp = now,
+                lastPlayedStreamId = stream.streamId,
+                updatedAtMs = now
+            )
+        )
     }
 
     suspend fun updatePlaybackPosition(streamId: Long, positionMs: Long) {
         if (streamId <= 0L) return
-        streamDao.updatePlaybackPosition(streamId, positionMs.coerceAtLeast(0L), System.currentTimeMillis())
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        val now = System.currentTimeMillis()
+        streamDao.updatePlaybackPosition(streamId, clampedPos, now)
+
+        val userStateDao = database?.titleUserStateDao() ?: return
+        val stream = streamDao.getStreamByDbId(streamId) ?: return
+        val cleanType = stream.streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return
+
+        val titleKey = resolveCanonicalTitleKeyForStream(stream)
+        if (titleKey.isBlank()) return
+        val existing = userStateDao.getState(stream.playlistId, cleanType, titleKey, 0, 0)
+        userStateDao.upsert(
+            TitleUserStateEntity(
+                playlistId = stream.playlistId,
+                streamType = cleanType,
+                titleKey = titleKey,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                isFavorite = existing?.isFavorite ?: stream.isFavorite,
+                lastPositionMs = clampedPos,
+                durationMs = existing?.durationMs ?: 0L,
+                watchHistoryTimestamp = now,
+                lastPlayedStreamId = stream.streamId,
+                updatedAtMs = now
+            )
+        )
     }
 
     fun buildPlaybackProgressKey(playlistId: Long, streamId: Long, streamType: String): String {
@@ -1572,8 +1919,8 @@ class IptvRepository(
 
     /**
      * Persists a 5-second VOD/episode playback progress tick into the dedicated `playback_progress`
-     * table so the `streams` table is NEVER mutated during periodic playback ticks and Room
-     * `GROUP BY` category count queries are never invalidated.
+     * table AND dual-writes movie progress into `title_user_state` (ADR-010) so progress survives
+     * provider streamId re-numbering and language switching without mutating `streams`.
      */
     suspend fun savePlaybackProgressTick(
         playlistId: Long,
@@ -1585,6 +1932,8 @@ class IptvRepository(
     ) {
         if (playlistId <= 0L || streamId <= 0L) return
         val normalizedType = streamType.trim().lowercase(Locale.ROOT).ifBlank { "vod" }
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        val clampedDur = durationMs.coerceAtLeast(0L)
         val key = buildPlaybackProgressKey(playlistId, streamId, normalizedType)
         database?.playbackProgressDao()?.upsert(
             PlaybackProgressEntity(
@@ -1592,17 +1941,41 @@ class IptvRepository(
                 playlistId = playlistId,
                 streamId = streamId,
                 streamType = normalizedType,
-                positionMs = positionMs.coerceAtLeast(0L),
-                durationMs = durationMs.coerceAtLeast(0L),
+                positionMs = clampedPos,
+                durationMs = clampedDur,
                 updatedAtMs = nowMs
             )
         )
+
+        if (normalizedType == "movie" || normalizedType == "vod") {
+            val userStateDao = database?.titleUserStateDao() ?: return
+            val stream = streamDao.getStreamByProviderId(playlistId, streamId) ?: return
+            val titleKey = resolveCanonicalTitleKeyForStream(stream)
+            if (titleKey.isNotBlank()) {
+                val existing = userStateDao.getState(playlistId, "movie", titleKey, 0, 0)
+                userStateDao.upsert(
+                    TitleUserStateEntity(
+                        playlistId = playlistId,
+                        streamType = "movie",
+                        titleKey = titleKey,
+                        seasonNumber = 0,
+                        episodeNumber = 0,
+                        isFavorite = existing?.isFavorite ?: stream.isFavorite,
+                        lastPositionMs = clampedPos,
+                        durationMs = if (clampedDur > 0L) clampedDur else (existing?.durationMs ?: 0L),
+                        watchHistoryTimestamp = nowMs,
+                        lastPlayedStreamId = streamId,
+                        updatedAtMs = nowMs
+                    )
+                )
+            }
+        }
     }
 
     /**
      * Reads saved playback progress from the dedicated `playback_progress` table first, falling
-     * back to SharedPreferences (for series episodes) or legacy `StreamEntity.lastPositionMs`
-     * when not yet migrated.
+     * back to SharedPreferences (for series episodes), legacy `StreamEntity.lastPositionMs`, and
+     * canonical `title_user_state` read-through (surviving provider streamId re-numbering).
      */
     suspend fun getSavedPlaybackProgressMs(
         playlistId: Long,
@@ -1619,7 +1992,337 @@ class IptvRepository(
             val fromEpisodePrefs = getEpisodePositionMs(playlistId, streamId)
             if (fromEpisodePrefs > 0L) return fromEpisodePrefs
         }
-        return streamDao.getStreamByProviderId(playlistId, streamId)?.lastPositionMs ?: 0L
+        val stream = streamDao.getStreamByProviderId(playlistId, streamId)
+        val fromLegacyColumn = stream?.lastPositionMs ?: 0L
+        if (fromLegacyColumn > 0L) return fromLegacyColumn
+
+        if (stream != null && (normalizedType == "movie" || normalizedType == "vod")) {
+            val titleKey = resolveCanonicalTitleKeyForStream(stream)
+            if (titleKey.isNotBlank()) {
+                val fromTitleState = database?.titleUserStateDao()
+                    ?.getState(playlistId, "movie", titleKey, 0, 0)
+                    ?.lastPositionMs ?: 0L
+                if (fromTitleState > 0L) return fromTitleState
+            }
+        }
+        return 0L
+    }
+
+    suspend fun getTitleUserState(
+        playlistId: Long,
+        streamType: String,
+        titleKey: String,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0
+    ): TitleUserStateEntity? {
+        val cleanType = streamType.trim().lowercase(Locale.US)
+        if (playlistId <= 0L || titleKey.isBlank()) return null
+        return database?.titleUserStateDao()?.getState(
+            playlistId = playlistId,
+            streamType = cleanType,
+            titleKey = titleKey,
+            seasonNumber = seasonNumber,
+            episodeNumber = episodeNumber
+        )
+    }
+
+    /**
+     * Dual-writes series episode playback resume to BOTH `title_user_state` (keyed by show
+     * `titleKey + seasonNumber + episodeNumber`, surviving EN <-> AR version switches) AND
+     * legacy episode SharedPreferences.
+     */
+    suspend fun saveEpisodeResume(
+        playlistId: Long,
+        showTitleKey: String,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        episodeId: Long,
+        positionMs: Long,
+        durationMs: Long = 0L,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (playlistId <= 0L) return
+        val clampedPos = positionMs.coerceAtLeast(0L)
+        val clampedDur = durationMs.coerceAtLeast(0L)
+
+        if (episodeId > 0L) {
+            saveEpisodePositionMs(playlistId, episodeId, clampedPos, clampedDur)
+        }
+
+        val cleanKey = showTitleKey.trim()
+        val safeSeason = seasonNumber.coerceAtLeast(1)
+        val safeEpisode = episodeNumber.coerceAtLeast(1)
+        val userStateDao = database?.titleUserStateDao()
+        if (userStateDao != null && cleanKey.isNotEmpty()) {
+            val existing = userStateDao.getState(
+                playlistId = playlistId,
+                streamType = "series",
+                titleKey = cleanKey,
+                seasonNumber = safeSeason,
+                episodeNumber = safeEpisode
+            )
+            val effectiveDur = if (clampedDur > 0L) clampedDur else (existing?.durationMs ?: 0L)
+            userStateDao.upsert(
+                TitleUserStateEntity(
+                    playlistId = playlistId,
+                    streamType = "series",
+                    titleKey = cleanKey,
+                    seasonNumber = safeSeason,
+                    episodeNumber = safeEpisode,
+                    isFavorite = existing?.isFavorite ?: false,
+                    lastPositionMs = clampedPos,
+                    durationMs = effectiveDur,
+                    watchHistoryTimestamp = nowMs,
+                    lastPlayedStreamId = episodeId,
+                    updatedAtMs = nowMs
+                )
+            )
+        }
+    }
+
+    /**
+     * Reads series episode resume position from `title_user_state` first (so switching between
+     * EN and AR versions of the same show preserves exact S/E resume position), falling back to
+     * legacy episode SharedPreferences when not yet migrated.
+     */
+    suspend fun getEpisodeResumeForShow(
+        playlistId: Long,
+        showTitleKey: String,
+        seasonNumber: Int,
+        episodeNumber: Int,
+        fallbackEpisodeId: Long = 0L
+    ): EpisodeResumeInfo? {
+        val cleanKey = showTitleKey.trim()
+        val userStateDao = database?.titleUserStateDao()
+        if (userStateDao != null && playlistId > 0L && cleanKey.isNotEmpty() && seasonNumber > 0 && episodeNumber > 0) {
+            val state = userStateDao.getState(
+                playlistId = playlistId,
+                streamType = "series",
+                titleKey = cleanKey,
+                seasonNumber = seasonNumber,
+                episodeNumber = episodeNumber
+            )
+            if (state != null && state.lastPositionMs > 0L) {
+                return EpisodeResumeInfo(
+                    positionMs = state.lastPositionMs,
+                    durationMs = state.durationMs,
+                    updatedAtMs = state.updatedAtMs
+                )
+            }
+        }
+        return if (fallbackEpisodeId > 0L) {
+            getEpisodeResumeInfo(playlistId, fallbackEpisodeId)
+        } else {
+            null
+        }
+    }
+
+    suspend fun getEpisodeStatesForShow(
+        playlistId: Long,
+        showTitleKey: String
+    ): Map<Pair<Int, Int>, EpisodeResumeInfo> {
+        val cleanKey = showTitleKey.trim()
+        val userStateDao = database?.titleUserStateDao() ?: return emptyMap()
+        if (playlistId <= 0L || cleanKey.isEmpty()) return emptyMap()
+        val rows = userStateDao.getEpisodeStatesForShow(playlistId, cleanKey)
+        val result = LinkedHashMap<Pair<Int, Int>, EpisodeResumeInfo>(rows.size)
+        for (row in rows) {
+            if (row.lastPositionMs > 0L) {
+                result[row.seasonNumber to row.episodeNumber] = EpisodeResumeInfo(
+                    positionMs = row.lastPositionMs,
+                    durationMs = row.durationMs,
+                    updatedAtMs = row.updatedAtMs
+                )
+            }
+        }
+        return result
+    }
+
+    /**
+     * Background backfill helper carrying existing `streams.isFavorite`, `streams.lastPositionMs`,
+     * and `playback_progress` rows into `title_user_state` without blocking Room migration.
+     */
+    suspend fun backfillTitleUserStateIfNeeded(playlistId: Long): Int = withContext(Dispatchers.IO) {
+        if (playlistId <= 0L) return@withContext 0
+        var totalUpserted = 0
+        totalUpserted += snapshotVodUserStateToTitleStore(playlistId, "movie")
+        totalUpserted += snapshotVodUserStateToTitleStore(playlistId, "series")
+        totalUpserted
+    }
+
+    private suspend fun snapshotVodUserStateToTitleStore(
+        playlistId: Long,
+        streamType: String
+    ): Int {
+        val userStateDao = database?.titleUserStateDao() ?: return 0
+        val cleanType = streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return 0
+
+        val mergedByKey = LinkedHashMap<String, TitleUserStateEntity>()
+        val now = System.currentTimeMillis()
+
+        suspend fun mergeStreamState(
+            stream: StreamEntity,
+            isFavorite: Boolean,
+            positionMs: Long,
+            durationMs: Long,
+            watchTs: Long
+        ) {
+            val titleKey = resolveCanonicalTitleKeyForStream(stream)
+            if (titleKey.isBlank()) return
+            val existingInDb = mergedByKey[titleKey]
+                ?: userStateDao.getState(playlistId, cleanType, titleKey, 0, 0)
+            val combinedFav = isFavorite || (existingInDb?.isFavorite == true) || stream.isFavorite
+            val combinedPos = maxOf(positionMs, existingInDb?.lastPositionMs ?: 0L, stream.lastPositionMs)
+            val combinedDur = maxOf(durationMs, existingInDb?.durationMs ?: 0L)
+            val combinedTs = maxOf(watchTs, existingInDb?.watchHistoryTimestamp ?: 0L, stream.watchHistoryTimestamp)
+            if (!combinedFav && combinedPos <= 0L && combinedTs <= 0L) return
+            mergedByKey[titleKey] = TitleUserStateEntity(
+                playlistId = playlistId,
+                streamType = cleanType,
+                titleKey = titleKey,
+                seasonNumber = 0,
+                episodeNumber = 0,
+                isFavorite = combinedFav,
+                lastPositionMs = combinedPos,
+                durationMs = combinedDur,
+                watchHistoryTimestamp = combinedTs,
+                lastPlayedStreamId = stream.streamId,
+                updatedAtMs = maxOf(existingInDb?.updatedAtMs ?: 0L, now)
+            )
+        }
+
+        val favStreams = streamDao.getFavoriteStreamsByType(playlistId, cleanType).first()
+        for (s in favStreams) {
+            mergeStreamState(s, isFavorite = true, positionMs = s.lastPositionMs, durationMs = 0L, watchTs = s.watchHistoryTimestamp)
+        }
+
+        val savedPositions = streamDao.getSavedStreamPositions(playlistId, cleanType)
+        for (pos in savedPositions) {
+            val stream = streamDao.getStreamByProviderId(playlistId, pos.streamId) ?: continue
+            mergeStreamState(
+                stream = stream,
+                isFavorite = stream.isFavorite,
+                positionMs = pos.lastPositionMs,
+                durationMs = 0L,
+                watchTs = pos.watchHistoryTimestamp
+            )
+        }
+
+        val progressDao = database?.playbackProgressDao()
+        if (progressDao != null && cleanType == "movie") {
+            val progressRows = progressDao.getByPlaylist(playlistId).filter {
+                val t = it.streamType.trim().lowercase(Locale.US)
+                t == "movie" || t == "vod"
+            }
+            for (prog in progressRows) {
+                if (prog.positionMs <= 0L) continue
+                val stream = streamDao.getStreamByProviderId(playlistId, prog.streamId) ?: continue
+                mergeStreamState(
+                    stream = stream,
+                    isFavorite = stream.isFavorite,
+                    positionMs = prog.positionMs,
+                    durationMs = prog.durationMs,
+                    watchTs = prog.updatedAtMs
+                )
+            }
+        }
+
+        if (mergedByKey.isNotEmpty()) {
+            userStateDao.upsertAll(mergedByKey.values.toList())
+        }
+        return mergedByKey.size
+    }
+
+    private suspend fun resolveCurrentStreamsForTitleKey(
+        playlistId: Long,
+        streamType: String,
+        titleKey: String
+    ): List<StreamEntity> {
+        val byId = LinkedHashMap<Long, StreamEntity>()
+        val members = vodGroupDao?.getMemberStreamsForGroup(playlistId, streamType, titleKey).orEmpty()
+        for (m in members) {
+            byId[m.id] = m
+        }
+        if (byId.isEmpty()) {
+            val groupRow = vodGroupDao?.getGroupByKey(playlistId, streamType, titleKey)
+            if (groupRow != null && groupRow.representativeStreamDbId > 0L) {
+                val rep = streamDao.getStreamByDbId(groupRow.representativeStreamDbId)
+                if (rep != null) {
+                    byId[rep.id] = rep
+                }
+            }
+        }
+        if (byId.isEmpty()) {
+            val byKey = streamDao.getVersionsByGroupKey(playlistId, streamType, titleKey)
+            for (s in byKey) {
+                byId[s.id] = s
+            }
+        }
+        return byId.values.toList()
+    }
+
+    private suspend fun hydrateStreamUserStateFromTitleState(
+        playlistId: Long,
+        streamType: String
+    ) {
+        val userStateDao = database?.titleUserStateDao() ?: return
+        val cleanType = streamType.trim().lowercase(Locale.US)
+        if (cleanType != "movie" && cleanType != "series") return
+
+        val favKeys = userStateDao.getFavoriteTitleKeys(playlistId, cleanType)
+        if (favKeys.isNotEmpty()) {
+            val favProviderIds = LinkedHashSet<Long>()
+            for (titleKey in favKeys) {
+                val streams = resolveCurrentStreamsForTitleKey(playlistId, cleanType, titleKey)
+                for (s in streams) {
+                    if (!s.isFavorite) {
+                        favProviderIds.add(s.streamId)
+                    }
+                }
+            }
+            if (favProviderIds.isNotEmpty()) {
+                for (chunk in favProviderIds.chunked(500)) {
+                    streamDao.restoreFavorites(playlistId, cleanType, chunk)
+                }
+            }
+        }
+
+        val recentStates = userStateDao.getRecentWatchStates(playlistId, cleanType, limit = 500)
+        val progressDao = database?.playbackProgressDao()
+        for (state in recentStates) {
+            if (state.seasonNumber != 0 || state.episodeNumber != 0) continue
+            if (state.lastPositionMs <= 0L && state.watchHistoryTimestamp <= 0L) continue
+            val streams = resolveCurrentStreamsForTitleKey(playlistId, cleanType, state.titleKey)
+            for (s in streams) {
+                if (s.lastPositionMs < state.lastPositionMs || s.watchHistoryTimestamp < state.watchHistoryTimestamp) {
+                    streamDao.restoreStreamPosition(
+                        playlistId = playlistId,
+                        type = cleanType,
+                        streamId = s.streamId,
+                        lastPositionMs = maxOf(s.lastPositionMs, state.lastPositionMs),
+                        watchHistoryTimestamp = maxOf(s.watchHistoryTimestamp, state.watchHistoryTimestamp)
+                    )
+                }
+                if (progressDao != null && cleanType == "movie" && state.lastPositionMs > 0L) {
+                    val movieKey = buildPlaybackProgressKey(playlistId, s.streamId, "movie")
+                    val existingProg = progressDao.getByKey(movieKey)
+                    if (existingProg == null || existingProg.positionMs < state.lastPositionMs) {
+                        progressDao.upsert(
+                            PlaybackProgressEntity(
+                                progressKey = movieKey,
+                                playlistId = playlistId,
+                                streamId = s.streamId,
+                                streamType = "movie",
+                                positionMs = state.lastPositionMs,
+                                durationMs = state.durationMs,
+                                updatedAtMs = state.updatedAtMs
+                            )
+                        )
+                    }
+                }
+            }
+        }
     }
 
     // Per-Episode Playback Resume Tracking keyed by "${playlistId}_ep_${episodeId}"
@@ -1796,6 +2499,9 @@ class IptvRepository(
     suspend fun toggleParentalEnabled(enabled: Boolean) {
         val current = getParentalSettingsOnce()
         parentalDao.saveSettings(current.copy(isEnabled = enabled))
+        if (enabled) {
+            purgeAllAdultContent()
+        }
     }
 
     suspend fun setCategoryLocked(playlistId: Long, categoryId: String, isLocked: Boolean) {
@@ -1855,9 +2561,10 @@ class IptvRepository(
 
     /**
      * Permanently purges any Adult/+18 categories and streams from the local SQLite database.
-     * Invoked automatically on app startup and after every catalog synchronization.
+     * Gated to startup housekeeping and parental/adult filter toggles (not routine section syncs).
      */
     suspend fun purgeAllAdultContent() = withContext(Dispatchers.IO) {
+        adultPurgeInvocationCount.incrementAndGet()
         val purgedAdultCats = categoryDao.purgeAdultCategories()
         if (purgedAdultCats > 0) {
             streamDao.purgeStreamsInDeletedCategories()
@@ -2032,16 +2739,37 @@ class IptvRepository(
             return@withContext Result.failure(IllegalStateException("A $sectionLabel synchronization job is already running"))
         }
 
+        val laneMutex = if (isVodSection) catalogLock else liveLock
         try {
-        catalogProcessingMutex.withLock {
+        laneMutex.withLock {
         val cleanCategoryId = categoryId?.trim()?.takeIf { it.isNotEmpty() }
         val isCategoryScoped = cleanCategoryId != null
         val existingSyncState = syncSectionStateDao?.getSectionOnce(playlist.id, catType)
+        val initialCheckpoint = existingSyncState?.checkpointStage.orEmpty()
+            .trim()
+            .uppercase(Locale.US)
+            .ifBlank { CatalogTaskOrchestrator.CHECKPOINT_NONE }
         val priorLastSuccessMs = existingSyncState?.lastSuccessfulSyncMs ?: 0L
         val priorEtag = existingSyncState?.etag.orEmpty()
         val priorLastModified = existingSyncState?.lastModified.orEmpty()
         val sendEtag = if (!forceFullReconcile && !isCategoryScoped && priorEtag.isNotBlank()) priorEtag else null
         val sendLastModified = if (!forceFullReconcile && !isCategoryScoped && priorLastModified.isNotBlank()) priorLastModified else null
+
+        fun currentDbBatchSize(): Int {
+            val otherLaneActive = if (isVodSection) liveLock.isLocked else catalogLock.isLocked
+            val baseBatch = PlaybackResourceGovernor.recommendedDbBatchSize()
+            return if (otherLaneActive) baseBatch.coerceAtMost(250) else baseBatch
+        }
+
+        suspend fun checkCatalogYieldRequested(checkpointStage: String) {
+            if (!isVodSection) return
+            val stateDao = syncSectionStateDao ?: return
+            val row = stateDao.getSectionOnce(playlist.id, catType)
+            if (row?.yieldRequested == true) {
+                stateDao.updateCheckpointStage(playlist.id, catType, checkpointStage)
+                throw CatalogSyncYieldedException(checkpointStage)
+            }
+        }
 
         val sessionId = UUID.randomUUID().toString()
         val attemptStartMs = System.currentTimeMillis()
@@ -2145,398 +2873,404 @@ class IptvRepository(
             // Ensure direct non-worker calls enter RUNNING cleanly via the FSM
             ensureRunningStateForDirectExecution(telemetry)
 
-            // Stage 1: CONNECTING_AND_CHECKING (0..5%)
-            emitTelemetry(
-                updated = telemetry.copy(
-                    status = SyncStatus.RUNNING,
-                    stage = SyncStage.CONNECTING_AND_CHECKING,
-                    progressPercent = 1,
-                    isIndeterminate = false
-                ),
-                statusText = "Connecting to sync $sectionLabel…",
-                forceDbWrite = true
-            )
-
-            val authResult = xtreamClient.authenticate(
-                playlist.serverUrl,
-                playlist.username,
-                plainPassword
-            )
-            if (authResult.isFailure) {
-                val authErr = authResult.exceptionOrNull()
-                val rawErr = authErr?.message ?: "Authentication failed"
-                val safeErr = SecurityManager.redactSensitiveText(rawErr, playlist.username, plainPassword)
-                val terminalStatus = if (isTransientNetworkError(authErr)) {
-                    SyncStatus.INTERRUPTED
-                } else {
-                    SyncStatus.FAILED
-                }
-                emitTelemetry(
-                    updated = telemetry.copy(
-                        status = terminalStatus,
-                        isIndeterminate = false,
-                        errorMessage = safeErr
-                    ),
-                    statusText = if (terminalStatus == SyncStatus.INTERRUPTED) {
-                        "$sectionLabel sync interrupted"
-                    } else {
-                        "$sectionLabel sync failed"
-                    },
-                    forceDbWrite = true
-                )
-                return@withContext Result.failure(Exception(safeErr))
-            }
-
-            val authData = authResult.getOrNull()
-            val resolvedServerUrl = authData?.resolvedServerUrl?.takeIf { it.isNotBlank() } ?: playlist.serverUrl.trim()
-
-            emitTelemetry(
-                updated = telemetry.copy(
-                    stage = SyncStage.CONNECTING_AND_CHECKING,
-                    progressPercent = 3
-                ),
-                statusText = "Fetching $sectionLabel categories…",
-                forceDbWrite = false
-            )
-
-            val (sectionCatsRaw, adultCatIds) = xtreamClient.fetchCategoriesWithAdultIds(
-                resolvedServerUrl, playlist.username, plainPassword,
-                action = catAction, categoryType = catType, playlistId = playlist.id
-            )
-            val sectionCats = sectionCatsRaw.filterNot { SecurityManager.isAdultContent(it.categoryName) }
-            if (!isCategoryScoped && sectionCats.isNotEmpty()) {
-                runInDbTransaction {
-                    categoryDao.clearCategoriesByType(playlist.id, catType)
-                    categoryDao.insertCategories(sectionCats)
-                }
-                restoreLockedCategories(playlist.id)
-            }
-            val sectionCategoryNameMap = if (isVodSection) {
-                val sourceCats = if (sectionCats.isNotEmpty()) sectionCats else categoryDao.getCategoriesOnce(playlist.id, catType)
-                sourceCats.associate { it.categoryId to it.categoryName }
-            } else {
-                emptyMap()
-            }
-
-            val hashRows = if (isCategoryScoped) {
-                streamDao.getStreamHashesByCategory(playlist.id, streamType, cleanCategoryId!!)
-            } else {
-                streamDao.getStreamHashesByType(playlist.id, streamType)
-            }
-            val existingHashes = HashMap<Long, Long>(hashRows.size * 2 + 16)
-            for (row in hashRows) {
-                existingHashes[row.streamId] = row.metadataHash
-            }
-            val isInitialSync = existingHashes.isEmpty()
-
-            emitTelemetry(
-                updated = telemetry.copy(
-                    stage = SyncStage.CONNECTING_AND_CHECKING,
-                    progressPercent = 5
-                ),
-                statusText = "Checking $sectionLabel catalog updates…",
-                forceDbWrite = true
-            )
-
-            // Stage 2: DOWNLOADING_AND_DIFFING (5..55%)
-            var responseContentLength = -1L
             var responseEtag: String? = null
             var responseLastModified: String? = null
-            var httpNotModified = false
-            val latestBytesRead = AtomicLong(0L)
-
+            var streamCompletedCleanly = false
             var itemsDownloaded = 0
             var itemsAdded = 0
             var itemsUpdated = 0
             var itemsUnchanged = 0
             var itemsSkipped = 0
             var itemsPersisted = 0
-            var lastDownloadTelemetryItems = 0
-            var lastDownloadTelemetryMs = 0L
-            val seenStreamIds = HashSet<Long>(existingHashes.size + 256)
+            var itemsRemoved = 0
+            var totalDiscovered = 0
+            var pendingWarning = ""
+            var forceFullVodRebuildFromRemovals = false
+            var isInitialSync = false
             val dirtyGroupKeys = LinkedHashSet<String>()
+            var sectionCategoryNameMap: Map<String, String> = emptyMap()
 
-            suspend fun maybeEmitDownloadTelemetry() {
-                val nowMs = System.currentTimeMillis()
-                val itemsDelta = itemsDownloaded - lastDownloadTelemetryItems
-                if (itemsDelta >= 5_000 || (nowMs - lastDownloadTelemetryMs) >= 500L) {
-                    lastDownloadTelemetryItems = itemsDownloaded
-                    lastDownloadTelemetryMs = nowMs
-                    val (dlPct, isIndet) = SyncTelemetry.computeDownloadStageProgress(
-                        bytesRead = latestBytesRead.get(),
-                        contentLength = responseContentLength,
-                        previousPercent = telemetry.progressPercent
-                    )
+            val existingRawStreamCount = if (isVodSection) {
+                streamDao.countStreams(playlist.id, streamType)
+            } else {
+                0
+            }
+            val resumeFromDownloadedCheckpoint = isVodSection &&
+                !isCategoryScoped &&
+                !forceFullReconcile &&
+                (initialCheckpoint == CatalogTaskOrchestrator.CHECKPOINT_DOWNLOADED ||
+                    initialCheckpoint == CatalogTaskOrchestrator.CHECKPOINT_GROUPED) &&
+                existingRawStreamCount > 0
+
+            if (resumeFromDownloadedCheckpoint) {
+                // Checkpoint resume: skip network download & stream upsert and jump straight to grouping/publish
+                sectionCategoryNameMap = categoryDao.getCategoriesOnce(playlist.id, catType)
+                    .associate { it.categoryId to it.categoryName }
+                totalDiscovered = existingRawStreamCount
+                itemsDownloaded = existingRawStreamCount
+                isInitialSync = initialCheckpoint == CatalogTaskOrchestrator.CHECKPOINT_DOWNLOADED
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        status = SyncStatus.RUNNING,
+                        stage = SyncStage.PARSING_AND_VALIDATING,
+                        isIndeterminate = false,
+                        progressPercent = SyncStage.PARSING_AND_VALIDATING.endPct,
+                        totalDiscovered = existingRawStreamCount,
+                        itemsDownloaded = existingRawStreamCount,
+                        itemsProcessed = existingRawStreamCount
+                    ),
+                    statusText = "Resuming $sectionLabel organization from checkpoint…",
+                    forceDbWrite = true
+                )
+                checkCatalogYieldRequested(initialCheckpoint)
+            } else {
+                // Stage 1: CONNECTING_AND_CHECKING (0..5%)
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        status = SyncStatus.RUNNING,
+                        stage = SyncStage.CONNECTING_AND_CHECKING,
+                        progressPercent = 1,
+                        isIndeterminate = false
+                    ),
+                    statusText = "Connecting to sync $sectionLabel…",
+                    forceDbWrite = true
+                )
+
+                val authResult = xtreamClient.authenticate(
+                    playlist.serverUrl,
+                    playlist.username,
+                    plainPassword
+                )
+                if (authResult.isFailure) {
+                    val authErr = authResult.exceptionOrNull()
+                    val rawErr = authErr?.message ?: "Authentication failed"
+                    val safeErr = SecurityManager.redactSensitiveText(rawErr, playlist.username, plainPassword)
+                    val terminalStatus = if (isTransientNetworkError(authErr)) {
+                        SyncStatus.INTERRUPTED
+                    } else {
+                        SyncStatus.FAILED
+                    }
                     emitTelemetry(
                         updated = telemetry.copy(
-                            stage = SyncStage.DOWNLOADING_AND_DIFFING,
-                            progressPercent = dlPct,
-                            isIndeterminate = isIndet,
-                            itemsDownloaded = itemsDownloaded,
-                            itemsProcessed = itemsDownloaded,
-                            itemsUnchanged = itemsUnchanged,
-                            itemsAdded = itemsAdded,
-                            itemsUpdated = itemsUpdated,
-                            itemsSkipped = itemsSkipped,
-                            itemsPersisted = itemsPersisted,
-                            lastContentLength = responseContentLength
+                            status = terminalStatus,
+                            isIndeterminate = false,
+                            errorMessage = safeErr
                         ),
-                        statusText = "Downloading $sectionLabel ($itemsDownloaded items)…"
+                        statusText = if (terminalStatus == SyncStatus.INTERRUPTED) {
+                            "$sectionLabel sync interrupted"
+                        } else {
+                            "$sectionLabel sync failed"
+                        },
+                        forceDbWrite = true
                     )
+                    return@withContext Result.failure(Exception(safeErr))
                 }
-            }
 
-            val streamResult = xtreamClient.streamCatalogEntries(
-                serverUrl = resolvedServerUrl,
-                username = playlist.username,
-                password = plainPassword,
-                action = streamAction,
-                streamType = streamType,
-                playlistId = playlist.id,
-                batchSize = 2000,
-                categoryNameMap = sectionCategoryNameMap,
-                categoryId = cleanCategoryId,
-                etag = sendEtag,
-                lastModified = sendLastModified,
-                onHttpMeta = { contentLength, respEtag, respLastMod, notModified ->
-                    responseContentLength = contentLength
-                    responseEtag = respEtag
-                    responseLastModified = respLastMod
-                    httpNotModified = notModified
-                    if (!notModified) {
-                        val isIndet = contentLength <= 0L
-                        val nextState = telemetry.copy(
-                            stage = SyncStage.DOWNLOADING_AND_DIFFING,
-                            progressPercent = maxOf(telemetry.progressPercent, SyncStage.DOWNLOADING_AND_DIFFING.startPct),
-                            isIndeterminate = isIndet,
-                            lastContentLength = contentLength
-                        )
-                        telemetry = nextState
-                        mirrorLegacyUiState(nextState, "Downloading $sectionLabel…")
+                val authData = authResult.getOrNull()
+                val resolvedServerUrl = authData?.resolvedServerUrl?.takeIf { it.isNotBlank() } ?: playlist.serverUrl.trim()
+
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        stage = SyncStage.CONNECTING_AND_CHECKING,
+                        progressPercent = 3
+                    ),
+                    statusText = "Fetching $sectionLabel categories…",
+                    forceDbWrite = false
+                )
+
+                val (sectionCatsRaw, adultCatIds) = xtreamClient.fetchCategoriesWithAdultIds(
+                    resolvedServerUrl, playlist.username, plainPassword,
+                    action = catAction, categoryType = catType, playlistId = playlist.id
+                )
+                val sectionCats = sectionCatsRaw.filterNot { SecurityManager.isAdultContent(it.categoryName) }
+                if (!isCategoryScoped && sectionCats.isNotEmpty()) {
+                    runInDbTransaction {
+                        categoryDao.clearCategoriesByType(playlist.id, catType)
+                        categoryDao.insertCategories(sectionCats)
                     }
-                },
-                onBytesRead = { bytes ->
-                    latestBytesRead.set(bytes)
-                    if (responseContentLength > 0L) {
-                        val (pct, isIndet) = SyncTelemetry.computeDownloadStageProgress(
-                            bytesRead = bytes,
+                    restoreLockedCategories(playlist.id)
+                }
+                sectionCategoryNameMap = if (isVodSection) {
+                    val sourceCats = if (sectionCats.isNotEmpty()) sectionCats else categoryDao.getCategoriesOnce(playlist.id, catType)
+                    sourceCats.associate { it.categoryId to it.categoryName }
+                } else {
+                    emptyMap()
+                }
+
+                val hashRows = if (isCategoryScoped) {
+                    streamDao.getStreamHashesByCategory(playlist.id, streamType, cleanCategoryId!!)
+                } else {
+                    streamDao.getStreamHashesByType(playlist.id, streamType)
+                }
+                val existingHashes = HashMap<Long, Long>(hashRows.size * 2 + 16)
+                for (row in hashRows) {
+                    existingHashes[row.streamId] = row.metadataHash
+                }
+                isInitialSync = existingHashes.isEmpty()
+
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        stage = SyncStage.CONNECTING_AND_CHECKING,
+                        progressPercent = 5
+                    ),
+                    statusText = "Checking $sectionLabel catalog updates…",
+                    forceDbWrite = true
+                )
+
+                // Stage 2: DOWNLOADING_AND_DIFFING (5..55%)
+                var responseContentLength = -1L
+                var httpNotModified = false
+                val latestBytesRead = AtomicLong(0L)
+
+                var lastDownloadTelemetryItems = 0
+                var lastDownloadTelemetryMs = 0L
+                val seenStreamIds = HashSet<Long>(existingHashes.size + 256)
+
+                suspend fun maybeEmitDownloadTelemetry() {
+                    val nowMs = System.currentTimeMillis()
+                    val itemsDelta = itemsDownloaded - lastDownloadTelemetryItems
+                    if (itemsDelta >= 5_000 || (nowMs - lastDownloadTelemetryMs) >= 500L) {
+                        lastDownloadTelemetryItems = itemsDownloaded
+                        lastDownloadTelemetryMs = nowMs
+                        val (dlPct, isIndet) = SyncTelemetry.computeDownloadStageProgress(
+                            bytesRead = latestBytesRead.get(),
                             contentLength = responseContentLength,
                             previousPercent = telemetry.progressPercent
                         )
-                        if (pct > telemetry.progressPercent) {
+                        emitTelemetry(
+                            updated = telemetry.copy(
+                                stage = SyncStage.DOWNLOADING_AND_DIFFING,
+                                progressPercent = dlPct,
+                                isIndeterminate = isIndet,
+                                itemsDownloaded = itemsDownloaded,
+                                itemsProcessed = itemsDownloaded,
+                                itemsUnchanged = itemsUnchanged,
+                                itemsAdded = itemsAdded,
+                                itemsUpdated = itemsUpdated,
+                                itemsSkipped = itemsSkipped,
+                                itemsPersisted = itemsPersisted,
+                                lastContentLength = responseContentLength
+                            ),
+                            statusText = "Downloading $sectionLabel ($itemsDownloaded items)…"
+                        )
+                    }
+                }
+
+                val streamResult = xtreamClient.streamCatalogEntries(
+                    serverUrl = resolvedServerUrl,
+                    username = playlist.username,
+                    password = plainPassword,
+                    action = streamAction,
+                    streamType = streamType,
+                    playlistId = playlist.id,
+                    batchSize = 2000,
+                    categoryNameMap = sectionCategoryNameMap,
+                    categoryId = cleanCategoryId,
+                    etag = sendEtag,
+                    lastModified = sendLastModified,
+                    onHttpMeta = { contentLength, respEtag, respLastMod, notModified ->
+                        responseContentLength = contentLength
+                        responseEtag = respEtag
+                        responseLastModified = respLastMod
+                        httpNotModified = notModified
+                        if (!notModified) {
+                            val isIndet = contentLength <= 0L
                             val nextState = telemetry.copy(
                                 stage = SyncStage.DOWNLOADING_AND_DIFFING,
-                                progressPercent = pct,
-                                isIndeterminate = isIndet
+                                progressPercent = maxOf(telemetry.progressPercent, SyncStage.DOWNLOADING_AND_DIFFING.startPct),
+                                isIndeterminate = isIndet,
+                                lastContentLength = contentLength
                             )
                             telemetry = nextState
-                            mirrorLegacyUiState(
-                                nextState,
-                                "Downloading $sectionLabel ($itemsDownloaded items)…"
+                            mirrorLegacyUiState(nextState, "Downloading $sectionLabel…")
+                        }
+                    },
+                    onBytesRead = { bytes ->
+                        latestBytesRead.set(bytes)
+                        if (responseContentLength > 0L) {
+                            val (pct, isIndet) = SyncTelemetry.computeDownloadStageProgress(
+                                bytesRead = bytes,
+                                contentLength = responseContentLength,
+                                previousPercent = telemetry.progressPercent
                             )
+                            if (pct > telemetry.progressPercent) {
+                                val nextState = telemetry.copy(
+                                    stage = SyncStage.DOWNLOADING_AND_DIFFING,
+                                    progressPercent = pct,
+                                    isIndeterminate = isIndet
+                                )
+                                telemetry = nextState
+                                mirrorLegacyUiState(
+                                    nextState,
+                                    "Downloading $sectionLabel ($itemsDownloaded items)…"
+                                )
+                            }
                         }
+                    },
+                    existingHashes = existingHashes,
+                    onUnchangedBatch = { unchangedIds ->
+                        seenStreamIds.addAll(unchangedIds)
+                        itemsDownloaded += unchangedIds.size
+                        itemsUnchanged += unchangedIds.size
+                        maybeEmitDownloadTelemetry()
+                        PlaybackResourceGovernor.throttleIfPlaybackActive()
+                        checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_NONE)
                     }
-                },
-                existingHashes = existingHashes,
-                onUnchangedBatch = { unchangedIds ->
-                    seenStreamIds.addAll(unchangedIds)
-                    itemsDownloaded += unchangedIds.size
-                    itemsUnchanged += unchangedIds.size
-                    maybeEmitDownloadTelemetry()
-                    PlaybackResourceGovernor.throttleIfPlaybackActive()
-                }
-            ) { batch, _ ->
-                val toInsert = ArrayList<StreamEntity>(batch.size / 2 + 16)
-                val toUpdate = ArrayList<StreamEntity>(batch.size / 4 + 16)
+                ) { batch, _ ->
+                    val toInsert = ArrayList<StreamEntity>(batch.size / 2 + 16)
+                    val toUpdate = ArrayList<StreamEntity>(batch.size / 4 + 16)
 
-                for (item in batch) {
-                    val isAdultItem = SecurityManager.isAdultContent(item.name) ||
-                        (item.categoryId.isNotBlank() && item.categoryId in adultCatIds)
-                    if (isAdultItem) {
-                        itemsSkipped++
-                    } else {
-                        itemsDownloaded++
-                        seenStreamIds.add(item.streamId)
-                        val oldHash = existingHashes[item.streamId]
-                        if (oldHash == null) {
-                            toInsert.add(item)
-                            itemsAdded++
-                            if (isVodSection && item.canonicalGroupKey.isNotBlank()) {
-                                dirtyGroupKeys.add(item.canonicalGroupKey)
-                            }
-                        } else if (oldHash != item.metadataHash) {
-                            toUpdate.add(item)
-                            itemsUpdated++
-                            if (isVodSection && item.canonicalGroupKey.isNotBlank()) {
-                                dirtyGroupKeys.add(item.canonicalGroupKey)
-                            }
+                    for (item in batch) {
+                        val isAdultItem = SecurityManager.isAdultContent(item.name) ||
+                            (item.categoryId.isNotBlank() && item.categoryId in adultCatIds)
+                        if (isAdultItem) {
+                            itemsSkipped++
                         } else {
-                            itemsUnchanged++
-                        }
-                    }
-                }
-
-                if (toInsert.isNotEmpty() || toUpdate.isNotEmpty()) {
-                    val dbBatchSize = PlaybackResourceGovernor.recommendedDbBatchSize()
-                    if (toInsert.isNotEmpty()) {
-                        for (insertChunk in toInsert.chunked(dbBatchSize)) {
-                            runInDbTransaction {
-                                streamDao.insertStreamsBatch(insertChunk)
-                            }
-                            PlaybackResourceGovernor.throttleIfPlaybackActive()
-                        }
-                    }
-                    if (toUpdate.isNotEmpty()) {
-                        for (updateChunk in toUpdate.chunked(dbBatchSize)) {
-                            runInDbTransaction {
-                                for (u in updateChunk) {
-                                    streamDao.updateStreamMetadataByProviderId(
-                                        playlistId = u.playlistId,
-                                        streamType = u.streamType,
-                                        streamId = u.streamId,
-                                        categoryId = u.categoryId,
-                                        name = u.name,
-                                        streamIcon = u.streamIcon,
-                                        epgChannelId = u.epgChannelId,
-                                        rating = u.rating,
-                                        tvArchive = u.tvArchive,
-                                        tvArchiveDuration = u.tvArchiveDuration,
-                                        containerExtension = u.containerExtension,
-                                        tmdbId = u.tmdbId,
-                                        canonicalGroupKey = u.canonicalGroupKey,
-                                        versionTag = u.versionTag,
-                                        addedEpoch = u.addedEpoch,
-                                        ratingNumeric = u.ratingNumeric,
-                                        releaseYear = u.releaseYear,
-                                        genres = u.genres,
-                                        metadataHash = u.metadataHash
-                                    )
+                            itemsDownloaded++
+                            seenStreamIds.add(item.streamId)
+                            val oldHash = existingHashes[item.streamId]
+                            if (oldHash == null) {
+                                toInsert.add(item)
+                                itemsAdded++
+                                if (isVodSection && item.canonicalGroupKey.isNotBlank()) {
+                                    dirtyGroupKeys.add(item.canonicalGroupKey)
                                 }
-                            }
-                            PlaybackResourceGovernor.throttleIfPlaybackActive()
-                        }
-                    }
-                    itemsPersisted += toInsert.size + toUpdate.size
-                } else {
-                    PlaybackResourceGovernor.throttleIfPlaybackActive()
-                }
-
-                maybeEmitDownloadTelemetry()
-            }
-
-            // Fast-path HTTP 304 Not Modified: zero stream writes
-            if (streamResult.notModified || httpNotModified) {
-                val existingGroupCount = if (isVodSection && vodGroupDao != null) {
-                    vodGroupDao.countGroupsByType(playlist.id, streamType)
-                } else {
-                    0
-                }
-                val needsInitialMaterialization = isVodSection && vodGroupDao != null &&
-                    existingGroupCount == 0 && existingHashes.isNotEmpty()
-                if (!needsInitialMaterialization) {
-                    val nowMs = System.currentTimeMillis()
-                    val finalCount = streamDao.countStreams(playlist.id, streamType)
-                    emitTelemetry(
-                        updated = telemetry.copy(
-                            status = SyncStatus.COMPLETED,
-                            stage = SyncStage.FINALIZING,
-                            isIndeterminate = false,
-                            progressPercent = 100,
-                            totalDiscovered = finalCount,
-                            itemsProcessed = finalCount,
-                            itemsUnchanged = finalCount,
-                            itemsGrouped = existingGroupCount,
-                            lastSuccessfulSyncMs = nowMs,
-                            etag = responseEtag ?: priorEtag,
-                            lastModified = responseLastModified ?: priorLastModified,
-                            pendingUpdateAvailable = false,
-                            pendingUpdateSummary = "",
-                            errorMessage = ""
-                        ),
-                        statusText = "$sectionLabel up to date",
-                        forceDbWrite = true
-                    )
-                    return@withContext Result.success(Unit)
-                }
-            }
-
-            // Stage 3: PARSING_AND_VALIDATING (55..65%)
-            itemsSkipped += streamResult.skippedAdult
-            val totalDiscovered = itemsDownloaded
-            emitTelemetry(
-                updated = telemetry.copy(
-                    stage = SyncStage.PARSING_AND_VALIDATING,
-                    isIndeterminate = false,
-                    progressPercent = maxOf(telemetry.progressPercent, SyncStage.PARSING_AND_VALIDATING.startPct),
-                    totalDiscovered = totalDiscovered,
-                    itemsDownloaded = itemsDownloaded,
-                    itemsProcessed = itemsDownloaded,
-                    itemsUnchanged = itemsUnchanged,
-                    itemsAdded = itemsAdded,
-                    itemsUpdated = itemsUpdated,
-                    itemsSkipped = itemsSkipped,
-                    itemsPersisted = itemsPersisted
-                ),
-                statusText = "Validating $sectionLabel changes…",
-                forceDbWrite = true
-            )
-
-            // Safe Removal Validation (only when full section completed cleanly)
-            var itemsRemoved = 0
-            var pendingWarning = ""
-            var forceFullVodRebuildFromRemovals = false
-
-            if (!isCategoryScoped && streamResult.completedCleanly && !streamResult.notModified) {
-                val missingIds = ArrayList<Long>()
-                for (existingId in existingHashes.keys) {
-                    if (existingId !in seenStreamIds) {
-                        missingIds.add(existingId)
-                    }
-                }
-                if (missingIds.isNotEmpty()) {
-                    if (existingHashes.size > 100 && seenStreamIds.size < (existingHashes.size / 2)) {
-                        pendingWarning = "Skipped removing ${missingIds.size} $sectionLabel items: provider returned partial catalog (${seenStreamIds.size}/${existingHashes.size})"
-                        Log.w("IptvRepository", pendingWarning)
-                    } else {
-                        if (isVodSection) {
-                            if (missingIds.size <= 200) {
-                                for (missingId in missingIds) {
-                                    val oldStream = streamDao.getStreamByProviderId(playlist.id, missingId)
-                                    if (oldStream != null && oldStream.canonicalGroupKey.isNotBlank()) {
-                                        dirtyGroupKeys.add(oldStream.canonicalGroupKey)
-                                    }
+                            } else if (oldHash != item.metadataHash) {
+                                toUpdate.add(item)
+                                itemsUpdated++
+                                if (isVodSection && item.canonicalGroupKey.isNotBlank()) {
+                                    dirtyGroupKeys.add(item.canonicalGroupKey)
                                 }
                             } else {
-                                forceFullVodRebuildFromRemovals = true
+                                itemsUnchanged++
                             }
                         }
-                        val deleteBatchSize = PlaybackResourceGovernor.recommendedDbBatchSize().coerceAtMost(500)
-                        for (chunk in missingIds.chunked(deleteBatchSize)) {
-                            runInDbTransaction {
-                                streamDao.deleteStreamsByProviderIds(playlist.id, streamType, chunk)
-                            }
-                            PlaybackResourceGovernor.throttleIfPlaybackActive()
-                        }
-                        itemsRemoved = missingIds.size
-                        itemsPersisted += itemsRemoved
+                    }
+
+                    if (toInsert.isNotEmpty() || toUpdate.isNotEmpty()) {
+                        persistStreamDeltaBatch(
+                            toInsert = toInsert,
+                            toUpdate = toUpdate,
+                            dbBatchSize = currentDbBatchSize(),
+                            onYieldCheck = { checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_NONE) }
+                        )
+                        itemsPersisted += toInsert.size + toUpdate.size
+                    } else {
+                        PlaybackResourceGovernor.throttleIfPlaybackActive()
+                        checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_NONE)
+                    }
+
+                    maybeEmitDownloadTelemetry()
+                }
+                streamCompletedCleanly = streamResult.completedCleanly
+
+                // Fast-path HTTP 304 Not Modified: zero stream writes
+                if (streamResult.notModified || httpNotModified) {
+                    val existingGroupCount = if (isVodSection && vodGroupDao != null) {
+                        vodGroupDao.countGroupsByType(playlist.id, streamType)
+                    } else {
+                        0
+                    }
+                    val needsInitialMaterialization = isVodSection && vodGroupDao != null &&
+                        existingGroupCount == 0 && existingHashes.isNotEmpty()
+                    if (!needsInitialMaterialization) {
+                        val nowMs = System.currentTimeMillis()
+                        val finalCount = streamDao.countStreams(playlist.id, streamType)
+                        emitTelemetry(
+                            updated = telemetry.copy(
+                                status = SyncStatus.COMPLETED,
+                                stage = SyncStage.FINALIZING,
+                                isIndeterminate = false,
+                                progressPercent = 100,
+                                totalDiscovered = finalCount,
+                                itemsProcessed = finalCount,
+                                itemsUnchanged = finalCount,
+                                itemsGrouped = existingGroupCount,
+                                lastSuccessfulSyncMs = nowMs,
+                                etag = responseEtag ?: priorEtag,
+                                lastModified = responseLastModified ?: priorLastModified,
+                                pendingUpdateAvailable = false,
+                                pendingUpdateSummary = "",
+                                errorMessage = ""
+                            ),
+                            statusText = "$sectionLabel up to date",
+                            forceDbWrite = true
+                        )
+                        return@withContext Result.success(Unit)
                     }
                 }
+
+                // Stage 3: PARSING_AND_VALIDATING (55..65%)
+                itemsSkipped += streamResult.skippedAdult
+                totalDiscovered = itemsDownloaded
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        stage = SyncStage.PARSING_AND_VALIDATING,
+                        isIndeterminate = false,
+                        progressPercent = maxOf(telemetry.progressPercent, SyncStage.PARSING_AND_VALIDATING.startPct),
+                        totalDiscovered = totalDiscovered,
+                        itemsDownloaded = itemsDownloaded,
+                        itemsProcessed = itemsDownloaded,
+                        itemsUnchanged = itemsUnchanged,
+                        itemsAdded = itemsAdded,
+                        itemsUpdated = itemsUpdated,
+                        itemsSkipped = itemsSkipped,
+                        itemsPersisted = itemsPersisted
+                    ),
+                    statusText = "Validating $sectionLabel changes…",
+                    forceDbWrite = true
+                )
+
+                // Safe Removal Validation (D2: 85% retention + 2 consecutive confirmed runs)
+                if (!isCategoryScoped && streamResult.completedCleanly && !streamResult.notModified) {
+                    val outcome = applySafeRemovalValidation(
+                        playlistId = playlist.id,
+                        catType = catType,
+                        streamType = streamType,
+                        sectionLabel = sectionLabel,
+                        isVodSection = isVodSection,
+                        existingHashes = existingHashes,
+                        seenStreamIds = seenStreamIds,
+                        priorDropRuns = existingSyncState?.consecutiveDropRuns ?: 0,
+                        dirtyGroupKeys = dirtyGroupKeys,
+                        deleteBatchSize = currentDbBatchSize().coerceAtMost(500),
+                        onYieldCheck = { checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_NONE) }
+                    )
+                    itemsRemoved = outcome.itemsRemoved
+                    itemsPersisted += outcome.itemsRemoved
+                    if (outcome.pendingWarning.isNotEmpty()) {
+                        pendingWarning = outcome.pendingWarning
+                    }
+                    if (outcome.forceFullVodRebuild) {
+                        forceFullVodRebuildFromRemovals = true
+                    }
+                }
+
+                // MS-14: Adult rows are already skipped during ingest; purgeAllAdultContent() is
+                // gated to startup housekeeping and parental/adult filter toggles.
+
+                emitTelemetry(
+                    updated = telemetry.copy(
+                        stage = SyncStage.PARSING_AND_VALIDATING,
+                        progressPercent = SyncStage.PARSING_AND_VALIDATING.endPct,
+                        itemsRemoved = itemsRemoved,
+                        itemsPersisted = itemsPersisted,
+                        pendingUpdateAvailable = pendingWarning.isNotEmpty(),
+                        pendingUpdateSummary = pendingWarning
+                    ),
+                    statusText = "Validated $sectionLabel catalog…",
+                    forceDbWrite = true
+                )
+
+                if (isVodSection) {
+                    syncSectionStateDao?.updateCheckpointStage(
+                        playlist.id,
+                        catType,
+                        CatalogTaskOrchestrator.CHECKPOINT_DOWNLOADED
+                    )
+                    checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_DOWNLOADED)
+                }
             }
-
-            purgeAllAdultContent()
-
-            emitTelemetry(
-                updated = telemetry.copy(
-                    stage = SyncStage.PARSING_AND_VALIDATING,
-                    progressPercent = SyncStage.PARSING_AND_VALIDATING.endPct,
-                    itemsRemoved = itemsRemoved,
-                    itemsPersisted = itemsPersisted,
-                    pendingUpdateAvailable = pendingWarning.isNotEmpty(),
-                    pendingUpdateSummary = pendingWarning
-                ),
-                statusText = "Validated $sectionLabel catalog…",
-                forceDbWrite = true
-            )
 
             // Stage 4 & 5: GROUPING_AND_ORGANIZING (65..85%) & PERSISTING_DATABASE (85..95%)
             var itemsGrouped = 0
@@ -2642,13 +3376,14 @@ class IptvRepository(
                     )
 
                     if (totalStreamRows <= 0) {
-                        runInDbTransaction {
-                            vodGroupDao.deleteGroupsByType(playlist.id, streamType)
-                            vodGroupDao.deleteGroupMembersByType(playlist.id, streamType)
-                            if (streamType == "movie") {
-                                vodGroupDao.deleteCollectionsForPlaylist(playlist.id)
-                            }
-                        }
+                        replaceVodCatalogGroupsInDb(
+                            dao = vodGroupDao,
+                            playlistId = playlist.id,
+                            streamType = streamType,
+                            groups = emptyList(),
+                            members = emptyList(),
+                            collections = emptyList()
+                        )
                         itemsGrouped = 0
                     } else {
                         val allProjections = ArrayList<StreamIndexProjection>(totalStreamRows)
@@ -2665,7 +3400,6 @@ class IptvRepository(
                             allProjections.addAll(chunk)
                             lastSeenId = chunk.last().id
 
-                            // Reading projections stays within 65..67% so progress never jumps to 80% while itemsGrouped == 0
                             val readPct = (SyncStage.GROUPING_AND_ORGANIZING.startPct +
                                 ((allProjections.size.toLong() * 2L) / maxOf(totalStreamRows, allProjections.size).toLong()).toInt())
                                 .coerceIn(SyncStage.GROUPING_AND_ORGANIZING.startPct, 67)
@@ -2678,8 +3412,15 @@ class IptvRepository(
                                 statusText = "Loading $sectionLabel (${allProjections.size} / $totalStreamRows)…"
                             )
                             PlaybackResourceGovernor.throttleIfPlaybackActive()
+                            checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_DOWNLOADED)
                             if (chunk.size < chunkSize) break
                         }
+
+                        val previousMembershipMap = buildPreviousMembershipMap(
+                            playlistId = playlist.id,
+                            streamType = streamType,
+                            projections = allProjections
+                        )
 
                         var groupingPersistJob: Job? = null
                         var lastGroupPersistAtMs = 0L
@@ -2690,6 +3431,7 @@ class IptvRepository(
                                 streamType = streamType,
                                 streams = allProjections,
                                 categoryNameMap = sectionCategoryNameMap,
+                                previousMembershipMap = previousMembershipMap,
                                 onProgress = { groupedCount, totalItems ->
                                     val mappedPct = SyncTelemetry.computeStageProgress(
                                         stage = SyncStage.GROUPING_AND_ORGANIZING,
@@ -2734,24 +3476,14 @@ class IptvRepository(
                             forceDbWrite = true
                         )
 
-                        runInDbTransaction {
-                            vodGroupDao.deleteGroupsByType(playlist.id, streamType)
-                            vodGroupDao.deleteGroupMembersByType(playlist.id, streamType)
-                            if (streamType == "movie") {
-                                vodGroupDao.deleteCollectionsForPlaylist(playlist.id)
-                            }
-                            for (batch in materializedGroups.chunked(2_000)) {
-                                vodGroupDao.insertGroupsBatch(batch)
-                            }
-                            for (batch in materializedMembers.chunked(2_000)) {
-                                vodGroupDao.insertGroupMembersBatch(batch)
-                            }
-                            if (streamType == "movie" && materializedCollections.isNotEmpty()) {
-                                for (batch in materializedCollections.chunked(500)) {
-                                    vodGroupDao.insertCollectionsBatch(batch)
-                                }
-                            }
-                        }
+                        replaceVodCatalogGroupsInDb(
+                            dao = vodGroupDao,
+                            playlistId = playlist.id,
+                            streamType = streamType,
+                            groups = materializedGroups,
+                            members = materializedMembers,
+                            collections = materializedCollections
+                        )
                         itemsPersisted += materializedGroups.size
                     }
 
@@ -2766,6 +3498,16 @@ class IptvRepository(
                         forceDbWrite = true
                     )
                 }
+
+                // Carry over title-level favorites & movie resume positions onto current member streams (ADR-010)
+                hydrateStreamUserStateFromTitleState(playlist.id, streamType)
+
+                syncSectionStateDao?.updateCheckpointStage(
+                    playlist.id,
+                    catType,
+                    CatalogTaskOrchestrator.CHECKPOINT_GROUPED
+                )
+                checkCatalogYieldRequested(CatalogTaskOrchestrator.CHECKPOINT_GROUPED)
             } else {
                 emitTelemetry(
                     updated = telemetry.copy(
@@ -2798,12 +3540,20 @@ class IptvRepository(
             }
             playlistDao.updatePlaylist(updatedPlaylist)
 
-            val savedEtag = if (!isCategoryScoped && streamResult.completedCleanly) {
+            if (isVodSection) {
+                syncSectionStateDao?.updateCheckpointStage(
+                    playlist.id,
+                    catType,
+                    CatalogTaskOrchestrator.CHECKPOINT_PUBLISHED
+                )
+            }
+
+            val savedEtag = if (!isCategoryScoped && streamCompletedCleanly) {
                 responseEtag ?: priorEtag
             } else {
                 priorEtag
             }
-            val savedLastModified = if (!isCategoryScoped && streamResult.completedCleanly) {
+            val savedLastModified = if (!isCategoryScoped && streamCompletedCleanly) {
                 responseLastModified ?: priorLastModified
             } else {
                 priorLastModified
@@ -2843,6 +3593,9 @@ class IptvRepository(
             )
 
             Result.success(Unit)
+        } catch (yielded: CatalogSyncYieldedException) {
+            Log.i("IptvRepository", "Section sync ($sectionType) cooperatively yielded at ${yielded.checkpointStage}")
+            Result.failure(yielded)
         } catch (ce: CancellationException) {
             withContext(NonCancellable) {
                 emitTelemetry(
@@ -2920,9 +3673,164 @@ class IptvRepository(
         val sectionLabel: String
     )
 
+    private data class SafeRemovalOutcome(
+        val itemsRemoved: Int = 0,
+        val pendingWarning: String = "",
+        val forceFullVodRebuild: Boolean = false
+    )
+
+    private suspend fun persistStreamDeltaBatch(
+        toInsert: List<StreamEntity>,
+        toUpdate: List<StreamEntity>,
+        dbBatchSize: Int,
+        onYieldCheck: suspend () -> Unit
+    ) {
+        if (toInsert.isNotEmpty()) {
+            for (insertChunk in toInsert.chunked(dbBatchSize)) {
+                runInDbTransaction {
+                    streamDao.insertStreamsBatch(insertChunk)
+                }
+                PlaybackResourceGovernor.throttleIfPlaybackActive()
+                onYieldCheck()
+            }
+        }
+        if (toUpdate.isNotEmpty()) {
+            for (updateChunk in toUpdate.chunked(dbBatchSize)) {
+                runInDbTransaction {
+                    for (u in updateChunk) {
+                        streamDao.updateStreamMetadataByProviderId(
+                            playlistId = u.playlistId,
+                            streamType = u.streamType,
+                            streamId = u.streamId,
+                            categoryId = u.categoryId,
+                            name = u.name,
+                            streamIcon = u.streamIcon,
+                            epgChannelId = u.epgChannelId,
+                            rating = u.rating,
+                            tvArchive = u.tvArchive,
+                            tvArchiveDuration = u.tvArchiveDuration,
+                            containerExtension = u.containerExtension,
+                            tmdbId = u.tmdbId,
+                            canonicalGroupKey = u.canonicalGroupKey,
+                            versionTag = u.versionTag,
+                            addedEpoch = u.addedEpoch,
+                            ratingNumeric = u.ratingNumeric,
+                            releaseYear = u.releaseYear,
+                            genres = u.genres,
+                            metadataHash = u.metadataHash
+                        )
+                    }
+                }
+                PlaybackResourceGovernor.throttleIfPlaybackActive()
+                onYieldCheck()
+            }
+        }
+    }
+
+    private suspend fun applySafeRemovalValidation(
+        playlistId: Long,
+        catType: String,
+        streamType: String,
+        sectionLabel: String,
+        isVodSection: Boolean,
+        existingHashes: Map<Long, Long>,
+        seenStreamIds: Set<Long>,
+        priorDropRuns: Int,
+        dirtyGroupKeys: MutableSet<String>,
+        deleteBatchSize: Int,
+        onYieldCheck: suspend () -> Unit
+    ): SafeRemovalOutcome {
+        val missingIds = ArrayList<Long>()
+        for (existingId in existingHashes.keys) {
+            if (existingId !in seenStreamIds) {
+                missingIds.add(existingId)
+            }
+        }
+        if (missingIds.isEmpty()) {
+            syncSectionStateDao?.updateConsecutiveDropRuns(
+                playlistId = playlistId,
+                sectionType = catType,
+                consecutiveDropRuns = 0
+            )
+            return SafeRemovalOutcome()
+        }
+
+        val guardDecision = evaluateDeletionGuard(
+            previousCount = existingHashes.size,
+            returnedCount = seenStreamIds.size,
+            previousConsecutiveDropRuns = priorDropRuns,
+            sectionLabel = sectionLabel
+        )
+        syncSectionStateDao?.updateConsecutiveDropRuns(
+            playlistId = playlistId,
+            sectionType = catType,
+            consecutiveDropRuns = guardDecision.nextConsecutiveDropRuns
+        )
+        if (!guardDecision.allowDeletion) {
+            Log.w("IptvRepository", guardDecision.warningMessage)
+            return SafeRemovalOutcome(pendingWarning = guardDecision.warningMessage)
+        }
+
+        var forceFullRebuild = false
+        if (isVodSection) {
+            snapshotVodUserStateToTitleStore(playlistId, streamType)
+            if (missingIds.size <= 200) {
+                for (missingId in missingIds) {
+                    val oldStream = streamDao.getStreamByProviderId(playlistId, missingId)
+                    if (oldStream != null && oldStream.canonicalGroupKey.isNotBlank()) {
+                        dirtyGroupKeys.add(oldStream.canonicalGroupKey)
+                    }
+                }
+            } else {
+                forceFullRebuild = true
+            }
+        }
+        for (chunk in missingIds.chunked(deleteBatchSize)) {
+            runInDbTransaction {
+                streamDao.deleteStreamsByProviderIds(playlistId, streamType, chunk)
+            }
+            PlaybackResourceGovernor.throttleIfPlaybackActive()
+            onYieldCheck()
+        }
+        return SafeRemovalOutcome(
+            itemsRemoved = missingIds.size,
+            forceFullVodRebuild = forceFullRebuild
+        )
+    }
+
+    private suspend fun replaceVodCatalogGroupsInDb(
+        dao: VodCatalogGroupDao,
+        playlistId: Long,
+        streamType: String,
+        groups: List<VodCatalogGroupEntity>,
+        members: List<com.example.data.model.VodGroupMemberEntity>,
+        collections: List<VodCollectionEntity>
+    ) {
+        runInDbTransaction {
+            dao.deleteGroupsByType(playlistId, streamType)
+            dao.deleteGroupMembersByType(playlistId, streamType)
+            if (streamType == "movie") {
+                dao.deleteCollectionsForPlaylist(playlistId)
+            }
+            for (batch in groups.chunked(2_000)) {
+                dao.insertGroupsBatch(batch)
+            }
+            for (batch in members.chunked(2_000)) {
+                dao.insertGroupMembersBatch(batch)
+            }
+            if (streamType == "movie" && collections.isNotEmpty()) {
+                for (batch in collections.chunked(500)) {
+                    dao.insertCollectionsBatch(batch)
+                }
+            }
+        }
+    }
+
     companion object {
         const val DEFAULT_PAGE_SIZE = 180
         private const val EPISODE_RESUME_PREFS_NAME = "setplay_episode_resume_prefs"
+        private const val VOD_PREFS_NAME = "setplay_vod_prefs_v1"
+        private const val KEY_PREFERRED_VOD_LANGUAGE = "preferred_vod_language"
 
         /**
          * Dedicated OkHttpClient with an isolated [Dispatcher] and [ConnectionPool] reserved
@@ -2982,6 +3890,7 @@ class IptvRepository(
             val appContext = context.applicationContext
             cachedAppContext = appContext
             initEpisodePreferences(appContext)
+            initPreferredVodLanguage(appContext)
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: run {
                     val db = StreamVaultDatabase.getInstance(appContext)
@@ -3048,6 +3957,105 @@ class IptvRepository(
             episodeResumeCache.clear()
             _episodeResumeStateFlow.value = emptyMap()
             episodePrefs?.edit()?.clear()?.apply()
+        }
+
+        internal const val DELETION_GUARD_MIN_CATALOG_SIZE = 100
+        internal const val DELETION_GUARD_RETENTION_PERCENT = 85L
+        internal const val DELETION_GUARD_REQUIRED_CONSECUTIVE_RUNS = 2
+
+        /**
+         * D2 85% Retention 2-Run Deletion Guard:
+         * - Catalogs <= 100 rows or responses returning >= 85% of previous items proceed normally
+         *   and reset `consecutiveDropRuns` to 0.
+         * - Sudden >15% drops (`returnedCount < previousCount * 0.85`) on catalogs > 100 rows skip
+         *   deletion on Run 1 (`consecutiveDropRuns -> 1`) and emit a non-fatal warning; only if
+         *   confirmed on a 2nd consecutive run (`consecutiveDropRuns -> 2`) are deletions allowed
+         *   and `consecutiveDropRuns` is reset to 0.
+         */
+        fun evaluateDeletionGuard(
+            previousCount: Int,
+            returnedCount: Int,
+            previousConsecutiveDropRuns: Int,
+            sectionLabel: String = "Catalog"
+        ): DeletionGuardDecision {
+            val missingCount = (previousCount - returnedCount).coerceAtLeast(0)
+            val isSuddenDrop = previousCount > DELETION_GUARD_MIN_CATALOG_SIZE &&
+                returnedCount.toLong() * 100L < previousCount.toLong() * DELETION_GUARD_RETENTION_PERCENT
+            if (!isSuddenDrop) {
+                return DeletionGuardDecision(
+                    allowDeletion = true,
+                    nextConsecutiveDropRuns = 0,
+                    warningMessage = ""
+                )
+            }
+            val nextDropRuns = previousConsecutiveDropRuns.coerceAtLeast(0) + 1
+            return if (nextDropRuns < DELETION_GUARD_REQUIRED_CONSECUTIVE_RUNS) {
+                DeletionGuardDecision(
+                    allowDeletion = false,
+                    nextConsecutiveDropRuns = nextDropRuns,
+                    warningMessage = "Skipped removing $missingCount $sectionLabel items: provider returned partial catalog ($returnedCount/$previousCount, drop run $nextDropRuns/$DELETION_GUARD_REQUIRED_CONSECUTIVE_RUNS)"
+                )
+            } else {
+                DeletionGuardDecision(
+                    allowDeletion = true,
+                    nextConsecutiveDropRuns = 0,
+                    warningMessage = ""
+                )
+            }
+        }
+
+        @Volatile
+        private var vodPrefs: SharedPreferences? = null
+        private val _preferredVodLanguageFlow = MutableStateFlow(VodGroupingNormalizer.VOD_LANG_AUTO)
+        val preferredVodLanguageFlow: StateFlow<String> = _preferredVodLanguageFlow.asStateFlow()
+
+        fun initPreferredVodLanguage(context: Context) {
+            val appCtx = context.applicationContext
+            cachedAppContext = appCtx
+            val prefs = vodPrefs ?: synchronized(this) {
+                vodPrefs ?: appCtx.getSharedPreferences(VOD_PREFS_NAME, Context.MODE_PRIVATE).also {
+                    vodPrefs = it
+                }
+            }
+            val stored = VodGroupingNormalizer.normalizePreferredVodLanguageCode(
+                prefs.getString(KEY_PREFERRED_VOD_LANGUAGE, VodGroupingNormalizer.VOD_LANG_AUTO)
+            )
+            VodGroupingNormalizer.activePreferredVodLanguage = stored
+            _preferredVodLanguageFlow.value = stored
+        }
+
+        fun setPreferredVodLanguage(context: Context, languageCode: String) {
+            val appCtx = context.applicationContext
+            cachedAppContext = appCtx
+            val prefs = vodPrefs ?: synchronized(this) {
+                vodPrefs ?: appCtx.getSharedPreferences(VOD_PREFS_NAME, Context.MODE_PRIVATE).also {
+                    vodPrefs = it
+                }
+            }
+            val normalized = VodGroupingNormalizer.normalizePreferredVodLanguageCode(languageCode)
+            prefs.edit().putString(KEY_PREFERRED_VOD_LANGUAGE, normalized).apply()
+            VodGroupingNormalizer.activePreferredVodLanguage = normalized
+            _preferredVodLanguageFlow.value = normalized
+        }
+
+        fun getPreferredVodLanguageCode(): String = _preferredVodLanguageFlow.value
+
+        fun getEffectivePreferredVodLanguage(deviceLocale: Locale = Locale.getDefault()): String {
+            return VodGroupingNormalizer.resolveEffectivePreferredLanguage(
+                preferredCode = _preferredVodLanguageFlow.value,
+                deviceLocale = deviceLocale
+            )
+        }
+
+        internal fun resetPreferredVodLanguageForTesting(context: Context? = null) {
+            val prefs = vodPrefs ?: context?.applicationContext?.getSharedPreferences(
+                VOD_PREFS_NAME,
+                Context.MODE_PRIVATE
+            )
+            prefs?.edit()?.clear()?.apply()
+            vodPrefs = null
+            VodGroupingNormalizer.activePreferredVodLanguage = VodGroupingNormalizer.VOD_LANG_AUTO
+            _preferredVodLanguageFlow.value = VodGroupingNormalizer.VOD_LANG_AUTO
         }
     }
 }

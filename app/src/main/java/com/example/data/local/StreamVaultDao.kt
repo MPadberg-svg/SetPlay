@@ -19,6 +19,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.model.SyncSectionStateEntity
+import com.example.data.model.TitleUserStateEntity
 import com.example.data.model.TournamentPreferenceEntity
 import com.example.data.model.VodCatalogGroupEntity
 import com.example.data.model.VodCollectionEntity
@@ -1217,6 +1218,84 @@ interface SyncSectionStateDao {
 
     @Query("DELETE FROM sync_section_state WHERE status IN ('PENDING', 'RUNNING')")
     suspend fun clearPendingAndRunningForTest()
+
+    @Query("SELECT * FROM sync_section_state WHERE lane = :lane AND status = 'RUNNING'")
+    suspend fun getRunningByLane(lane: String): List<SyncSectionStateEntity>
+
+    @Query("""
+        SELECT * FROM sync_section_state
+        WHERE lane = :lane
+          AND status = 'PENDING'
+        ORDER BY queuePriority ASC, queueSequence ASC
+        LIMIT 1
+    """)
+    suspend fun getNextPendingByLane(lane: String): SyncSectionStateEntity?
+
+    @Query("SELECT COUNT(*) FROM sync_section_state WHERE lane = :lane AND status = 'PENDING'")
+    suspend fun countPendingByLane(lane: String): Int
+
+    @Query("""
+        UPDATE sync_section_state
+        SET yieldRequested = :yieldRequested
+        WHERE playlistId = :playlistId
+          AND sectionType = :sectionType
+    """)
+    suspend fun setYieldRequested(
+        playlistId: Long,
+        sectionType: String,
+        yieldRequested: Boolean
+    )
+
+    @Query("""
+        UPDATE sync_section_state
+        SET yieldRequested = 1
+        WHERE lane = :lane
+          AND status = 'RUNNING'
+    """)
+    suspend fun requestYieldForLane(lane: String): Int
+
+    @Query("""
+        UPDATE sync_section_state
+        SET checkpointStage = :checkpointStage
+        WHERE playlistId = :playlistId
+          AND sectionType = :sectionType
+    """)
+    suspend fun updateCheckpointStage(
+        playlistId: Long,
+        sectionType: String,
+        checkpointStage: String
+    )
+
+    @Query("""
+        UPDATE sync_section_state
+        SET consecutiveDropRuns = :consecutiveDropRuns
+        WHERE playlistId = :playlistId
+          AND sectionType = :sectionType
+    """)
+    suspend fun updateConsecutiveDropRuns(
+        playlistId: Long,
+        sectionType: String,
+        consecutiveDropRuns: Int
+    )
+
+    @Query("""
+        UPDATE sync_section_state
+        SET status = 'INTERRUPTED',
+            ownerWorkerId = '',
+            heartbeatMs = 0,
+            yieldRequested = 0,
+            lastAttemptedSyncMs = :nowMs,
+            errorMessage = 'Interrupted (stale worker lease recovered)'
+        WHERE lane = :lane
+          AND status = 'RUNNING'
+          AND heartbeatMs > 0
+          AND heartbeatMs < :staleBeforeMs
+    """)
+    suspend fun recoverStaleRunningTasksByLane(
+        lane: String,
+        staleBeforeMs: Long,
+        nowMs: Long
+    ): Int
 }
 
 @Dao
@@ -1269,3 +1348,89 @@ interface PlaybackProgressDao {
     @Query("DELETE FROM playback_progress WHERE playlistId = :playlistId")
     suspend fun deleteForPlaylist(playlistId: Long)
 }
+
+@Dao
+interface TitleUserStateDao {
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(state: TitleUserStateEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(states: List<TitleUserStateEntity>)
+
+    @Query("""
+        SELECT * FROM title_user_state
+        WHERE playlistId = :playlistId
+          AND streamType = :streamType
+          AND titleKey = :titleKey
+          AND seasonNumber = :seasonNumber
+          AND episodeNumber = :episodeNumber
+        LIMIT 1
+    """)
+    suspend fun getState(
+        playlistId: Long,
+        streamType: String,
+        titleKey: String,
+        seasonNumber: Int = 0,
+        episodeNumber: Int = 0
+    ): TitleUserStateEntity?
+
+    @Query("""
+        SELECT titleKey FROM title_user_state
+        WHERE playlistId = :playlistId
+          AND streamType = :streamType
+          AND seasonNumber = 0
+          AND episodeNumber = 0
+          AND isFavorite = 1
+        ORDER BY updatedAtMs DESC
+    """)
+    suspend fun getFavoriteTitleKeys(
+        playlistId: Long,
+        streamType: String
+    ): List<String>
+
+    @Query("""
+        SELECT titleKey FROM title_user_state
+        WHERE playlistId = :playlistId
+          AND streamType = :streamType
+          AND seasonNumber = 0
+          AND episodeNumber = 0
+          AND isFavorite = 1
+        ORDER BY updatedAtMs DESC
+    """)
+    fun observeFavoriteTitleKeys(
+        playlistId: Long,
+        streamType: String
+    ): Flow<List<String>>
+
+    @Query("""
+        SELECT * FROM title_user_state
+        WHERE playlistId = :playlistId
+          AND streamType = :streamType
+          AND watchHistoryTimestamp > 0
+        ORDER BY watchHistoryTimestamp DESC
+        LIMIT :limit
+    """)
+    suspend fun getRecentWatchStates(
+        playlistId: Long,
+        streamType: String,
+        limit: Int
+    ): List<TitleUserStateEntity>
+
+    @Query("""
+        SELECT * FROM title_user_state
+        WHERE playlistId = :playlistId
+          AND streamType = 'series'
+          AND titleKey = :titleKey
+          AND seasonNumber > 0
+          AND episodeNumber > 0
+        ORDER BY seasonNumber ASC, episodeNumber ASC
+    """)
+    suspend fun getEpisodeStatesForShow(
+        playlistId: Long,
+        titleKey: String
+    ): List<TitleUserStateEntity>
+
+    @Query("DELETE FROM title_user_state WHERE playlistId = :playlistId")
+    suspend fun deleteByPlaylist(playlistId: Long)
+}
+

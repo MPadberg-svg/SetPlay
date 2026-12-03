@@ -16,6 +16,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.SyncDeltaRecordEntity
 import com.example.data.model.SyncSectionStateEntity
+import com.example.data.model.TitleUserStateEntity
 import com.example.data.model.TournamentPreferenceEntity
 import com.example.data.model.VodCatalogGroupEntity
 import com.example.data.model.VodCatalogGroupFtsEntity
@@ -38,9 +39,10 @@ import com.example.data.model.VodGroupMemberEntity
         VodCollectionEntity::class,
         KickoffDaySnapshotEntity::class,
         SyncDeltaRecordEntity::class,
-        PlaybackProgressEntity::class
+        PlaybackProgressEntity::class,
+        TitleUserStateEntity::class
     ],
-    version = 13,
+    version = 14,
     exportSchema = true
 )
 abstract class StreamVaultDatabase : RoomDatabase() {
@@ -56,6 +58,7 @@ abstract class StreamVaultDatabase : RoomDatabase() {
     abstract fun kickoffDaySnapshotDao(): KickoffDaySnapshotDao
     abstract fun syncDeltaDao(): SyncDeltaDao
     abstract fun playbackProgressDao(): PlaybackProgressDao
+    abstract fun titleUserStateDao(): TitleUserStateDao
 
     companion object {
         @Volatile
@@ -315,6 +318,45 @@ abstract class StreamVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_13_14: Migration = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `title_user_state` (
+                        `playlistId` INTEGER NOT NULL,
+                        `streamType` TEXT NOT NULL,
+                        `titleKey` TEXT NOT NULL,
+                        `seasonNumber` INTEGER NOT NULL,
+                        `episodeNumber` INTEGER NOT NULL,
+                        `isFavorite` INTEGER NOT NULL,
+                        `lastPositionMs` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `watchHistoryTimestamp` INTEGER NOT NULL,
+                        `lastPlayedStreamId` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`playlistId`, `streamType`, `titleKey`, `seasonNumber`, `episodeNumber`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_title_user_state_playlistId_streamType_isFavorite` ON `title_user_state` (`playlistId`, `streamType`, `isFavorite`)"
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_title_user_state_playlistId_streamType_watchHistoryTimestamp` ON `title_user_state` (`playlistId`, `streamType`, `watchHistoryTimestamp`)"
+                )
+                db.execSQL("ALTER TABLE sync_section_state ADD COLUMN lane TEXT NOT NULL DEFAULT 'CATALOG'")
+                db.execSQL("UPDATE sync_section_state SET lane = 'LIVE' WHERE sectionType = 'LIVE'")
+                db.execSQL("ALTER TABLE sync_section_state ADD COLUMN checkpointStage TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE sync_section_state ADD COLUMN yieldRequested INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE sync_section_state ADD COLUMN consecutiveDropRuns INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_sync_section_state_lane_status_queuePriority_queueSequence` ON `sync_section_state` (`lane`, `status`, `queuePriority`, `queueSequence`)"
+                )
+                db.execSQL("ALTER TABLE vod_group_members ADD COLUMN matchLevel TEXT NOT NULL DEFAULT 'LEGACY'")
+                db.execSQL("ALTER TABLE vod_group_members ADD COLUMN editionTag TEXT NOT NULL DEFAULT ''")
+            }
+        }
+
         private val walHardeningCallback = object : RoomDatabase.Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -345,7 +387,8 @@ abstract class StreamVaultDatabase : RoomDatabase() {
                             MIGRATION_9_10,
                             MIGRATION_10_11,
                             MIGRATION_11_12,
-                            MIGRATION_12_13
+                            MIGRATION_12_13,
+                            MIGRATION_13_14
                         )
                         .fallbackToDestructiveMigrationFrom(1, 2)
                         .build()

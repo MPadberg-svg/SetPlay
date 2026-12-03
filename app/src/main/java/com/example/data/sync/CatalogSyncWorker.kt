@@ -87,9 +87,48 @@ class CatalogSyncWorker(
         val repository = IptvRepository.getInstance(applicationContext)
         val dao = StreamVaultDatabase.getInstance(applicationContext).syncSectionStateDao()
 
+        coroutineScope {
+            val liveLaneJob = launch {
+                drainLane(
+                    lane = CatalogTaskOrchestrator.LANE_LIVE,
+                    workerId = "$workerId:${CatalogTaskOrchestrator.LANE_LIVE}",
+                    repository = repository,
+                    dao = dao
+                )
+            }
+            val catalogLaneJob = launch {
+                drainLane(
+                    lane = CatalogTaskOrchestrator.LANE_CATALOG,
+                    workerId = "$workerId:${CatalogTaskOrchestrator.LANE_CATALOG}",
+                    repository = repository,
+                    dao = dao
+                )
+            }
+            liveLaneJob.join()
+            catalogLaneJob.join()
+        }
+
+        // Race-free re-check: if a new task arrived as the drain loops exited, chain a follow-up drain worker
+        // via APPEND_OR_REPLACE so it executes after this RUNNING worker completes instead of hitting alreadyRunning.
+        if (CatalogTaskOrchestrator.hasPendingTasks(applicationContext)) {
+            CatalogTaskOrchestrator.enqueueChainedDrainWorker(applicationContext)
+        }
+
+        return Result.success()
+    }
+
+    private suspend fun drainLane(
+        lane: String,
+        workerId: String,
+        repository: IptvRepository,
+        dao: SyncSectionStateDao
+    ) {
         while (true) {
-            val task = CatalogTaskOrchestrator.claimNextTask(applicationContext, workerId)
-                ?: break
+            val task = CatalogTaskOrchestrator.claimNextTaskForLane(
+                context = applicationContext,
+                workerId = workerId,
+                lane = lane
+            ) ?: break
 
             executeClaimedTask(
                 task = task,
@@ -98,14 +137,6 @@ class CatalogSyncWorker(
                 dao = dao
             )
         }
-
-        // Race-free re-check: if a new task arrived as the drain loop exited, chain a follow-up drain worker
-        // via APPEND_OR_REPLACE so it executes after this RUNNING worker completes instead of hitting alreadyRunning.
-        if (CatalogTaskOrchestrator.hasPendingTasks(applicationContext)) {
-            CatalogTaskOrchestrator.enqueueChainedDrainWorker(applicationContext)
-        }
-
-        return Result.success()
     }
 
     private suspend fun executeClaimedTask(
@@ -166,22 +197,49 @@ class CatalogSyncWorker(
                     )
                 } else {
                     val err = syncResult.exceptionOrNull()
-                    val terminalStatus = if (isTransientNetworkFailure(err)) {
-                        SyncStatus.INTERRUPTED
+                    val yielded = err as? CatalogSyncYieldedException
+                    if (yielded != null) {
+                        Log.i(
+                            TAG,
+                            "Section $normalizedSection cooperatively yielded at ${yielded.checkpointStage}; re-queueing behind higher-priority task"
+                        )
+                        CatalogTaskOrchestrator.yieldRunningCatalogTask(
+                            context = applicationContext,
+                            playlistId = playlistId,
+                            sectionType = normalizedSection,
+                            checkpointStage = yielded.checkpointStage,
+                            workerId = workerId
+                        )
                     } else {
-                        SyncStatus.FAILED
+                        val terminalStatus = if (isTransientNetworkFailure(err)) {
+                            SyncStatus.INTERRUPTED
+                        } else {
+                            SyncStatus.FAILED
+                        }
+                        val msg = err?.message ?: "Sync failed for $normalizedSection"
+                        Log.w(TAG, "Section $normalizedSection ended with $terminalStatus (continuing queue): $msg")
+                        CatalogTaskOrchestrator.markTaskTerminal(
+                            context = applicationContext,
+                            playlistId = playlistId,
+                            sectionType = normalizedSection,
+                            workerId = workerId,
+                            terminalStatus = terminalStatus,
+                            errorMessage = msg
+                        )
                     }
-                    val msg = err?.message ?: "Sync failed for $normalizedSection"
-                    Log.w(TAG, "Section $normalizedSection ended with $terminalStatus (continuing queue): $msg")
-                    CatalogTaskOrchestrator.markTaskTerminal(
-                        context = applicationContext,
-                        playlistId = playlistId,
-                        sectionType = normalizedSection,
-                        workerId = workerId,
-                        terminalStatus = terminalStatus,
-                        errorMessage = msg
-                    )
                 }
+            } catch (yielded: CatalogSyncYieldedException) {
+                Log.i(
+                    TAG,
+                    "Section $normalizedSection cooperatively yielded at ${yielded.checkpointStage}; re-queueing behind higher-priority task"
+                )
+                CatalogTaskOrchestrator.yieldRunningCatalogTask(
+                    context = applicationContext,
+                    playlistId = playlistId,
+                    sectionType = normalizedSection,
+                    checkpointStage = yielded.checkpointStage,
+                    workerId = workerId
+                )
             } catch (ce: CancellationException) {
                 withContext(NonCancellable) {
                     CatalogTaskOrchestrator.markTaskTerminal(

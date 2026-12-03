@@ -78,9 +78,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
@@ -302,6 +304,7 @@ fun VodScreen(
     val selectedCatId by (if (isMovies) viewModel.selectedMovieCategoryId else viewModel.selectedSeriesCategoryId).collectAsStateWithLifecycle()
     val searchQuery by (if (isMovies) viewModel.movieSearchQuery else viewModel.seriesSearchQuery).collectAsStateWithLifecycle()
     val isRefreshing by (if (isMovies) viewModel.isRefreshingMovies else viewModel.isRefreshingSeries).collectAsStateWithLifecycle()
+    val isCatalogUpdating by (if (isMovies) viewModel.isMoviesCatalogUpdating else viewModel.isSeriesCatalogUpdating).collectAsStateWithLifecycle()
     val syncBannerState by (if (isMovies) viewModel.movieBannerState else viewModel.seriesBannerState).collectAsStateWithLifecycle()
     val selectedShelfFilter by (if (isMovies) viewModel.selectedMovieShelfFilter else viewModel.selectedSeriesShelfFilter).collectAsStateWithLifecycle()
     val shelfGridItems by (if (isMovies) viewModel.movieShelfGridItems else viewModel.seriesShelfGridItems).collectAsStateWithLifecycle()
@@ -486,6 +489,21 @@ fun VodScreen(
 
                 val isDiscoveryHomeMode = activeCollection == null && selectedShelfFilter == null && selectedCatId == null && searchQuery.isBlank() && !forceGridMode
                 val hasCatalogContent = groupedItems.isNotEmpty() || discoveryShelves.isNotEmpty() || continueWatchingItems.isNotEmpty() || (isMovies && movieCollections.isNotEmpty())
+
+                if (isCatalogUpdating && !isDiscoveryHomeMode) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        VodCatalogUpdatingChip(
+                            sectionSurface = sectionSurface,
+                            sectionHighlight = sectionHighlight,
+                            isTv = false
+                        )
+                    }
+                }
 
                 var pullGestureRefreshing by remember { mutableStateOf(false) }
                 LaunchedEffect(pullGestureRefreshing) {
@@ -728,7 +746,8 @@ fun VodScreen(
                             onSeeAllShelf = { filter -> viewModel.openShelfSeeAll(sectionTab, filter) },
                             onLoadMoreShelf = { shelfId -> viewModel.loadMoreForShelf(shelfId) },
                             movieCollections = if (isMovies) movieCollections else emptyList(),
-                            onOpenCollection = { col -> viewModel.openCollection(col) }
+                            onOpenCollection = { col -> viewModel.openCollection(col) },
+                            isCatalogUpdating = isCatalogUpdating
                         )
                     } else {
                         // 3-Column Deduplicated Poster Grid (Category, Search, or All Grid)
@@ -799,6 +818,7 @@ fun VodScreen(
                     totalCount = totalCount,
                     currentLimit = currentLimit,
                     isRefreshing = isRefreshing,
+                    isCatalogUpdating = isCatalogUpdating,
                     syncBannerState = syncBannerState,
                     categories = categories,
                     categoryCounts = categoryCounts,
@@ -876,8 +896,9 @@ fun VodScreen(
  * - Dynamic 38%/62% Live Backdrop Stage + D-Pad Horizontal Discovery Shelves (Discovery Home Mode)
  * - Crisp 5- or 6-Column Deduplicated Grid with infinite scroll (Category / Search / Grid Mode)
  */
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
-private fun TvVodCinemaScreen(
+internal fun TvVodCinemaScreen(
     isMovies: Boolean,
     activeCategoryLabel: String,
     selectedCategoryId: String?,
@@ -919,7 +940,8 @@ private fun TvVodCinemaScreen(
     onLoadMoreShelfGrid: () -> Unit,
     onOpenDetails: (StreamEntity) -> Unit,
     onPlayImmediately: (StreamEntity) -> Unit,
-    onToggleFavorite: (StreamEntity) -> Unit
+    onToggleFavorite: (StreamEntity) -> Unit,
+    isCatalogUpdating: Boolean = false
 ) {
     var showTvCategoriesDialog by remember(isMovies) { mutableStateOf(false) }
     var isSearchExpanded by remember(isMovies) { mutableStateOf(false) }
@@ -1019,7 +1041,8 @@ private fun TvVodCinemaScreen(
                 forceGridMode = !forceGridMode
             },
             onSyncCatalog = onSyncCatalog,
-            onDismissPendingUpdate = onDismissPendingUpdate
+            onDismissPendingUpdate = onDismissPendingUpdate,
+            isCatalogUpdating = isCatalogUpdating
         )
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -1220,6 +1243,7 @@ private fun TvVodCinemaScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(if (stageItem != null) 0.62f else 1f)
+                    .focusRestorer()
                     .testTag("tv_discovery_shelves_list"),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -1701,9 +1725,6 @@ fun MovieCinemaPosterCard(
                     val normalizedMovieRating = remember(item.ratingNumeric, versionCount) {
                         formatNormalizedRating(item, versionCount)
                     }
-                    val showMovieTrending = remember(item.ratingNumeric, versionCount) {
-                        isTrendingPlaceholderRating(item, versionCount)
-                    }
                     if (normalizedMovieRating != null) {
                         Surface(
                             color = MoviesSapphireNavy.copy(alpha = 0.84f),
@@ -1728,21 +1749,6 @@ fun MovieCinemaPosterCard(
                                     fontWeight = FontWeight.ExtraBold
                                 )
                             }
-                        }
-                    } else if (showMovieTrending) {
-                        Surface(
-                            color = MoviesSapphireNavy.copy(alpha = 0.86f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(0.6.dp, MoviesMintSpring.copy(alpha = 0.65f))
-                        ) {
-                            Text(
-                                text = "TRENDING",
-                                color = MoviesMintSpring,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.4.sp,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
                         }
                     }
 
@@ -2544,9 +2550,6 @@ fun SeriesVaultCard(
                         val normalizedSeriesRating = remember(item.ratingNumeric, versionCount) {
                             formatNormalizedRating(item, versionCount)
                         }
-                        val showSeriesTrending = remember(item.ratingNumeric, versionCount) {
-                            isTrendingPlaceholderRating(item, versionCount)
-                        }
                         if (normalizedSeriesRating != null) {
                             Surface(
                                 color = SeriesPineBase.copy(alpha = 0.84f),
@@ -2571,21 +2574,6 @@ fun SeriesVaultCard(
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
-                            }
-                        } else if (showSeriesTrending) {
-                            Surface(
-                                color = SeriesPineBase.copy(alpha = 0.86f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(0.6.dp, SeriesIceAqua.copy(alpha = 0.65f))
-                            ) {
-                                Text(
-                                    text = "TRENDING",
-                                    color = SeriesIceAqua,
-                                    fontSize = 8.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.4.sp,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
                             }
                         }
 

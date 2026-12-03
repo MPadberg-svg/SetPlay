@@ -8,6 +8,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,11 +25,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NetworkCheck
 import androidx.compose.material.icons.filled.Person
@@ -73,6 +77,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
+import com.example.data.model.VodGroupingNormalizer
+import com.example.data.repository.IptvRepository
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.CatchupGreen
 import com.example.ui.theme.CinemaDarkBackground
 import com.example.ui.theme.CinemaSurface
@@ -100,23 +107,29 @@ fun PlaylistsScreen(
     onOpenPhoneSync: (() -> Unit)? = null,
     activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
+    val context = LocalContext.current
     val isTvEdition = activeEdition == SetPlayEdition.TV
     val playlists by viewModel.allPlaylists.collectAsStateWithLifecycle()
     val activePlaylist by viewModel.activePlaylist.collectAsStateWithLifecycle()
     val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+    val preferredVodLanguage by IptvRepository.preferredVodLanguageFlow.collectAsStateWithLifecycle()
 
     var showTvSyncGuideHint by remember { mutableStateOf(false) }
+    var showTvLanguageDrawer by remember { mutableStateOf(false) }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var deletingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
 
-    Column(
+    Box(
         modifier = modifier
             .fillMaxSize()
             .background(CinemaDarkBackground)
             .testTag("playlists_screen")
+    ) {
+    Column(
+        modifier = Modifier.fillMaxSize()
     ) {
         // Top Header Bar
         Row(
@@ -313,6 +326,12 @@ fun PlaylistsScreen(
             // Empty State Onboarding with inline Add Xtream Account Form
             EmptyAccountOnboardingView(
                 connectionTestState = connectionTestState,
+                isTvEdition = isTvEdition,
+                preferredVodLanguage = preferredVodLanguage,
+                onSelectPreferredVodLanguage = { code ->
+                    IptvRepository.setPreferredVodLanguage(context, code)
+                },
+                onOpenTvLanguageDrawer = { showTvLanguageDrawer = true },
                 onTestConnection = { url, user, pass ->
                     viewModel.testConnection(url, user, pass)
                 },
@@ -386,8 +405,43 @@ fun PlaylistsScreen(
                         onDelete = { deletingPlaylist = playlist }
                     )
                 }
+
+                // 3.5 Preferred VOD Audio & Subtitle Language Selector (Phone + Android TV)
+                item(key = "preferred_vod_language_card") {
+                    PreferredVodLanguageCard(
+                        selectedCode = preferredVodLanguage,
+                        isTvEdition = isTvEdition,
+                        onSelectLanguage = { code ->
+                            IptvRepository.setPreferredVodLanguage(context, code)
+                        },
+                        onOpenTvDrawer = { showTvLanguageDrawer = true }
+                    )
+                }
+
+                // 4. Non-Commercial TMDB API Attribution Footer (Phone + TV)
+                item(key = "tmdb_attribution_footer") {
+                    TmdbAttributionFooter(isTvEdition = isTvEdition)
+                }
             }
         }
+    }
+
+    if (isTvEdition) {
+        TvRightSideDrawer(
+            visible = showTvLanguageDrawer,
+            title = "Preferred VOD Language",
+            subtitle = "Prioritize matching audio & subtitles in Movies and Series",
+            onDismiss = { showTvLanguageDrawer = false }
+        ) {
+            PreferredVodLanguageDrawerOptions(
+                selectedCode = preferredVodLanguage,
+                onSelectLanguage = { code ->
+                    IptvRepository.setPreferredVodLanguage(context, code)
+                    showTvLanguageDrawer = false
+                }
+            )
+        }
+    }
     }
 
     // Add Account Modal Dialog
@@ -930,7 +984,11 @@ fun SavedAccountCard(
 fun EmptyAccountOnboardingView(
     connectionTestState: ConnectionTestState,
     onTestConnection: (String, String, String) -> Unit,
-    onAddAccount: (String, String, String, String) -> Unit
+    onAddAccount: (String, String, String, String) -> Unit,
+    isTvEdition: Boolean = false,
+    preferredVodLanguage: String = VodGroupingNormalizer.VOD_LANG_AUTO,
+    onSelectPreferredVodLanguage: (String) -> Unit = {},
+    onOpenTvLanguageDrawer: () -> Unit = {}
 ) {
     var name by remember { mutableStateOf("") }
     var serverUrl by remember { mutableStateOf("") }
@@ -1077,6 +1135,21 @@ fun EmptyAccountOnboardingView(
                     }
                 }
             }
+        }
+
+        item(key = "preferred_vod_language_card") {
+            Spacer(modifier = Modifier.height(14.dp))
+            PreferredVodLanguageCard(
+                selectedCode = preferredVodLanguage,
+                isTvEdition = isTvEdition,
+                onSelectLanguage = onSelectPreferredVodLanguage,
+                onOpenTvDrawer = onOpenTvLanguageDrawer
+            )
+        }
+
+        item(key = "tmdb_attribution_footer") {
+            Spacer(modifier = Modifier.height(14.dp))
+            TmdbAttributionFooter(isTvEdition = isTvEdition)
         }
     }
 }
@@ -1294,3 +1367,285 @@ private fun customFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedTextColor = TextPrimary,
     unfocusedTextColor = TextPrimary
 )
+
+/**
+ * Required non-commercial TMDB API attribution footer visible on both Phone and Android TV.
+ */
+@Composable
+internal fun TmdbAttributionFooter(
+    isTvEdition: Boolean,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = CinemaSurface.copy(alpha = 0.86f),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(0.9.dp, Color(0xFF01B4E4).copy(alpha = 0.35f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .padding(top = 6.dp, bottom = 20.dp)
+            .testTag("tmdb_attribution_footer")
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(Color(0xFF90CEA1), Color(0xFF01B4E4))
+                        )
+                    )
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "TMDB",
+                    color = Color(0xFF0D253F),
+                    fontSize = if (isTvEdition) 13.sp else 11.sp,
+                    fontWeight = FontWeight.Black,
+                    letterSpacing = 1.sp
+                )
+            }
+            Text(
+                text = "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                color = TextSecondary,
+                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 11.5.sp,
+                lineHeight = if (isTvEdition) 19.sp else 16.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+/**
+ * Preferred VOD Audio & Subtitle Language selector (ADR-012 / D3).
+ * Operates on both Phone and Android TV using D-pad focusable chips and [TvRightSideDrawer] on TV.
+ * Never uses ModalBottomSheet on Android TV.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun PreferredVodLanguageCard(
+    selectedCode: String,
+    isTvEdition: Boolean,
+    onSelectLanguage: (String) -> Unit,
+    onOpenTvDrawer: (() -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val normalizedSelected = VodGroupingNormalizer.normalizePreferredVodLanguageCode(selectedCode)
+    val selectedLabel = VodGroupingNormalizer.vodLanguageDisplayName(normalizedSelected)
+    val effectiveLabel = VodGroupingNormalizer.effectiveVodLanguageDisplayName(normalizedSelected)
+
+    Card(
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = CinemaSurface),
+        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.25f)),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("preferred_vod_language_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .background(NeonCyan.copy(alpha = 0.14f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Language,
+                            contentDescription = "Preferred VOD Language",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column {
+                        Text(
+                            text = "Preferred VOD Language",
+                            color = TextPrimary,
+                            fontSize = if (isTvEdition) 16.sp else 14.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (normalizedSelected == VodGroupingNormalizer.VOD_LANG_AUTO) {
+                                "Active: $selectedLabel → $effectiveLabel"
+                            } else {
+                                "Prioritizing $selectedLabel audio & subtitles"
+                            },
+                            color = TextSecondary,
+                            fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 11.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                if (isTvEdition && onOpenTvDrawer != null) {
+                    Surface(
+                        color = NeonCyan.copy(alpha = 0.16f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .tvFocusableControl(
+                                accentColor = NeonCyan,
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = onOpenTvDrawer
+                            )
+                            .testTag("vod_language_tv_drawer_btn")
+                    ) {
+                        Text(
+                            text = "Change ($normalizedSelected)",
+                            color = NeonCyan,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                VodGroupingNormalizer.SUPPORTED_VOD_LANGUAGE_OPTIONS.forEach { option ->
+                    val isSelected = normalizedSelected == option.code
+                    val chipModifier = if (isTvEdition) {
+                        Modifier.tvFocusableControl(
+                            accentColor = NeonCyan,
+                            shape = RoundedCornerShape(50),
+                            onClick = { onSelectLanguage(option.code) }
+                        )
+                    } else {
+                        Modifier
+                            .clip(RoundedCornerShape(50))
+                            .clickable { onSelectLanguage(option.code) }
+                    }
+                    Surface(
+                        color = if (isSelected) NeonCyan.copy(alpha = 0.22f) else CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            width = if (isSelected) 1.2.dp else 0.8.dp,
+                            color = if (isSelected) NeonCyan else Color.White.copy(alpha = 0.14f)
+                        ),
+                        modifier = chipModifier.testTag("vod_lang_chip_${option.code}")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            if (isSelected) {
+                                Icon(
+                                    imageVector = Icons.Default.Check,
+                                    contentDescription = "Selected",
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Text(
+                                text = if (option.code == VodGroupingNormalizer.VOD_LANG_AUTO) {
+                                    "Auto"
+                                } else {
+                                    "${option.shortLabel} • ${option.displayName}"
+                                },
+                                color = if (isSelected) NeonCyan else TextPrimary,
+                                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp,
+                                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PreferredVodLanguageDrawerOptions(
+    selectedCode: String,
+    onSelectLanguage: (String) -> Unit
+) {
+    val normalizedSelected = VodGroupingNormalizer.normalizePreferredVodLanguageCode(selectedCode)
+    LazyColumn(
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("tv_vod_language_drawer_list")
+    ) {
+        items(VodGroupingNormalizer.SUPPORTED_VOD_LANGUAGE_OPTIONS, key = { it.code }) { option ->
+            val isSelected = normalizedSelected == option.code
+            Surface(
+                color = if (isSelected) NeonCyan.copy(alpha = 0.20f) else CinemaSurfaceElevated,
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(
+                    width = if (isSelected) 1.3.dp else 0.8.dp,
+                    color = if (isSelected) NeonCyan else Color.White.copy(alpha = 0.12f)
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .tvFocusableControl(
+                        accentColor = NeonCyan,
+                        shape = RoundedCornerShape(12.dp),
+                        onClick = { onSelectLanguage(option.code) }
+                    )
+                    .testTag("tv_vod_lang_option_${option.code}")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column {
+                        Text(
+                            text = option.displayName,
+                            color = if (isSelected) NeonCyan else TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = if (option.code == VodGroupingNormalizer.VOD_LANG_AUTO) {
+                                "Follows Android system language"
+                            } else {
+                                "Language code: ${option.shortLabel}"
+                            },
+                            color = TextSecondary,
+                            fontSize = TV_MIN_BODY_SP.sp
+                        )
+                    }
+                    if (isSelected) {
+                        Icon(
+                            imageVector = Icons.Default.CheckCircle,
+                            contentDescription = "Selected language",
+                            tint = NeonCyan,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

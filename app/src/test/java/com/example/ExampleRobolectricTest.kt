@@ -6127,7 +6127,7 @@ class TvSyncDeviceSeparationComposeTest {
             blockbusterScore > obscureOneVoteScore
         )
 
-        // 2. Cross-Language Poster-Hash Deduplication
+        // 2. ADR-009 Deterministic TitleKey & Poster-Bridge Safety (no poster-only key without TMDB/title match)
         val enKey = com.example.data.model.VodGroupingNormalizer.computeCanonicalGroupKey(
             streamType = "movie",
             rawName = "Collision Course - 2026",
@@ -6144,8 +6144,25 @@ class TvSyncDeviceSeparationComposeTest {
             streamId = 2L,
             posterUrl = "https://image.tmdb.org/t/p/w500/abc123def456xyz.jpg"
         )
-        assertEquals(enKey, deKey)
-        assertTrue("Expected poster-hash key, got $enKey", enKey.startsWith("poster_movie_"))
+        assertTrue("Expected deterministic title-hash key, got $enKey", enKey.startsWith("title_movie_"))
+        assertTrue("Expected deterministic title-hash key, got $deKey", deKey.startsWith("title_movie_"))
+        assertNotEquals("Dissimilar localized titles without TMDB ID must not merge on poster alone (ADR-009)", enKey, deKey)
+        val enTmdbKey = com.example.data.model.VodGroupingNormalizer.computeCanonicalGroupKey(
+            streamType = "movie",
+            rawName = "Collision Course - 2026",
+            tmdbId = "990123",
+            releaseYear = 2026,
+            streamId = 1L
+        )
+        val deTmdbKey = com.example.data.model.VodGroupingNormalizer.computeCanonicalGroupKey(
+            streamType = "movie",
+            rawName = "Auf Kollisionskurs",
+            tmdbId = "990123",
+            releaseYear = 2026,
+            streamId = 2L
+        )
+        assertEquals("Matching TMDB IDs unify cross-language titles under L1", enTmdbKey, deTmdbKey)
+        assertEquals("tmdb_movie_990123", enTmdbKey)
 
         // 3. Category-Aware Subtitle Language Extraction & Clean Title Guards
         val iranianTag = com.example.data.model.VodGroupingNormalizer.extractVersionTagWithCategory(
@@ -7130,29 +7147,53 @@ class TvSyncDeviceSeparationComposeTest {
             val projections = db.streamDao().getStreamIndexProjectionsChunk(playlistId, "movie", 100, 0)
             assertEquals(4, projections.size)
 
-            val (groups, members) = com.example.data.sync.CatalogDiffEngine.buildLosslessGroups(
+            val categoryMap = mapOf(
+                "cat_en" to "EN | Action 4K",
+                "cat_fr" to "FR | Films Action",
+                "cat_ar" to "AR | Aflam",
+                "cat_es" to "ES | Cine"
+            )
+
+            // ADR-009: Without TMDB ID, "[ES] El Apicultor" (similarity < 0.85 to "The Beekeeper")
+            // stays separated despite sharing a poster, while EN + FR (L1) + AR (L2: same title + poster) unify.
+            val (adrGroups, adrMembers) = com.example.data.sync.CatalogDiffEngine.buildLosslessGroups(
                 playlistId = playlistId,
                 streamType = "movie",
                 streams = projections,
-                categoryNameMap = mapOf(
-                    "cat_en" to "EN | Action 4K",
-                    "cat_fr" to "FR | Films Action",
-                    "cat_ar" to "AR | Aflam",
-                    "cat_es" to "ES | Cine"
-                )
+                categoryNameMap = categoryMap
             )
 
-            assertEquals("All 4 fragmented copies must unify into 1 group", 1, groups.size)
-            assertEquals("Group versionCount must equal 4 losslessly", 4, groups.first().versionCount)
-            assertEquals("Membership join table must contain all 4 streams", 4, members.size)
+            assertEquals("ADR-009 keeps dissimilar title without TMDB ID separate (3-version Beekeeper + 1-version El Apicultor)", 2, adrGroups.size)
+            val beekeeperGroup = adrGroups.first { it.groupKey == "tmdb_movie_866398" }
+            assertEquals("Beekeeper EN + FR + AR copies must unify into 3 versions", 3, beekeeperGroup.versionCount)
+            assertEquals("Multi-version join table must hold the 3 Beekeeper members", 3, adrMembers.size)
+            assertEquals(
+                setOf("L1", "L2"),
+                adrMembers.map { it.matchLevel }.toSet()
+            )
 
-            db.vodGroupDao().insertGroupsBatch(groups)
-            db.vodGroupDao().insertGroupMembersBatch(members)
+            // When "[ES] El Apicultor" carries matching TMDB ID 866398, L1 unifies all 4 losslessly into 1 group.
+            val projectionsWithEsTmdb = projections.map { proj ->
+                if (proj.streamId == 9004L) proj.copy(tmdbId = "866398") else proj
+            }
+            val (unifiedGroups, unifiedMembers) = com.example.data.sync.CatalogDiffEngine.buildLosslessGroups(
+                playlistId = playlistId,
+                streamType = "movie",
+                streams = projectionsWithEsTmdb,
+                categoryNameMap = categoryMap
+            )
+
+            assertEquals("All 4 copies with matching TMDB ID must unify into 1 group under L1", 1, unifiedGroups.size)
+            assertEquals("Group versionCount must equal 4 losslessly", 4, unifiedGroups.first().versionCount)
+            assertEquals("Membership join table must contain all 4 streams", 4, unifiedMembers.size)
+
+            db.vodGroupDao().insertGroupsBatch(unifiedGroups)
+            db.vodGroupDao().insertGroupMembersBatch(unifiedMembers)
 
             val persistedMembers = db.vodGroupDao().getMemberStreamsForGroup(
                 playlistId = playlistId,
                 streamType = "movie",
-                groupKey = groups.first().groupKey
+                groupKey = unifiedGroups.first().groupKey
             )
             assertEquals(
                 setOf(9001L, 9002L, 9003L, 9004L),
