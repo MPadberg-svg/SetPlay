@@ -72,6 +72,8 @@ import coil.compose.AsyncImage
 import com.example.data.model.StreamEntity
 import com.example.ui.player.TvBrowserSortMode
 import com.example.ui.player.TvBrowserState
+import com.example.ui.player.common.cleanChannelDisplayName
+import com.example.ui.player.common.formatChannelCountLabel
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.PaleGold
@@ -458,13 +460,14 @@ fun TvDualRailBrowser(
                                 )
                                 Text(
                                     text = if (browserState.searchQuery.isNotBlank()) {
-                                        "Results (${browserState.channels.size})"
+                                        "Results (${formatChannelCountLabel(browserState.channels.size)})"
                                     } else {
                                         val activeCatName = browserState.categories
                                             .firstOrNull { it.categoryId == browserState.selectedCategoryId }
                                             ?.categoryName
+                                            ?.let { cleanChannelDisplayName(it) }
                                             ?: "Live Channels"
-                                        activeCatName
+                                        "$activeCatName (${formatChannelCountLabel(browserState.channels.size)})"
                                     },
                                     color = Champagne,
                                     fontSize = 16.sp,
@@ -537,9 +540,9 @@ fun TvDualRailBrowser(
                                     key = { _, ch -> "${ch.id}_${ch.streamId}" }
                                 ) { idx, channel ->
                                     val isCurrent = currentStream?.streamId == channel.streamId
-                                    val cleanTitle = StreamMetadataParser.cleanDisplayTitle(channel.name)
-                                        .ifBlank { channel.name }
+                                    val cleanTitle = cleanChannelDisplayName(channel.name)
                                     val qualityBadge = StreamMetadataParser.extractCompactQualityBadge(channel.name)
+                                    val channelNumberLabel = String.format(Locale.US, "%02d", idx + 1)
 
                                     Surface(
                                         color = if (isCurrent) AmberGold.copy(alpha = 0.20f) else Color(0xFF101C2D),
@@ -575,11 +578,11 @@ fun TvDualRailBrowser(
                                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                                         ) {
                                             Text(
-                                                text = "${idx + 1}",
+                                                text = channelNumberLabel,
                                                 color = if (isCurrent) AmberGold else PaleGold.copy(alpha = 0.7f),
-                                                fontSize = 14.sp,
+                                                fontSize = TV_MIN_BODY_SP.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.width(28.dp)
+                                                modifier = Modifier.width(30.dp)
                                             )
 
                                             if (channel.streamIcon.isNotBlank()) {
@@ -658,8 +661,7 @@ fun TvDualRailBrowser(
             // NOW / NEXT EPG PREVIEW STRIP FOR FOCUSED CHANNEL
             val previewChannel = browserState.focusedChannel ?: currentStream
             if (previewChannel != null) {
-                val previewTitle = StreamMetadataParser.cleanDisplayTitle(previewChannel.name)
-                    .ifBlank { previewChannel.name }
+                val previewTitle = cleanChannelDisplayName(previewChannel.name)
                 val nowProg = browserState.focusedChannelNowProgram
                 val nextProg = browserState.focusedChannelNextProgram
                 Surface(

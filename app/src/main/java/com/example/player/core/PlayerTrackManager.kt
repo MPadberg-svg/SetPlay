@@ -58,12 +58,37 @@ object PlayerTrackManager {
     const val KEY_LIVE_BUFFER_PROFILE = "live_buffer_profile"
     const val KEY_BACKGROUND_LIVE_AUDIO_ENABLED = "background_live_audio_enabled"
 
+    const val UNKNOWN_LANGUAGE_LABEL = "Unknown language"
+
     fun normalizeLanguageCode(raw: String?): String? {
         val cleaned = raw?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
-        if (cleaned == "default" || cleaned == "und" || cleaned == "unknown" || cleaned == "sub") {
+        if (cleaned == "default" ||
+            cleaned == "und" ||
+            cleaned == "unknown" ||
+            cleaned == "unknown language" ||
+            cleaned == "sub"
+        ) {
             return null
         }
         return cleaned
+    }
+
+    /**
+     * Converts raw ISO/BCP-47 track language tags into clean user-facing labels,
+     * mapping undetermined/unknown/blank tags ("und", "unknown", "") to "Unknown language".
+     */
+    fun formatTrackLanguageDisplay(raw: String?): String {
+        val normalized = normalizeLanguageCode(raw) ?: return UNKNOWN_LANGUAGE_LABEL
+        val display = Locale.forLanguageTag(normalized).getDisplayLanguage(Locale.ENGLISH).trim()
+        return if (display.isNotEmpty() &&
+            !display.equals("und", ignoreCase = true) &&
+            !display.equals("unknown", ignoreCase = true) &&
+            !display.equals("unknown language", ignoreCase = true)
+        ) {
+            display
+        } else {
+            normalized.uppercase(Locale.ROOT)
+        }
     }
 
     fun readTrackPreferences(

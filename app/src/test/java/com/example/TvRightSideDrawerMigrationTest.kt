@@ -130,12 +130,12 @@ class TvRightSideDrawerMigrationTest {
             composeRule.onNodeWithTag("player_rotate_button").assertDoesNotExist()
             composeRule.onNodeWithTag("player_unlock_touch_button").assertDoesNotExist()
 
-            // Opening an overlay (Audio & Boost) on TV renders inside TvRightSideDrawer
+            // Opening an overlay (Audio) on TV renders inside TvRightSideDrawer
             composeRule.onNodeWithTag("player_audio_tracks").performClick()
             composeRule.waitForIdle()
 
             composeRule.onNodeWithTag("tv_right_side_drawer").assertIsDisplayed()
-            composeRule.onNodeWithText("Audio & Volume").assertIsDisplayed()
+            composeRule.onNodeWithText("Audio").assertIsDisplayed()
         } finally {
             playerVm.stopAndClosePlayer()
         }

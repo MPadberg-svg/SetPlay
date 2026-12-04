@@ -256,10 +256,10 @@ class ExampleRobolectricTest {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val playerViewModel = PlayerViewModel(app)
 
-        // Test VLC 200% Audio Boost state
+        // Test 0..100% Volume clamp state (D1: >100% Audio Boost removed)
         playerViewModel.setVolumePercent(175, showHudBadge = true)
-        assertEquals(175, playerViewModel.uiState.value.volumePercent)
-        assertEquals(175, playerViewModel.uiState.value.gestureVolume)
+        assertEquals(100, playerViewModel.uiState.value.volumePercent)
+        assertEquals(100, playerViewModel.uiState.value.gestureVolume)
 
         // Test MX Player Pinch-to-Zoom & Reset
         playerViewModel.onTransformGesture(zoomChange = 2.0f, panX = 40f, panY = -20f)
@@ -1546,19 +1546,12 @@ class ExampleRobolectricTest {
         )
         assertEquals(listOf(2L, 3L, 1L, 4L), feeds.map { it.id })
 
-        // 2. Verify 15-Minute Halftime Explorer Timer remembers match channel across zapping and restores on return
+        // 2. Verify channel recall remembers previous match channel across zapping and restores on recall
         playerViewModel.playStream(bein14k, dummyPlaylist)
-        playerViewModel.startOrToggleHalftimeTimer(durationSeconds = 900)
-        assertEquals(900, playerViewModel.uiState.value.halftimeTimerRemainingSeconds)
-        assertEquals(bein14k.id, playerViewModel.uiState.value.halftimeSavedStream?.id)
-
-        // User zaps to another channel during halftime
         playerViewModel.playStream(bein2Hd, dummyPlaylist)
         assertEquals(bein2Hd.id, playerViewModel.uiState.value.currentStream?.id)
-        assertEquals(bein14k.id, playerViewModel.uiState.value.halftimeSavedStream?.id)
-
-        // User taps Return to Halftime Channel
-        playerViewModel.returnToHalftimeChannel()
+        assertEquals(bein14k.id, playerViewModel.uiState.value.previousStream?.id)
+        playerViewModel.recallPreviousChannel()
         assertEquals(bein14k.id, playerViewModel.uiState.value.currentStream?.id)
         playerViewModel.stopAndClosePlayer()
 

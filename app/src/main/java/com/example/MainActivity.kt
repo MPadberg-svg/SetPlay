@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -168,6 +169,7 @@ import com.example.ui.home.HomeScreen
 import com.example.ui.home.KickoffSettingsHexGearIcon
 import com.example.ui.livetv.LiveTvScreen
 import com.example.ui.livetv.LiveTvViewModel
+import com.example.ui.player.phone.MiniPlayerCard
 import com.example.ui.parental.ParentalControlsScreen
 import com.example.ui.player.PlayerScreen
 import com.example.ui.player.PlayerViewModel
@@ -449,6 +451,20 @@ fun MainAppContent(
     var showPinDialog by remember { mutableStateOf(false) }
     var enteredPin by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
+    var dismissedMiniStream by remember { mutableStateOf<Pair<StreamEntity, PlaylistEntity>?>(null) }
+    var dismissedMiniStreamTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(dismissedMiniStreamTick, dismissedMiniStream) {
+        if (dismissedMiniStream != null) {
+            kotlinx.coroutines.delay(4000L)
+            dismissedMiniStream = null
+        }
+    }
+    LaunchedEffect(playerUiState.currentStream?.id) {
+        if (playerUiState.currentStream != null) {
+            dismissedMiniStream = null
+        }
+    }
 
     val context = LocalContext.current
     val activity = context as? Activity
@@ -1071,97 +1087,78 @@ fun MainAppContent(
                     }
                 }
 
-                // 15-Minute Halftime Return Banner when browsing VOD/Live TV outside fullscreen player
-                if (playerUiState.showHalftimeReturnPrompt && playerUiState.halftimeSavedStream != null) {
-                    val savedChannelTitle = playerUiState.halftimeSavedStream?.name ?: "Match Channel"
-                    Surface(
-                        color = Color(0xF0101622),
-                        shape = RoundedCornerShape(16.dp),
-                        border = BorderStroke(1.5.dp, AmberGold),
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 12.dp, start = 16.dp, end = 16.dp)
-                            .testTag("halftime_return_banner")
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
-                        ) {
-                            Text(
-                                text = "⚽ 2nd Half Starting — Return to $savedChannelTitle",
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                modifier = Modifier.weight(1f, fill = false)
-                            )
-                            Surface(
-                                color = AmberGold,
-                                shape = RoundedCornerShape(50),
-                                modifier = Modifier
-                                    .clickable {
-                                        val savedStream = playerUiState.halftimeSavedStream
-                                        if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive && savedStream != null) {
-                                            playerViewModel.dismissHalftimeReturnPrompt()
-                                            requestPlayStream(savedStream)
-                                        } else {
-                                            playerViewModel.returnToHalftimeChannel()
-                                            isFullScreenPlayer = true
-                                        }
-                                    }
-                                    .testTag("halftime_return_confirm_button")
-                            ) {
-                                Text(
-                                    text = "Return Now",
-                                    color = Color.Black,
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                                )
-                            }
-                            IconButton(
-                                onClick = { playerViewModel.dismissHalftimeReturnPrompt() },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.Close,
-                                    contentDescription = "Dismiss",
-                                    tint = Color.White.copy(alpha = 0.7f),
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
                 // Floating Draggable In-App Picture-in-Picture (PiP) Video Window (Phone & Tablet touch edition only)
                 if (editionPolicy.allowInAppPip && playerUiState.currentStream != null) {
-                    FloatingInAppPipWindow(
+                    val density = LocalDensity.current
+                    val topSafeInsetPx = WindowInsets.statusBars.getTop(density).toFloat() +
+                        with(density) { 76.dp.toPx() }
+                    val bottomSafeInsetPx = WindowInsets.navigationBars.getBottom(density).toFloat() +
+                        with(density) { 84.dp.toPx() }
+                    MiniPlayerCard(
                         playerViewModel = playerViewModel,
                         stream = playerUiState.currentStream!!,
+                        isLive = playerUiState.isLive,
                         isPlaying = playerUiState.isPlaying,
-                        resolutionLabel = playerUiState.resolutionLabel,
+                        positionMs = playerUiState.currentPositionMs,
+                        durationMs = playerUiState.durationMs,
                         maxContainerWidthPx = constraints.maxWidth.toFloat(),
                         maxContainerHeightPx = constraints.maxHeight.toFloat(),
+                        topSafeInsetPx = topSafeInsetPx,
+                        bottomSafeInsetPx = bottomSafeInsetPx,
                         onExpandFullScreen = { isFullScreenPlayer = true },
                         onTogglePlayPause = { playerViewModel.togglePlayPause() },
-                        onEnterSystemPip = {
-                            val videoSize = runCatching { playerViewModel.player.videoSize }.getOrNull()
-                            com.example.ui.player.phone.PipController.enterSystemPipNow(
-                                activity = activity,
-                                editionPolicy = editionPolicy,
-                                hasActiveStream = playerUiState.currentStream != null,
-                                isPlaying = playerUiState.isPlaying,
-                                videoWidth = videoSize?.width ?: 0,
-                                videoHeight = videoSize?.height ?: 0
-                            )
-                        },
-                        onCloseAndStop = {
+                        onDismiss = {
+                            val streamToSave = playerUiState.currentStream
+                            val playlistToSave = activePlaylist
+                            if (streamToSave != null && playlistToSave != null) {
+                                dismissedMiniStream = streamToSave to playlistToSave
+                                dismissedMiniStreamTick += 1
+                            }
                             playerViewModel.stopAndClosePlayer()
                             isFullScreenPlayer = false
                         }
                     )
+                }
+
+                if (editionPolicy.allowInAppPip && dismissedMiniStream != null) {
+                    val savedPair = dismissedMiniStream!!
+                    Surface(
+                        color = Color(0xF0141820),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.55f)),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .navigationBarsPadding()
+                            .padding(start = 16.dp, end = 16.dp, bottom = 92.dp)
+                            .testTag("mini_player_undo_snackbar")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Text(
+                                text = "Mini-player closed",
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            TextButton(
+                                onClick = {
+                                    dismissedMiniStream = null
+                                    playerViewModel.playStream(savedPair.first, savedPair.second)
+                                }
+                            ) {
+                                Text(
+                                    text = "Undo",
+                                    color = AmberGold,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1219,19 +1216,8 @@ fun MainAppContent(
                         activePlaylist = activePlaylist,
                         sectionDetailSummary = topSectionDetailText,
                         liveMatchesCount = liveMatchesCount,
-                        halftimeRemainingSeconds = playerUiState.halftimeTimerRemainingSeconds,
                         isTvSyncActive = tvSyncState.isSyncActive,
                         hasKickoffSourceIssue = hasKickoffSourceIssue,
-                        onReturnToHalftimeMatch = {
-                            val savedStream = playerUiState.halftimeSavedStream
-                            if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive && savedStream != null) {
-                                playerViewModel.dismissHalftimeReturnPrompt()
-                                requestPlayStream(savedStream)
-                            } else {
-                                playerViewModel.returnToHalftimeChannel()
-                                isFullScreenPlayer = true
-                            }
-                        },
                         onDrawerMenuClick = { showNavigationMenuSheet = true },
                         onTvSyncClick = {
                             openTvSyncSheetOnHostTab = false
@@ -1732,277 +1718,6 @@ fun TvExitConfirmationDialog(
     )
 }
 
-/**
- * Floating Draggable In-App Picture-in-Picture (PiP) Video Window.
- */
-@OptIn(UnstableApi::class)
-@Composable
-fun FloatingInAppPipWindow(
-    playerViewModel: PlayerViewModel,
-    stream: StreamEntity,
-    isPlaying: Boolean,
-    resolutionLabel: String,
-    maxContainerWidthPx: Float,
-    maxContainerHeightPx: Float,
-    onExpandFullScreen: () -> Unit,
-    onTogglePlayPause: () -> Unit,
-    onEnterSystemPip: () -> Unit,
-    onCloseAndStop: () -> Unit
-) {
-    val density = LocalDensity.current
-    var isLargePip by rememberSaveable { mutableStateOf(false) }
-    var snappedCornerName by rememberSaveable {
-        mutableStateOf(com.example.ui.player.phone.MiniPlayerCorner.BOTTOM_END.name)
-    }
-    val snappedCorner = runCatching {
-        com.example.ui.player.phone.MiniPlayerCorner.valueOf(snappedCornerName)
-    }.getOrDefault(com.example.ui.player.phone.MiniPlayerCorner.BOTTOM_END)
-
-    val pipWidthDp = if (isLargePip) 268.dp else 216.dp
-    val pipHeightDp = if (isLargePip) 168.dp else 138.dp
-
-    val pipWidthPx = with(density) { pipWidthDp.toPx() }
-    val pipHeightPx = with(density) { pipHeightDp.toPx() }
-    val marginPx = with(density) { 12.dp.toPx() }
-
-    val snappedOffset = com.example.ui.player.phone.MiniPlayerHost.resolveCornerOffsetPx(
-        corner = snappedCorner,
-        pipWidthPx = pipWidthPx,
-        pipHeightPx = pipHeightPx,
-        containerWidthPx = maxContainerWidthPx,
-        containerHeightPx = maxContainerHeightPx,
-        marginPx = marginPx
-    )
-
-    var isDragging by remember { mutableStateOf(false) }
-    var dragOffsetX by remember { mutableFloatStateOf(snappedOffset.xPx) }
-    var dragOffsetY by remember { mutableFloatStateOf(snappedOffset.yPx) }
-
-    LaunchedEffect(snappedOffset.xPx, snappedOffset.yPx, isDragging) {
-        if (!isDragging) {
-            dragOffsetX = snappedOffset.xPx
-            dragOffsetY = snappedOffset.yPx
-        }
-    }
-
-    val activeX = if (isDragging) dragOffsetX else snappedOffset.xPx
-    val activeY = if (isDragging) dragOffsetY else snappedOffset.yPx
-
-    Card(
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
-        border = BorderStroke(1.5.dp, AmberGold),
-        elevation = CardDefaults.cardElevation(defaultElevation = 14.dp),
-        modifier = Modifier
-            .offset {
-                IntOffset(
-                    x = activeX.roundToInt().coerceIn(
-                        0,
-                        (maxContainerWidthPx - pipWidthPx).roundToInt().coerceAtLeast(0)
-                    ),
-                    y = activeY.roundToInt().coerceIn(
-                        0,
-                        (maxContainerHeightPx - pipHeightPx).roundToInt().coerceAtLeast(0)
-                    )
-                )
-            }
-            .size(width = pipWidthDp, height = pipHeightDp)
-            .pointerInput(maxContainerWidthPx, maxContainerHeightPx, isLargePip) {
-                detectDragGestures(
-                    onDragStart = {
-                        dragOffsetX = snappedOffset.xPx
-                        dragOffsetY = snappedOffset.yPx
-                        isDragging = true
-                    },
-                    onDragEnd = {
-                        val nearest = com.example.ui.player.phone.MiniPlayerHost.nearestCorner(
-                            currentX = dragOffsetX,
-                            currentY = dragOffsetY,
-                            pipWidthPx = pipWidthPx,
-                            pipHeightPx = pipHeightPx,
-                            containerWidthPx = maxContainerWidthPx,
-                            containerHeightPx = maxContainerHeightPx
-                        )
-                        snappedCornerName = nearest.name
-                        isDragging = false
-                    },
-                    onDragCancel = {
-                        isDragging = false
-                    },
-                    onDrag = { change, dragAmount ->
-                        change.consume()
-                        val maxX = (maxContainerWidthPx - pipWidthPx).coerceAtLeast(0f)
-                        val maxY = (maxContainerHeightPx - pipHeightPx).coerceAtLeast(0f)
-                        dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(0f, maxX)
-                        dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(0f, maxY)
-                    }
-                )
-            }
-            .testTag("mini_player_dock")
-    ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .background(Color.Black)
-                    .clickable { onExpandFullScreen() }
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = playerViewModel.player
-                            useController = false
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                        }
-                    },
-                    update = { playerView ->
-                        playerView.player = playerViewModel.player
-                    },
-                    onRelease = { playerView ->
-                        playerView.player = null
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(6.dp)
-                ) {
-                    Surface(
-                        color = DarkGraphite.copy(alpha = 0.85f),
-                        shape = RoundedCornerShape(4.dp),
-                        border = BorderStroke(0.5.dp, AmberGold)
-                    ) {
-                        Text(
-                            text = if (isPlaying) "PiP LIVE" else "PAUSED",
-                            color = AmberGold,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                        )
-                    }
-                    if (resolutionLabel.isNotEmpty()) {
-                        Surface(
-                            color = PaleGold,
-                            shape = RoundedCornerShape(4.dp)
-                        ) {
-                            Text(
-                                text = resolutionLabel,
-                                color = DarkGraphite,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                }
-
-                IconButton(
-                    onClick = onCloseAndStop,
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(4.dp)
-                        .size(26.dp)
-                        .background(DarkGraphite.copy(alpha = 0.85f), CircleShape)
-                        .border(0.5.dp, Champagne.copy(alpha = 0.5f), CircleShape)
-                        .testTag("pip_close_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close Player",
-                        tint = PaleGold,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(34.dp)
-                    .background(MetalCharcoal)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = com.example.util.StreamMetadataParser.cleanDisplayTitle(stream.name),
-                    color = PaleGold,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onExpandFullScreen() }
-                )
-
-                Spacer(modifier = Modifier.width(4.dp))
-
-                IconButton(
-                    onClick = onTogglePlayPause,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .background(AmberGold, CircleShape)
-                        .testTag("pip_play_pause_button")
-                ) {
-                    Icon(
-                        imageVector = if (isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (isPlaying) "Pause" else "Play",
-                        tint = DarkGraphite,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.width(3.dp))
-
-                IconButton(
-                    onClick = { isLargePip = !isLargePip },
-                    modifier = Modifier.size(24.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PhotoSizeSelectLarge,
-                        contentDescription = "Resize PiP",
-                        tint = Champagne,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    IconButton(
-                        onClick = onEnterSystemPip,
-                        modifier = Modifier.size(24.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.PictureInPictureAlt,
-                            contentDescription = "System PiP",
-                            tint = AmberGold,
-                            modifier = Modifier.size(14.dp)
-                        )
-                    }
-                }
-
-                IconButton(
-                    onClick = onExpandFullScreen,
-                    modifier = Modifier
-                        .size(24.dp)
-                        .testTag("pip_expand_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.OpenInFull,
-                        contentDescription = "Expand Fullscreen",
-                        tint = PaleGold,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun DrawerMenuOptionRow(
     title: String,
@@ -2045,10 +1760,8 @@ fun TopStreamingBar(
     activePlaylist: PlaylistEntity?,
     sectionDetailSummary: String = "",
     liveMatchesCount: Int = 0,
-    halftimeRemainingSeconds: Int? = null,
     isTvSyncActive: Boolean = false,
     hasKickoffSourceIssue: Boolean = false,
-    onReturnToHalftimeMatch: () -> Unit = {},
     onDrawerMenuClick: () -> Unit,
     onTvSyncClick: () -> Unit = {},
     onCastOrAccountsClick: () -> Unit,
@@ -2194,32 +1907,6 @@ fun TopStreamingBar(
             }
 
             Spacer(modifier = Modifier.weight(1f))
-
-            if (halftimeRemainingSeconds != null && halftimeRemainingSeconds > 0) {
-                val mm = halftimeRemainingSeconds / 60
-                val ss = halftimeRemainingSeconds % 60
-                Surface(
-                    color = AmberGold.copy(alpha = 0.20f),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(1.dp, AmberGold),
-                    modifier = Modifier
-                        .tvFocusableControl(
-                            accentColor = AmberGold,
-                            shape = RoundedCornerShape(50),
-                            onClick = onReturnToHalftimeMatch
-                        )
-                        .testTag("top_bar_halftime_countdown_badge")
-                ) {
-                    Text(
-                        text = String.format(java.util.Locale.US, "⏱️ HT %02d:%02d", mm, ss),
-                        color = AmberGold,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp)
-                    )
-                }
-                Spacer(modifier = Modifier.width(6.dp))
-            }
 
             GhostTopBarIconButton(
                 icon = Icons.Default.Tv,

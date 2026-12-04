@@ -6,7 +6,6 @@ import android.app.Application
 import android.content.Context
 import android.content.pm.ActivityInfo
 import android.media.AudioManager
-import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.lifecycle.AndroidViewModel
@@ -142,8 +141,8 @@ data class PlayerUiState(
     val upcomingPrograms: List<EpgProgramEntity> = emptyList(),
     val catchupPrograms: List<EpgProgramEntity> = emptyList(),
     val error: String? = null,
-    // VLC & MX Player Pro states
-    val volumePercent: Int = 75,         // 0..200 (101..200 uses LoudnessEnhancer Audio Boost)
+    // Volume & brightness states
+    val volumePercent: Int = 75,         // 0..100
     val brightnessPercent: Int = 65,     // 1..100
     val videoZoomScale: Float = 1.0f,    // 1.0f..3.0f pinch-to-zoom
     val videoPanOffsetX: Float = 0f,
@@ -151,7 +150,7 @@ data class PlayerUiState(
     val isLandscapeLocked: Boolean = false,
     // Gesture HUD overlay states
     val gestureBrightness: Float? = null, // 0..1
-    val gestureVolume: Int? = null,       // 0..200
+    val gestureVolume: Int? = null,       // 0..100
     val gestureSeekSeconds: Long? = null, // relative scrub seconds
     val isControlsVisible: Boolean = true,
     // Wyzie Online Subtitles (Movies & Series)
@@ -174,11 +173,6 @@ data class PlayerUiState(
     val unsupportedAudioNotice: String? = null,
     val pendingPreferredSubtitleLanguageCode: String? = null,
     val subtitleActivationBannerMessage: String? = null,
-    // 15-Minute Halftime Explorer Timer
-    val halftimeTimerRemainingSeconds: Int? = null,
-    val halftimeSavedStream: StreamEntity? = null,
-    val halftimeSavedPlaylist: PlaylistEntity? = null,
-    val showHalftimeReturnPrompt: Boolean = false,
     // 3-Stage ExoPlayer Auto-Reconnect & Quality-Tier Step-Down
     val reconnectStage: Int = 0,
     val qualityFallbackNotice: String? = null,
@@ -202,7 +196,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     private val audioManager = application.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private var activePlaylistCache: PlaylistEntity? = null
-    private var loudnessEnhancer: LoudnessEnhancer? = null
     private var volumeFloatAccumulator: Float = 75f
     private var brightnessFloatAccumulator: Float = 65f
     private var subtitleSearchJob: Job? = null
@@ -214,7 +207,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     private var nextEpisodeCountdownJob: Job? = null
     private var metadataLoadJob: Job? = null
     private var nextEpisodeResolveJob: Job? = null
-    private var halftimeTimerJob: Job? = null
     private var hasAutoRetriedCurrentLiveStream: Boolean = false
     private var hasMarkedCurrentMovieCompleted: Boolean = false
     private val triedFallbackStreamIds = mutableSetOf<Long>()
@@ -395,10 +387,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
 
-        override fun onAudioSessionIdChanged(audioSessionId: Int) {
-            setupAudioBoostEnhancer(audioSessionId)
-        }
-
         override fun onPlaybackStateChanged(playbackState: Int) {
             when (playbackState) {
                 Player.STATE_BUFFERING -> {
@@ -416,9 +404,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         error = null
                     )
                     extractTracks(player.currentTracks)
-                    if (player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
-                        setupAudioBoostEnhancer(player.audioSessionId)
-                    }
                     if (player.isPlaying) {
                         startProgressTracking()
                     }
@@ -817,23 +802,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         } catch (_: Exception) {}
     }
 
-    private fun setupAudioBoostEnhancer(audioSessionId: Int) {
-        if (audioSessionId == C.AUDIO_SESSION_ID_UNSET || audioSessionId <= 0) return
-        try {
-            loudnessEnhancer?.release()
-            loudnessEnhancer = LoudnessEnhancer(audioSessionId).apply {
-                val boostPercent = (_uiState.value.volumePercent - 100).coerceAtLeast(0)
-                if (boostPercent > 0) {
-                    setTargetGain(boostPercent * 12) // up to +1200 mB (+12 dB) at 200%
-                    enabled = true
-                } else {
-                    setTargetGain(0)
-                    enabled = false
-                }
-            }
-        } catch (_: Exception) {}
-    }
-
     fun playStream(
         stream: StreamEntity,
         playlist: PlaylistEntity,
@@ -899,7 +867,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             liveSessionController.onChannelPlaying(effectiveStream)
         }
 
-        val isReturningToHalftimeStream = _uiState.value.halftimeSavedStream?.streamId == stream.streamId
         subtitleBannerFadeJob?.cancel()
         subtitlePromptCountdownJob?.cancel()
         qualityFallbackNoticeFadeJob?.cancel()
@@ -965,8 +932,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 ?: persistedTrackPrefs.preferredSubtitleLanguage,
             subtitlesEnabled = persistedTrackPrefs.subtitlesEnabled,
             pendingPreferredSubtitleLanguageCode = null,
-            subtitleActivationBannerMessage = null,
-            showHalftimeReturnPrompt = if (isReturningToHalftimeStream) false else _uiState.value.showHalftimeReturnPrompt
+            subtitleActivationBannerMessage = null
         )
         if (isLiveStream) {
             _zapperChannelList.value = listOf(effectiveStream)
@@ -1136,71 +1102,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Starts or cancels the 15-Minute Halftime Explorer Timer on Live TV.
-     * Remembers the current match channel while the user zaps to other channels or browses VOD,
-     * and shows a 1-tap "⚽ 2nd Half Starting — Return to [Channel]" banner when finished.
-     */
-    fun startOrToggleHalftimeTimer(durationSeconds: Int = 15 * 60) {
-        if (_uiState.value.halftimeTimerRemainingSeconds != null) {
-            halftimeTimerJob?.cancel()
-            _uiState.value = _uiState.value.copy(
-                halftimeTimerRemainingSeconds = null,
-                halftimeSavedStream = null,
-                halftimeSavedPlaylist = null,
-                showHalftimeReturnPrompt = false
-            )
-            return
-        }
-
-        val currentStream = _uiState.value.currentStream ?: return
-        val currentPlaylist = activePlaylistCache
-        halftimeTimerJob?.cancel()
-        val safeSeconds = durationSeconds.coerceAtLeast(1)
-        _uiState.value = _uiState.value.copy(
-            halftimeTimerRemainingSeconds = safeSeconds,
-            halftimeSavedStream = currentStream,
-            halftimeSavedPlaylist = currentPlaylist,
-            showHalftimeReturnPrompt = false
-        )
-
-        halftimeTimerJob = viewModelScope.launch {
-            var remaining = safeSeconds
-            while (remaining > 0 && isActive) {
-                delay(1000L)
-                remaining--
-                _uiState.value = _uiState.value.copy(halftimeTimerRemainingSeconds = remaining)
-            }
-            if (remaining <= 0) {
-                _uiState.value = _uiState.value.copy(
-                    halftimeTimerRemainingSeconds = null,
-                    showHalftimeReturnPrompt = true
-                )
-            }
-        }
-    }
-
-    fun returnToHalftimeChannel() {
-        val savedStream = _uiState.value.halftimeSavedStream ?: return
-        val savedPlaylist = _uiState.value.halftimeSavedPlaylist ?: activePlaylistCache ?: return
-        halftimeTimerJob?.cancel()
-        _uiState.value = _uiState.value.copy(
-            halftimeTimerRemainingSeconds = null,
-            showHalftimeReturnPrompt = false
-        )
-        playStream(savedStream, savedPlaylist)
-    }
-
-    fun dismissHalftimeReturnPrompt() {
-        halftimeTimerJob?.cancel()
-        _uiState.value = _uiState.value.copy(
-            halftimeTimerRemainingSeconds = null,
-            halftimeSavedStream = null,
-            halftimeSavedPlaylist = null,
-            showHalftimeReturnPrompt = false
-        )
-    }
-
-    /**
      * Completely stops playback and clears `currentStream` so closing the floating PiP window
      * or playback bar immediately dismisses the player UI.
      */
@@ -1220,7 +1121,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         metadataLoadJob?.cancel()
         nextEpisodeResolveJob?.cancel()
         nextEpisodeCountdownJob?.cancel()
-        halftimeTimerJob?.cancel()
         tvBrowserCategoryLoadJob?.cancel()
         tvBrowserEpgJob?.cancel()
         numericChannelJumpJob?.cancel()
@@ -1230,9 +1130,6 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         triedFallbackStreamIds.clear()
         episodeAdvanceController.resetAll()
         liveSessionController.reset()
-        try {
-            loudnessEnhancer?.enabled = false
-        } catch (_: Exception) {}
         player.stop()
         player.clearMediaItems()
         PlaybackService.stopServiceIfRunning(getApplication())
@@ -1269,11 +1166,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             showSubtitleLanguagePrompt = false,
             subtitlePromptRemainingSeconds = SUBTITLE_PROMPT_AUTO_HIDE_SECONDS,
             pendingPreferredSubtitleLanguageCode = null,
-            subtitleActivationBannerMessage = null,
-            halftimeTimerRemainingSeconds = null,
-            halftimeSavedStream = null,
-            halftimeSavedPlaylist = null,
-            showHalftimeReturnPrompt = false
+            subtitleActivationBannerMessage = null
         )
     }
 
@@ -1917,35 +1810,18 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Direct setter for Volume & VLC 200% Audio Boost (0..200%).
+     * Direct setter for system Media Volume clamped strictly to 0..100%.
      */
     fun setVolumePercent(targetPercent: Int, showHudBadge: Boolean = true) {
         if (_uiState.value.isTouchLocked) return
-        val clamped = targetPercent.coerceIn(0, 200)
+        val clamped = targetPercent.coerceIn(0, 100)
         volumeFloatAccumulator = clamped.toFloat()
 
         try {
             val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-            val systemRatio = (clamped.coerceAtMost(100) / 100f)
+            val systemRatio = clamped / 100f
             val newSystemVol = (systemRatio * maxVol).roundToInt().coerceIn(0, maxVol)
             audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, newSystemVol, 0)
-        } catch (_: Exception) {}
-
-        // Apply VLC-style Audio Boost for 101%..200%
-        val boostPercent = (clamped - 100).coerceAtLeast(0)
-        try {
-            if (loudnessEnhancer == null && player.audioSessionId != C.AUDIO_SESSION_ID_UNSET) {
-                setupAudioBoostEnhancer(player.audioSessionId)
-            }
-            loudnessEnhancer?.let { enhancer ->
-                if (boostPercent > 0) {
-                    enhancer.setTargetGain(boostPercent * 12) // +1200 mB max
-                    enhancer.enabled = true
-                } else {
-                    enhancer.setTargetGain(0)
-                    enhancer.enabled = false
-                }
-            }
         } catch (_: Exception) {}
 
         _uiState.value = _uiState.value.copy(
@@ -1994,13 +1870,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun onVolumeSwipeRatio(deltaNormalized: Float) {
         if (_uiState.value.isTouchLocked) return
-        volumeFloatAccumulator = (volumeFloatAccumulator + deltaNormalized * 160f).coerceIn(0f, 200f)
+        volumeFloatAccumulator = (volumeFloatAccumulator + deltaNormalized * 120f).coerceIn(0f, 100f)
         setVolumePercent(volumeFloatAccumulator.roundToInt(), showHudBadge = true)
     }
 
     fun onVolumeSwipe(deltaSteps: Int) {
+        adjustVolumeBySteps(deltaSteps)
+    }
+
+    fun adjustVolumeBySteps(deltaSteps: Int) {
         if (_uiState.value.isTouchLocked) return
-        val next = (_uiState.value.volumePercent + deltaSteps * 5).coerceIn(0, 200)
+        val next = (_uiState.value.volumePercent + deltaSteps * 5).coerceIn(0, 100)
         setVolumePercent(next, showHudBadge = true)
     }
 
@@ -2161,9 +2041,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             val rawCategories = runCatching {
                 when (sortMode) {
                     TvBrowserSortMode.PROVIDER_ORDER ->
-                        database.categoryDao().getCategoriesInProviderOrderOnce(playlistId, "live")
+                        database.categoryDao().getCategoriesInProviderOrderOnce(playlistId, "LIVE")
                     TvBrowserSortMode.ALPHABETICAL ->
-                        database.categoryDao().getCategoriesOnce(playlistId, "live")
+                        database.categoryDao().getCategoriesOnce(playlistId, "LIVE")
                 }
             }.getOrDefault(emptyList())
 
@@ -2397,7 +2277,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             } else if (group.type == C.TRACK_TYPE_AUDIO) {
                 for (tIndex in 0 until group.length) {
                     val format = group.getTrackFormat(tIndex)
-                    val lang = format.language ?: "Default"
+                    val displayLang = PlayerTrackManager.formatTrackLanguageDisplay(format.language)
+                    val lang = PlayerTrackManager.normalizeLanguageCode(format.language) ?: displayLang
                     val codecTag = formatMimeToCodecBadge(format.sampleMimeType)
                     val isSupported = group.isTrackSupported(tIndex)
                     val isSelected = group.isTrackSelected(tIndex)
@@ -2405,9 +2286,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         aCodec = codecTag
                     }
                     val channelsLabel = if (format.channelCount >= 6) "5.1ch" else if (format.channelCount == 2) "Stereo" else ""
+                    val rawLabel = format.label?.trim()?.takeIf {
+                        it.isNotEmpty() &&
+                            !it.equals("und", ignoreCase = true) &&
+                            !it.equals("unknown", ignoreCase = true)
+                    }
                     val label = buildString {
-                        append(format.label ?: "Audio ${audioCandidates.size + 1}")
-                        append(" ($lang")
+                        append(rawLabel ?: "Audio ${audioCandidates.size + 1}")
+                        append(" ($displayLang")
                         if (codecTag.isNotEmpty()) append(" • $codecTag")
                         if (channelsLabel.isNotEmpty()) append(" $channelsLabel")
                         append(")")
@@ -2431,8 +2317,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 for (tIndex in 0 until group.length) {
                     if (!group.isTrackSupported(tIndex)) continue
                     val format = group.getTrackFormat(tIndex)
-                    val lang = format.language ?: "Sub"
-                    val label = format.label ?: "Subtitle ${subtitleList.size + 1} ($lang)"
+                    val displayLang = PlayerTrackManager.formatTrackLanguageDisplay(format.language)
+                    val lang = PlayerTrackManager.normalizeLanguageCode(format.language) ?: displayLang
+                    val rawLabel = format.label?.trim()?.takeIf {
+                        it.isNotEmpty() &&
+                            !it.equals("und", ignoreCase = true) &&
+                            !it.equals("unknown", ignoreCase = true)
+                    }
+                    val label = rawLabel ?: "Subtitle ${subtitleList.size + 1} ($displayLang)"
                     subtitleList.add(
                         TrackItem(
                             id = format.id ?: "$gIndex-$tIndex",
@@ -2647,14 +2539,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         metadataLoadJob?.cancel()
         nextEpisodeResolveJob?.cancel()
         nextEpisodeCountdownJob?.cancel()
-        halftimeTimerJob?.cancel()
         tvBrowserCategoryLoadJob?.cancel()
         tvBrowserEpgJob?.cancel()
         numericChannelJumpJob?.cancel()
         liveSessionController.reset()
-        try {
-            loudnessEnhancer?.release()
-        } catch (_: Exception) {}
         player.removeListener(playerListener)
         val isTvEdition = EditionResolver.resolveEdition(getApplication()) == SetPlayEdition.TV
         if (isTvEdition || !PlaybackService.isRunning()) {

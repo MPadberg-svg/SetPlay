@@ -103,7 +103,8 @@ import com.example.ui.player.AspectRatioMode
 import com.example.ui.player.BufferProfile
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.PlayerViewModel
-import com.example.ui.player.WyzieSubtitleStudioSheet
+import com.example.ui.player.common.cleanChannelDisplayName
+import com.example.ui.player.common.cleanEpisodeDisplayTitle
 import com.example.ui.player.formatTime
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
@@ -121,11 +122,22 @@ private enum class TvDrawerKind {
     NONE,
     AUDIO,
     SUBTITLES,
+    EPISODES,
     FEEDS,
     SPEED,
     BUFFER,
     SLEEP,
     INFO
+}
+
+/**
+ * Formats [AspectRatioMode] into a clean 10-foot display label ("Fit", "Fill", "16:9", "4:3", "Zoom").
+ */
+internal fun formatTvAspectRatioLabel(mode: AspectRatioMode): String = when (mode) {
+    AspectRatioMode.FIT -> "Fit"
+    AspectRatioMode.FILL -> "Fill"
+    AspectRatioMode.RATIO_16_9 -> "16:9"
+    AspectRatioMode.ZOOM -> "Zoom"
 }
 
 /**
@@ -135,7 +147,7 @@ private enum class TvDrawerKind {
  * - Dual-Rail Live Channel Browser ([TvDualRailBrowser]) with 250ms category focus debounce.
  * - Non-focusable Info Header -> VOD Timeline (first focus on VOD) -> Action Row with
  *   `Modifier.focusRestorer()` (first focus on Live) -> Horizontal Series Episode Strip.
- * - Halftime Timer & Live Goal Alerts strictly gated to Live Sport channels (D4).
+ * - Live Goal Alerts strictly gated to Live Sport channels (D4).
  * - Strict 3-Step TV Player Back (ADR-006 extended): Close Overlay -> Hide Controls -> Stop & Close.
  */
 @OptIn(UnstableApi::class)
@@ -227,10 +239,10 @@ fun TvPlayerScreen(
         }
     }
 
-    LaunchedEffect(uiState.isControlsVisible, hasOpenOverlay, uiState.isLive, focusTimelineOnReveal) {
-        if (!hasOpenOverlay && uiState.error == null) {
+    LaunchedEffect(uiState.isControlsVisible, hasOpenOverlay, activeDrawer, uiState.isLive, focusTimelineOnReveal) {
+        if (!hasOpenOverlay && activeDrawer == TvDrawerKind.NONE && uiState.error == null) {
             if (uiState.isControlsVisible) {
-                if (!uiState.isLive && (focusTimelineOnReveal || progressState.durationMs > 0L)) {
+                if (!uiState.isLive && focusTimelineOnReveal && progressState.durationMs > 0L) {
                     focusTimelineOnReveal = false
                     runCatching { timelineFocusRequester.requestFocus() }
                 } else {
@@ -581,69 +593,6 @@ fun TvPlayerScreen(
                                 )
                             }
                         }
-                    }
-                }
-            }
-        }
-
-        // 8. Halftime Return Prompt (strictly Live Sport channels per D4)
-        AnimatedVisibility(
-            visible = isSportsLive && uiState.showHalftimeReturnPrompt,
-            enter = fadeIn(tween(180)),
-            exit = fadeOut(tween(180)),
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = 148.dp)
-                .testTag("halftime_return_prompt")
-        ) {
-            val savedName = StreamMetadataParser.cleanDisplayTitle(uiState.halftimeSavedStream?.name.orEmpty())
-                .ifBlank { "Match Channel" }
-            Surface(
-                color = Color(0xF00B1626),
-                shape = RoundedCornerShape(18.dp),
-                border = BorderStroke(1.5.dp, AmberGold)
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Text(
-                        text = "⚽ 2nd Half Starting — $savedName",
-                        color = Champagne,
-                        fontSize = TV_MIN_BODY_SP.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Surface(
-                        color = AmberGold,
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.tvFocusablePill(
-                            accentColor = AmberGold,
-                            onClick = { viewModel.returnToHalftimeChannel() }
-                        )
-                    ) {
-                        Text(
-                            text = "Return",
-                            color = Color.Black,
-                            fontSize = TV_MIN_BODY_SP.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                        )
-                    }
-                    Surface(
-                        color = Color(0xFF1A283C),
-                        shape = RoundedCornerShape(50),
-                        modifier = Modifier.tvFocusablePill(
-                            accentColor = PaleGold,
-                            onClick = { viewModel.dismissHalftimeReturnPrompt() }
-                        )
-                    ) {
-                        Text(
-                            text = "Dismiss",
-                            color = Champagne,
-                            fontSize = TV_MIN_BODY_SP.sp,
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                        )
                     }
                 }
             }
@@ -1032,18 +981,6 @@ fun TvPlayerScreen(
                                     )
                                 }
                             }
-                            // Halftime Timer strictly on Live Sport channels (D4)
-                            if (isSportsLive) {
-                                val htRem = uiState.halftimeTimerRemainingSeconds
-                                item(key = "halftime") {
-                                    TvActionPill(
-                                        label = if (htRem != null) "Halftime ${htRem / 60}:${(htRem % 60).toString().padStart(2, '0')}" else "Halftime",
-                                        icon = Icons.Default.Timer,
-                                        modifier = Modifier.testTag("player_halftime_timer_button"),
-                                        onClick = { viewModel.startOrToggleHalftimeTimer() }
-                                    )
-                                }
-                            }
                         } else {
                             item(key = "subtitles") {
                                 TvActionPill(
@@ -1062,7 +999,7 @@ fun TvPlayerScreen(
                                         label = "Episodes (${seriesEpisodes.size})",
                                         icon = Icons.AutoMirrored.Filled.FormatListBulleted,
                                         modifier = Modifier.testTag("tv_player_episodes_button"),
-                                        onClick = { showEpisodeStrip = !showEpisodeStrip }
+                                        onClick = { activeDrawer = TvDrawerKind.EPISODES }
                                     )
                                 }
                             }
@@ -1086,7 +1023,7 @@ fun TvPlayerScreen(
                         }
                         item(key = "aspect") {
                             TvActionPill(
-                                label = uiState.aspectRatioMode.name.replace('_', ':'),
+                                label = formatTvAspectRatioLabel(uiState.aspectRatioMode),
                                 icon = Icons.Default.AspectRatio,
                                 modifier = Modifier.testTag("player_aspect_ratio_button"),
                                 onClick = { viewModel.toggleAspectRatio() }
@@ -1131,7 +1068,7 @@ fun TvPlayerScreen(
                             Text(
                                 text = "▼ Press Down for Episode Strip",
                                 color = PaleGold.copy(alpha = 0.85f),
-                                fontSize = 13.sp,
+                                fontSize = TV_MIN_BODY_SP.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         } else {
@@ -1151,7 +1088,7 @@ fun TvPlayerScreen(
                                     "◀▶ Seek ±10s (Hold 30s/60s)   ▼ Episodes   Back Hide"
                                 },
                                 color = Color.White.copy(alpha = 0.78f),
-                                fontSize = 13.sp,
+                                fontSize = TV_MIN_BODY_SP.sp,
                                 fontWeight = FontWeight.Medium,
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                             )
@@ -1204,39 +1141,10 @@ fun TvPlayerScreen(
         // 16. TV Right-Side Drawers (strictly 10-foot drawers on TV)
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.AUDIO,
-            title = "Audio & Volume",
-            subtitle = "Track selection & volume boost",
+            title = "Audio",
+            subtitle = "Track selection",
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
-            Text(
-                text = "Volume Boost: ${uiState.volumePercent}%",
-                color = PaleGold,
-                fontSize = TV_MIN_BODY_SP.sp,
-                fontWeight = FontWeight.Bold
-            )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(75, 100, 150, 200).forEach { pct ->
-                    val selected = uiState.volumePercent == pct
-                    Surface(
-                        color = if (selected) AmberGold else Color(0xFF152234),
-                        shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.tvFocusablePill(
-                            accentColor = AmberGold,
-                            shape = RoundedCornerShape(10.dp),
-                            onClick = { viewModel.setVolumePercent(pct, showHudBadge = false) }
-                        )
-                    ) {
-                        Text(
-                            text = "$pct%",
-                            color = if (selected) Color.Black else Champagne,
-                            fontSize = TV_MIN_BODY_SP.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                        )
-                    }
-                }
-            }
-            HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
             Text(
                 text = "Audio Tracks",
                 color = Champagne,
@@ -1263,30 +1171,49 @@ fun TvPlayerScreen(
             }
         }
 
-        if (activeDrawer == TvDrawerKind.SUBTITLES && !uiState.isLive) {
-            WyzieSubtitleStudioSheet(
-                uiState = uiState,
-                onDismiss = { activeDrawer = TvDrawerKind.NONE },
-                onSearchCustom = { q, s, e -> viewModel.searchOnlineSubtitles(q, s, e) },
-                onSelectLanguage = { code -> viewModel.selectOnlineSubtitleLanguage(code) },
-                onSelectWyzieOption = { opt ->
-                    viewModel.applyOnlineSubtitleOption(opt)
-                    activeDrawer = TvDrawerKind.NONE
-                },
-                onSelectEmbeddedTrack = { track ->
-                    viewModel.selectSubtitleTrack(track)
-                    activeDrawer = TvDrawerKind.NONE
-                },
-                onTurnSubtitlesOff = {
-                    viewModel.selectSubtitleTrack(null)
-                    activeDrawer = TvDrawerKind.NONE
-                },
-                onAdjustSyncOffset = { delta -> viewModel.adjustSubtitleSyncOffset(delta) },
-                onResetSyncOffset = { viewModel.resetSubtitleSyncOffset() },
-                onSelectScaleFactor = { scale -> viewModel.setSubtitleScaleFactor(scale) },
-                activeEdition = SetPlayEdition.TV
-            )
-        }
+        TvSubtitleDrawer(
+            visible = activeDrawer == TvDrawerKind.SUBTITLES && !uiState.isLive,
+            uiState = uiState,
+            onDismiss = { activeDrawer = TvDrawerKind.NONE },
+            onTurnSubtitlesOff = {
+                viewModel.selectSubtitleTrack(null)
+                viewModel.clearOnlineSubtitles()
+                activeDrawer = TvDrawerKind.NONE
+            },
+            onSelectEmbeddedTrack = { track ->
+                viewModel.selectSubtitleTrack(track)
+                activeDrawer = TvDrawerKind.NONE
+            },
+            onSelectWyzieOption = { opt ->
+                viewModel.applyOnlineSubtitleOption(opt)
+                activeDrawer = TvDrawerKind.NONE
+            },
+            onSelectLanguage = { code ->
+                viewModel.selectOnlineSubtitleLanguage(code)
+            },
+            onSearchOnline = {
+                val query = uiState.resolvedMediaQuery?.cleanTitle ?: uiState.currentStream?.name.orEmpty()
+                viewModel.searchOnlineSubtitles(
+                    query,
+                    uiState.resolvedMediaQuery?.season,
+                    uiState.resolvedMediaQuery?.episode
+                )
+            },
+            onAdjustSyncOffset = { delta -> viewModel.adjustSubtitleSyncOffset(delta) },
+            onResetSyncOffset = { viewModel.resetSubtitleSyncOffset() },
+            onSelectScaleFactor = { scale -> viewModel.setSubtitleScaleFactor(scale) }
+        )
+
+        TvEpisodeDrawer(
+            visible = activeDrawer == TvDrawerKind.EPISODES && isSeries,
+            episodes = seriesEpisodes,
+            currentStream = uiState.currentStream,
+            onSelectEpisode = { episode ->
+                activeDrawer = TvDrawerKind.NONE
+                viewModel.playStream(episode, playlist)
+            },
+            onDismiss = { activeDrawer = TvDrawerKind.NONE }
+        )
 
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.FEEDS,
@@ -1349,7 +1276,7 @@ fun TvPlayerScreen(
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.INFO,
             title = "Stream Info & Settings",
-            subtitle = StreamMetadataParser.cleanDisplayTitle(uiState.currentStream?.name.orEmpty()),
+            subtitle = cleanChannelDisplayName(uiState.currentStream?.name.orEmpty()),
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
             val stream = uiState.currentStream
@@ -1377,13 +1304,13 @@ fun TvPlayerScreen(
             }
             HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
             TvDrawerOptionRow(
-                label = "Audio & Volume Boost",
+                label = "Audio",
                 selected = false,
                 onClick = { activeDrawer = TvDrawerKind.AUDIO }
             )
             if (!uiState.isLive) {
                 TvDrawerOptionRow(
-                    label = "Subtitles Studio",
+                    label = "Subtitles",
                     selected = false,
                     onClick = {
                         activeDrawer = TvDrawerKind.SUBTITLES
@@ -1392,7 +1319,7 @@ fun TvPlayerScreen(
                 )
             }
             TvDrawerOptionRow(
-                label = "Aspect Ratio: ${uiState.aspectRatioMode.name}",
+                label = "Aspect Ratio: ${formatTvAspectRatioLabel(uiState.aspectRatioMode)}",
                 selected = false,
                 onClick = { viewModel.toggleAspectRatio() }
             )
@@ -1410,7 +1337,7 @@ private fun TvPlayerInfoHeader(
     modifier: Modifier = Modifier
 ) {
     val stream = uiState.currentStream
-    val displayTitle = StreamMetadataParser.cleanDisplayTitle(stream?.name.orEmpty())
+    val displayTitle = cleanChannelDisplayName(stream?.name.orEmpty())
         .ifBlank { stream?.name.orEmpty() }
     val channelIndex = remember(stream?.streamId, uiState.siblingChannels) {
         if (stream == null) -1 else uiState.siblingChannels.indexOfFirst { it.streamId == stream.streamId }
@@ -1735,7 +1662,11 @@ private fun TvInPlayerEpisodeStrip(
                                 fontWeight = FontWeight.ExtraBold
                             )
                             Text(
-                                text = ep.name,
+                                text = cleanEpisodeDisplayTitle(
+                                    rawName = ep.name,
+                                    seasonNumber = parsed.seasonNumber.coerceAtLeast(1),
+                                    episodeNumber = if (parsed.episodeNumber in 1..9999) parsed.episodeNumber else (idx + 1)
+                                ),
                                 color = Champagne,
                                 fontSize = TV_MIN_BODY_SP.sp,
                                 fontWeight = FontWeight.SemiBold,

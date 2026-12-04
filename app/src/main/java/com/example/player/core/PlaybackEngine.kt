@@ -20,9 +20,8 @@ import com.example.util.SetPlayEdition
  * Process-scoped in-process [ExoPlayer] holder (ADR-014, D2).
  *
  * Provides synchronous [getOrCreatePlayer] access for `PlayerViewModel`, `PlayerView`,
- * `LoudnessEnhancer(player.audioSessionId)`, Sync v2 `TvPlaybackSwitchCoordinator`, and
- * Robolectric tests while allowing [PlaybackService] to wrap the exact same player instance
- * in a Media3 `MediaSession`.
+ * Sync v2 `TvPlaybackSwitchCoordinator`, and Robolectric tests while allowing
+ * [PlaybackService] to wrap the exact same player instance in a Media3 `MediaSession`.
  */
 @OptIn(UnstableApi::class)
 object PlaybackEngine {

@@ -35,14 +35,20 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.BrightnessMedium
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LiveTv
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tv
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -69,6 +75,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -259,7 +266,6 @@ fun PhoneEdgeLevelBarHud(
     icon: ImageVector,
     label: String,
     progressFraction: Float,
-    isBoosted: Boolean = false,
     isLeftEdge: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -274,7 +280,7 @@ fun PhoneEdgeLevelBarHud(
             shape = RoundedCornerShape(22.dp),
             border = BorderStroke(
                 width = 1.dp,
-                color = if (isBoosted) AmberGold else Color.White.copy(alpha = 0.22f)
+                color = Color.White.copy(alpha = 0.22f)
             ),
             shadowElevation = 10.dp
         ) {
@@ -286,7 +292,7 @@ fun PhoneEdgeLevelBarHud(
                 Icon(
                     imageVector = icon,
                     contentDescription = if (isLeftEdge) "Brightness" else "Volume",
-                    tint = if (isBoosted) AmberGold else Color.White,
+                    tint = Color.White,
                     modifier = Modifier.size(20.dp)
                 )
 
@@ -304,13 +310,13 @@ fun PhoneEdgeLevelBarHud(
                             .fillMaxWidth()
                             .fillMaxHeight(progressFraction.coerceIn(0f, 1f))
                             .clip(RoundedCornerShape(4.dp))
-                            .background(if (isBoosted) AmberGold else Champagne)
+                            .background(Champagne)
                     )
                 }
 
                 Text(
                     text = label,
-                    color = if (isBoosted) AmberGold else Color.White,
+                    color = Color.White,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
@@ -439,481 +445,250 @@ fun PhoneTouchLockOverlay(
 }
 
 /**
- * Phone Live TV 60%-height Bottom Sheet (expandable to full height):
- * - Horizontal category chips with a Search toggle pill at the start.
- * - Currently playing channel pinned at top with "Now playing" highlight.
- * - Strictly Phone-only (`SetPlayEdition.PHONE`).
+ * Top vertical gradient scrim (`Color.Black.copy(alpha = 0.65f) -> Color.Transparent`)
+ * rendered behind the Phone player top bar so HUD controls remain readable over bright video frames.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PhoneLiveChannelBrowserBottomSheet(
-    visible: Boolean,
-    browserState: TvBrowserState,
-    siblingFallbackChannels: List<StreamEntity>,
-    currentStream: StreamEntity?,
-    onSelectCategory: (String?) -> Unit,
-    onSearchQueryChanged: (String) -> Unit,
-    onSelectChannel: (StreamEntity) -> Unit,
-    onDismiss: () -> Unit
+fun PhonePlayerTopScrim(
+    modifier: Modifier = Modifier
 ) {
-    if (!visible) return
-
-    var isExpandedFull by remember { mutableStateOf(false) }
-    var isSearchOpen by remember { mutableStateOf(false) }
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-
-    val channelsToShow = remember(
-        browserState.channels,
-        siblingFallbackChannels,
-        currentStream?.streamId
-    ) {
-        val base = browserState.channels.ifEmpty { siblingFallbackChannels }
-        if (currentStream != null) {
-            val match = base.firstOrNull { it.streamId == currentStream.streamId }
-            if (match != null) {
-                listOf(match) + base.filterNot { it.streamId == currentStream.streamId }
-            } else {
-                listOf(currentStream) + base
-            }
-        } else {
-            base
-        }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = Color(0xF50C121D),
-        contentColor = Color.White,
-        modifier = Modifier.testTag("in_player_channel_zapper")
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(if (isExpandedFull) 0.94f else 0.60f)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Header row: Title + Expand/Collapse 60%/100% + Close
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.LiveTv,
-                        contentDescription = null,
-                        tint = AmberGold,
-                        modifier = Modifier.size(20.dp)
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(112.dp)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Black.copy(alpha = 0.65f),
+                        Color.Transparent
                     )
-                    Text(
-                        text = "Live Channels (${channelsToShow.size})",
-                        color = Champagne,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = { isExpandedFull = !isExpandedFull },
-                        modifier = Modifier.size(48.dp)
-                    ) {
-                        Icon(
-                            imageVector = if (isExpandedFull) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
-                            contentDescription = if (isExpandedFull) "Collapse sheet" else "Expand sheet to full height",
-                            tint = PaleGold
-                        )
-                    }
-                    IconButton(
-                        onClick = onDismiss,
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("player_live_channel_zapper_close_btn")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close channel browser",
-                            tint = Champagne
-                        )
-                    }
-                }
-            }
-
-            // Horizontal category chips with Search icon chip at start
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(vertical = 2.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                item(key = "search_toggle_chip") {
-                    FilterChip(
-                        selected = isSearchOpen,
-                        onClick = {
-                            isSearchOpen = !isSearchOpen
-                            if (!isSearchOpen) {
-                                onSearchQueryChanged("")
-                            }
-                        },
-                        label = { Text("Search") },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.Search,
-                                contentDescription = "Search channels",
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AmberGold,
-                            selectedLabelColor = Color.Black,
-                            selectedLeadingIconColor = Color.Black
-                        ),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    )
-                }
-
-                items(
-                    items = browserState.categories,
-                    key = { "${it.id}_${it.categoryId}" }
-                ) { cat ->
-                    val selected = cat.categoryId == browserState.selectedCategoryId && browserState.searchQuery.isBlank()
-                    val isNowPlayingCat = currentStream?.categoryId == cat.categoryId
-                    FilterChip(
-                        selected = selected,
-                        onClick = {
-                            isSearchOpen = false
-                            onSearchQueryChanged("")
-                            onSelectCategory(cat.categoryId)
-                        },
-                        label = {
-                            Text(
-                                text = if (isNowPlayingCat) "● ${cat.categoryName}" else cat.categoryName,
-                                maxLines = 1
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            selectedContainerColor = AmberGold,
-                            selectedLabelColor = Color.Black
-                        ),
-                        modifier = Modifier.heightIn(min = 48.dp)
-                    )
-                }
-            }
-
-            if (isSearchOpen) {
-                OutlinedTextField(
-                    value = browserState.searchQuery,
-                    onValueChange = onSearchQueryChanged,
-                    placeholder = { Text("Search live channels…") },
-                    singleLine = true,
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = AmberGold,
-                        cursorColor = AmberGold,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
-                    modifier = Modifier.fillMaxWidth()
                 )
-            }
-
-            if (browserState.isLoadingChannels && channelsToShow.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = AmberGold, strokeWidth = 2.5.dp)
-                }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(bottom = 24.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f)
-                ) {
-                    items(
-                        items = channelsToShow,
-                        key = { "${it.id}_${it.streamId}" }
-                    ) { ch ->
-                        val isCurrent = ch.streamId == currentStream?.streamId
-                        val cleanName = StreamMetadataParser.cleanDisplayTitle(ch.name).ifBlank { ch.name }
-                        val qualityBadge = StreamMetadataParser.extractCompactQualityBadge(ch.name)
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 54.dp)
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(
-                                    if (isCurrent) AmberGold.copy(alpha = 0.20f) else Color(0xFF141E2E)
-                                )
-                                .border(
-                                    width = if (isCurrent) 1.5.dp else 1.dp,
-                                    color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.08f),
-                                    shape = RoundedCornerShape(12.dp)
-                                )
-                                .clickable {
-                                    onSelectChannel(ch)
-                                }
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                                .testTag("zapper_channel_item_${ch.streamId}"),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(36.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.Black.copy(alpha = 0.35f)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (ch.streamIcon.isNotBlank()) {
-                                    AsyncImage(
-                                        model = ch.streamIcon,
-                                        contentDescription = cleanName,
-                                        contentScale = ContentScale.Fit,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(3.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.Tv,
-                                        contentDescription = null,
-                                        tint = PaleGold,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = cleanName,
-                                    color = if (isCurrent) AmberGold else Champagne,
-                                    fontSize = 14.sp,
-                                    fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Row(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    if (isCurrent) {
-                                        Text(
-                                            text = "● Now playing",
-                                            color = Color(0xFF4ADE80),
-                                            fontSize = 11.5.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                    if (!qualityBadge.isNullOrBlank()) {
-                                        Text(
-                                            text = qualityBadge,
-                                            color = PaleGold,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-                                }
-                            }
-
-                            if (isCurrent) {
-                                Icon(
-                                    imageVector = Icons.Default.PlayArrow,
-                                    contentDescription = "Now playing",
-                                    tint = AmberGold,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+            )
+            .testTag("phone_player_top_scrim")
+    )
 }
 
 /**
- * Phone Series Episode Selector Bottom Sheet:
- * - Season selector chips + episode list with the currently playing episode highlighted.
+ * Bottom vertical gradient scrim (`Color.Transparent -> Color.Black.copy(alpha = 0.75f)`)
+ * rendered behind the Phone player bottom bar so HUD controls remain readable over bright video frames.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun PhoneSeriesEpisodesBottomSheet(
-    visible: Boolean,
-    episodes: List<StreamEntity>,
-    currentStream: StreamEntity?,
-    onSelectEpisode: (StreamEntity) -> Unit,
-    onDismiss: () -> Unit
+fun PhonePlayerBottomScrim(
+    modifier: Modifier = Modifier
 ) {
-    if (!visible) return
-
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    val parsedEpisodes = remember(episodes) {
-        episodes.map { ep -> ep to EpisodeResolver.parseEpisode(ep) }
-    }
-    val seasons = remember(parsedEpisodes) {
-        parsedEpisodes
-            .map { it.second.seasonNumber.coerceAtLeast(1) }
-            .distinct()
-            .sorted()
-    }
-    val currentSeason = remember(currentStream?.streamId, parsedEpisodes) {
-        parsedEpisodes.firstOrNull { it.first.streamId == currentStream?.streamId }
-            ?.second?.seasonNumber?.coerceAtLeast(1)
-            ?: seasons.firstOrNull()
-            ?: 1
-    }
-    var selectedSeason by remember(currentSeason) { mutableIntStateOf(currentSeason) }
-
-    val filteredEpisodes = remember(parsedEpisodes, selectedSeason) {
-        parsedEpisodes.filter { it.second.seasonNumber.coerceAtLeast(1) == selectedSeason }
-    }
-
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = Color(0xF50C121D),
-        contentColor = Color.White,
-        modifier = Modifier.testTag("phone_series_episodes_sheet")
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.68f)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Episodes (${episodes.size})",
-                    color = Champagne,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier.size(48.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Close episodes sheet",
-                        tint = Champagne
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(148.dp)
+            .background(
+                Brush.verticalGradient(
+                    colors = listOf(
+                        Color.Transparent,
+                        Color.Black.copy(alpha = 0.75f)
                     )
-                }
-            }
+                )
+            )
+            .testTag("phone_player_bottom_scrim")
+    )
+}
 
-            if (seasons.size > 1) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(seasons, key = { it }) { seasonNum ->
-                        FilterChip(
-                            selected = seasonNum == selectedSeason,
-                            onClick = { selectedSeason = seasonNum },
-                            label = { Text("Season $seasonNum") },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AmberGold,
-                                selectedLabelColor = Color.Black
-                            ),
-                            modifier = Modifier.heightIn(min = 48.dp)
+/**
+ * Compact max-4-chip + trailing More/Settings bottom action bar for the Phone player (PH-13 Phase 2 / T-049):
+ * - No horizontal scrolling overflow and zero right-edge clipping in portrait.
+ * - Minimum 48dp touch target height on every chip/button.
+ * - Restrained gold semantics: resting chips use neutral dark glass (`Color.White.copy(alpha = 0.12f)`)
+ *   with white icon/text; [AmberGold] is used ONLY when a feature is genuinely engaged
+ *   (e.g., Subtitles ON, Playback Speed != 1.0x, active Sleep timer dot on More button).
+ * - Preserves all required primary chip `testTag`s.
+ */
+@Composable
+fun PhonePlayerBottomActionBar(
+    chips: List<PhoneBottomChip>,
+    isSubtitlesActive: Boolean,
+    subtitlesBadgeCode: String?,
+    playbackSpeed: Float,
+    isSleepTimerActive: Boolean,
+    episodeCount: Int,
+    alternateFeedCount: Int,
+    onOpenSubtitles: () -> Unit,
+    onOpenAudio: () -> Unit,
+    onOpenQuality: () -> Unit,
+    onOpenCatchup: () -> Unit,
+    onOpenEpisodes: () -> Unit,
+    onOpenSpeedOrSettings: () -> Unit,
+    onEngageTouchLock: () -> Unit,
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("phone_player_bottom_action_bar"),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            modifier = Modifier.weight(1f, fill = false),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            chips.take(4).forEach { chip ->
+                when (chip) {
+                    PhoneBottomChip.QUALITY -> {
+                        val count = alternateFeedCount.coerceAtLeast(1)
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.Bolt,
+                            label = "Quality ($count)",
+                            isActive = false, // Never highlight resting Quality button in gold
+                            onClick = onOpenQuality,
+                            modifier = Modifier.testTag("player_feed_switcher_button")
+                        )
+                    }
+                    PhoneBottomChip.CATCHUP -> {
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.History,
+                            label = "Catchup",
+                            isActive = false,
+                            onClick = onOpenCatchup,
+                            modifier = Modifier.testTag("player_catchup_button")
+                        )
+                    }
+                    PhoneBottomChip.EPISODES -> {
+                        val label = if (episodeCount > 0) "Episodes ($episodeCount)" else "Episodes"
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.Tv,
+                            label = label,
+                            isActive = false,
+                            onClick = onOpenEpisodes,
+                            modifier = Modifier.testTag("phone_player_episodes_button")
+                        )
+                    }
+                    PhoneBottomChip.SUBTITLES -> {
+                        val subLabel = when {
+                            !subtitlesBadgeCode.isNullOrBlank() -> "CC (${subtitlesBadgeCode.uppercase()})"
+                            isSubtitlesActive -> "Subtitles"
+                            else -> "Subtitles"
+                        }
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.ClosedCaption,
+                            label = subLabel,
+                            isActive = isSubtitlesActive,
+                            onClick = onOpenSubtitles,
+                            modifier = Modifier.testTag("player_subtitle_tracks")
+                        )
+                    }
+                    PhoneBottomChip.AUDIO -> {
+                        PhoneBottomActionChip(
+                            icon = Icons.AutoMirrored.Filled.VolumeUp,
+                            label = "Audio",
+                            isActive = false,
+                            onClick = onOpenAudio,
+                            modifier = Modifier.testTag("player_audio_tracks")
+                        )
+                    }
+                    PhoneBottomChip.SPEED -> {
+                        val speedActive = playbackSpeed != 1.0f
+                        val speedLabel = if (playbackSpeed == 1.0f) "1x" else "${playbackSpeed}x"
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.Speed,
+                            label = speedLabel,
+                            isActive = speedActive,
+                            onClick = onOpenSpeedOrSettings,
+                            modifier = Modifier.testTag("player_speed_button")
+                        )
+                    }
+                    PhoneBottomChip.LOCK -> {
+                        PhoneBottomActionChip(
+                            icon = Icons.Default.LockOpen,
+                            label = "Lock",
+                            isActive = false,
+                            onClick = onEngageTouchLock,
+                            modifier = Modifier.testTag("player_touch_lock_button")
                         )
                     }
                 }
             }
+        }
 
-            LazyColumn(
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(bottom = 24.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-            ) {
-                items(
-                    items = filteredEpisodes,
-                    key = { "${it.first.id}_${it.first.streamId}" }
-                ) { (ep, parsed) ->
-                    val isCurrent = ep.streamId == currentStream?.streamId
-                    Row(
+        Spacer(modifier = Modifier.width(6.dp))
+
+        // Trailing More / Settings icon button (minimum 48dp touch target, gold dot when Sleep timer active)
+        Surface(
+            color = Color.White.copy(alpha = 0.12f),
+            shape = RoundedCornerShape(50),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isSleepTimerActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f)
+            ),
+            modifier = Modifier
+                .size(48.dp)
+                .clip(RoundedCornerShape(50))
+                .clickable(onClick = onOpenSettings)
+                .testTag("player_settings_button")
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Default.MoreHoriz,
+                    contentDescription = "Player settings",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+                if (isSleepTimerActive) {
+                    Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 56.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(
-                                if (isCurrent) AmberGold.copy(alpha = 0.20f) else Color(0xFF141E2E)
-                            )
-                            .border(
-                                width = if (isCurrent) 1.5.dp else 1.dp,
-                                color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.08f),
-                                shape = RoundedCornerShape(12.dp)
-                            )
-                            .clickable {
-                                onSelectEpisode(ep)
-                            }
-                            .padding(horizontal = 14.dp, vertical = 10.dp)
-                            .testTag("phone_episode_item_${ep.streamId}"),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Surface(
-                            color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.10f),
-                            shape = RoundedCornerShape(8.dp)
-                        ) {
-                            Text(
-                                text = if (parsed.seasonNumber > 0 && parsed.episodeNumber > 0) {
-                                    "S${parsed.seasonNumber.toString().padStart(2, '0')}E${parsed.episodeNumber.toString().padStart(2, '0')}"
-                                } else {
-                                    "EP"
-                                },
-                                color = if (isCurrent) Color.Black else AmberGold,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp)
-                            )
-                        }
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = ep.name,
-                                color = if (isCurrent) AmberGold else Champagne,
-                                fontSize = 14.sp,
-                                fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (isCurrent) {
-                                Text(
-                                    text = "● Now playing",
-                                    color = Color(0xFF4ADE80),
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-
-                        if (isCurrent) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "Now playing",
-                                tint = AmberGold,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                    }
+                            .align(Alignment.TopEnd)
+                            .padding(top = 10.dp, end = 10.dp)
+                            .size(6.dp)
+                            .background(AmberGold, CircleShape)
+                    )
                 }
             }
         }
     }
 }
+
+@Composable
+private fun PhoneBottomActionChip(
+    icon: ImageVector,
+    label: String,
+    isActive: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val contentTint = if (isActive) AmberGold else Color.White
+    Surface(
+        color = if (isActive) AmberGold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.12f),
+        shape = RoundedCornerShape(50),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f)
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .clip(RoundedCornerShape(50))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 10.dp)
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = contentTint,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = label,
+                color = contentTint,
+                fontSize = 12.sp,
+                fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
