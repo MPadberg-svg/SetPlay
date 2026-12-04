@@ -1,13 +1,21 @@
 package com.example
 
+import com.example.data.sync.PairingQrPayloadV2
+import com.example.data.sync.SyncCryptoEngine
+import com.example.data.sync.SyncPairingController
 import com.example.ui.sync.parseAnyPairingUri
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 import java.io.File
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
 class TvSyncSheetUxAndReleaseTest {
 
     private fun resolveProjectFile(relPath: String): File {
@@ -97,7 +105,19 @@ class TvSyncSheetUxAndReleaseTest {
 
     @Test
     fun `parseAnyPairingUri parses both Sync v2 and legacy pairing URIs`() {
-        val v2Parsed = parseAnyPairingUri("setplay://pair?v=2&ip=192.168.1.50&port=8765&code=ABC-234&fp=9F2A")
+        val keyPair = SyncCryptoEngine.generateEcdhKeyPair()
+        val pubB64 = SyncCryptoEngine.encodePublicKeyBase64(keyPair.public)
+        val fp = SyncCryptoEngine.computeKeyFingerprint(pubB64)
+        val payload = PairingQrPayloadV2(
+            ip = "192.168.1.50",
+            port = 8765,
+            code = "ABC-234",
+            publicKeyBase64 = pubB64,
+            fingerprint = fp,
+            tvName = "Living Room Google TV"
+        )
+        val v2Uri = SyncPairingController.buildPairingUriV2(payload)
+        val v2Parsed = parseAnyPairingUri(v2Uri)
         assertNotNull("Expected Sync v2 pairing URI to parse", v2Parsed)
         assertEquals("192.168.1.50", v2Parsed?.ip)
         assertEquals(8765, v2Parsed?.port)
