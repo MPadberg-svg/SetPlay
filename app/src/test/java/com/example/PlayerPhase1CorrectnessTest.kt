@@ -10,7 +10,6 @@ import com.example.ui.player.AspectRatioMode
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.player.tv.formatTvAspectRatioLabel
 import java.io.File
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,6 +17,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.shadows.ShadowLooper
 
 /**
  * PH-13 Phase 1 (T-048) Correctness, Removals & Copy Cleanup Verification Tests:
@@ -42,61 +42,84 @@ class PlayerPhase1CorrectnessTest {
     }
 
     @Test
-    fun loadTvDualRailBrowser_loadsUppercaseLiveCategoriesFromRoom() = runBlocking {
+    fun loadTvDualRailBrowser_loadsUppercaseLiveCategoriesFromRoom() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val db = StreamVaultDatabase.getInstance(app)
-        val playlistId = 4801L
-        val playerViewModel = PlayerViewModel(app)
+        val playlistId = 99123L
+        val viewModel = PlayerViewModel(app)
+
+        val sportsCat = CategoryEntity(
+            playlistId = playlistId,
+            categoryId = "cat_sports_live",
+            categoryName = "UK | Sports HD",
+            type = "LIVE"
+        )
+        val newsCat = CategoryEntity(
+            playlistId = playlistId,
+            categoryId = "cat_news_live",
+            categoryName = "UK | News",
+            type = "LIVE"
+        )
+        val currentStream = StreamEntity(
+            playlistId = playlistId,
+            streamId = 9001L,
+            name = "Sky Sports Main Event FHD",
+            streamType = "live",
+            categoryId = "cat_sports_live"
+        )
+
         try {
-            db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
-            db.streamDao().deleteStreamsByType(playlistId, "live")
-
-            val sportsCat = CategoryEntity(
-                playlistId = playlistId,
-                categoryId = "cat_sports_live",
-                categoryName = "UK | Sports HD",
-                type = "LIVE"
-            )
-            val newsCat = CategoryEntity(
-                playlistId = playlistId,
-                categoryId = "cat_news_live",
-                categoryName = "UK | News",
-                type = "LIVE"
-            )
-            db.categoryDao().insertCategories(listOf(sportsCat, newsCat))
-
-            val ch1 = StreamEntity(
-                playlistId = playlistId,
-                streamId = 9001L,
-                name = "Sky Sports Main Event FHD",
-                streamType = "live",
-                categoryId = "cat_sports_live"
-            )
-            db.streamDao().insertStreamsBatch(listOf(ch1))
-
-            playerViewModel.loadTvDualRailBrowser(
-                playlistId = playlistId,
-                currentStream = ch1
-            )
-
-            // Wait briefly for IO coroutine to populate tvBrowserState
-            var attempts = 0
-            while (playerViewModel.tvBrowserState.value.categories.isEmpty() && attempts < 40) {
-                delay(25L)
-                attempts++
+            runBlocking {
+                db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
+                db.streamDao().deleteStreamsByType(playlistId, "live")
+                db.categoryDao().insertCategories(listOf(sportsCat, newsCat))
+                db.streamDao().insertStreamsBatch(listOf(currentStream))
             }
 
-            val browserState = playerViewModel.tvBrowserState.value
+            viewModel.loadTvDualRailBrowser(
+                playlistId = playlistId,
+                currentStream = currentStream
+            )
+
+            val deadlineMs = System.currentTimeMillis() + 5_000L
+            while (
+                (viewModel.tvBrowserState.value.isLoadingChannels ||
+                    viewModel.tvBrowserState.value.categories.isEmpty()) &&
+                System.currentTimeMillis() < deadlineMs
+            ) {
+                ShadowLooper.idleMainLooper()
+                Thread.sleep(25L)
+            }
+            ShadowLooper.idleMainLooper()
+
+            val browserState = viewModel.tvBrowserState.value
+            val diag = "categories.size=${browserState.categories.size}, " +
+                "selectedCategoryId=${browserState.selectedCategoryId}, " +
+                "channels.size=${browserState.channels.size}, " +
+                "isLoadingChannels=${browserState.isLoadingChannels}"
+
+            assertTrue("Expected non-empty categories ($diag)", browserState.categories.isNotEmpty())
             assertEquals(
+                "Unexpected category IDs ($diag)",
                 listOf("cat_sports_live", "cat_news_live"),
                 browserState.categories.map { it.categoryId }
             )
-            assertEquals("cat_sports_live", browserState.selectedCategoryId)
-            assertEquals(listOf(9001L), browserState.channels.map { it.streamId })
+            assertEquals(
+                "Unexpected selectedCategoryId ($diag)",
+                "cat_sports_live",
+                browserState.selectedCategoryId
+            )
+            assertEquals(
+                "Unexpected channels ($diag)",
+                listOf(9001L),
+                browserState.channels.map { it.streamId }
+            )
         } finally {
-            playerViewModel.stopAndClosePlayer()
-            db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
-            db.streamDao().deleteStreamsByType(playlistId, "live")
+            viewModel.stopAndClosePlayer()
+            runBlocking {
+                db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
+                db.streamDao().deleteStreamsByType(playlistId, "live")
+            }
         }
     }
 
