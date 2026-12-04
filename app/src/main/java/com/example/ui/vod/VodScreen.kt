@@ -647,7 +647,7 @@ fun VodScreen(
                                         start = 12.dp,
                                         end = 12.dp,
                                         top = 6.dp,
-                                        bottom = 104.dp
+                                        bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp
                                     ),
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                     verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -780,7 +780,7 @@ fun VodScreen(
                                     start = 12.dp,
                                     end = 12.dp,
                                     top = 8.dp,
-                                    bottom = 104.dp
+                                    bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp
                                 ),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -1245,7 +1245,7 @@ internal fun TvVodCinemaScreen(
                     .weight(if (stageItem != null) 0.62f else 1f)
                     .focusRestorer()
                     .testTag("tv_discovery_shelves_list"),
-                contentPadding = PaddingValues(top = 4.dp, bottom = 28.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 if (continueWatchingItems.isNotEmpty()) {
@@ -3042,7 +3042,7 @@ fun SeriesDetailHierarchyScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("episode_vertical_list"),
-                contentPadding = PaddingValues(top = 6.dp, bottom = 104.dp),
+                contentPadding = PaddingValues(top = 6.dp, bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 items(episodes, key = { "${it.seasonNumber}_${it.episodeNumber}_${it.episodeId}" }) { episode ->

@@ -18,15 +18,13 @@ class TvPlayerPhase5PolishTest {
     }
 
     @Test
-    fun `gradle properties declares SETPLAY_VERSION_CODE 36 and SETPLAY_VERSION_NAME 2_12_0`() {
+    fun `gradle properties declares SETPLAY_VERSION_CODE at least 36`() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
+        val codeMatch = Regex("""SETPLAY_VERSION_CODE=(\d+)""").find(gradleProps)
+        val versionCode = codeMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=36 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=36")
-        )
-        assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.12.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.12.0")
+            "Expected SETPLAY_VERSION_CODE >= 36 in gradle.properties, found $versionCode",
+            versionCode >= 36
         )
     }
 

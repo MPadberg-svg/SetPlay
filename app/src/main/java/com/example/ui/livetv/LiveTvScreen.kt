@@ -108,6 +108,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
+import com.example.ui.components.SetPlaySearchBar
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.vod.formatSyncStatsSubtitle
 import com.example.ui.theme.AmberGold
@@ -370,39 +371,12 @@ fun LiveTvScreen(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 // Twilight Indigo & Broadcast Scarlet Category Search Bar
-                OutlinedTextField(
-                    value = categorySearchQuery,
-                    onValueChange = { viewModel.onCategorySearchQueryChanged(it) },
-                    placeholder = {
-                        Text(
-                            text = "Search Live TV categories (e.g. Sports, News, Morocco, MENA, 4K)…",
-                            color = Champagne.copy(alpha = 0.65f),
-                            fontSize = 13.sp
-                        )
-                    },
-                    leadingIcon = {
-                        Icon(Icons.Default.Search, contentDescription = "Search Categories", tint = TvCrimsonRose)
-                    },
-                    trailingIcon = {
-                        if (categorySearchQuery.isNotEmpty()) {
-                            IconButton(onClick = { viewModel.onCategorySearchQueryChanged("") }) {
-                                Icon(Icons.Default.Clear, contentDescription = "Clear", tint = Champagne)
-                            }
-                        }
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = TvBroadcastScarlet,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.08f),
-                        focusedContainerColor = TvTwilightIndigo,
-                        unfocusedContainerColor = TvTwilightIndigo.copy(alpha = 0.85f),
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("category_search_input")
+                SetPlaySearchBar(
+                    query = categorySearchQuery,
+                    onQueryChange = { viewModel.onCategorySearchQueryChanged(it) },
+                    placeholder = "Search Live TV categories & channels...",
+                    accentColor = TvCrimsonRose,
+                    modifier = Modifier.testTag("category_search_input")
                 )
             }
 
@@ -466,7 +440,12 @@ fun LiveTvScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("live_categories_directory"),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 6.dp,
+                            bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -683,7 +662,12 @@ fun LiveTvScreen(
                         modifier = Modifier
                             .fillMaxSize()
                             .testTag("live_channels_list"),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
+                        contentPadding = PaddingValues(
+                            start = 16.dp,
+                            end = 16.dp,
+                            top = 10.dp,
+                            bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp
+                        ),
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
@@ -1914,7 +1898,7 @@ fun TvLiveThreePaneLayout(
                     LazyColumn(
                         state = channelListState,
                         verticalArrangement = Arrangement.spacedBy(8.dp),
-                        contentPadding = PaddingValues(bottom = 20.dp),
+                        contentPadding = PaddingValues(bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp),
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()

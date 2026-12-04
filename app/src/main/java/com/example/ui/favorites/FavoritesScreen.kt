@@ -345,6 +345,7 @@ fun FavoritesScreen(
         } else {
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
+                contentPadding = PaddingValues(bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp),
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(filteredList, key = { it.id }) { item ->

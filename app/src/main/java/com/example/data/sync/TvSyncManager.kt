@@ -1075,7 +1075,7 @@ class TvSyncManager(
         val cleanCode = SyncCryptoEngine.normalizeCrockfordCode(pairingCode)
         if (cleanIp.isEmpty() || cleanCode.isEmpty() || bootstrapPort !in 1..65535) {
             return@withContext Result.failure(
-                IllegalArgumentException("Please enter a valid TV IP address, port, and pairing code.")
+                IllegalArgumentException("Enter a valid TV IP address and 6-character pairing code.")
             )
         }
 

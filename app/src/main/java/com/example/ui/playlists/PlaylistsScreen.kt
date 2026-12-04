@@ -13,14 +13,19 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -70,6 +75,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
@@ -79,6 +86,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.repository.IptvRepository
+import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.CatchupGreen
 import com.example.ui.theme.CinemaDarkBackground
@@ -102,6 +110,11 @@ import com.example.util.SetPlayEdition
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+fun filterOtherSavedPlaylists(
+    playlists: List<PlaylistEntity>,
+    activePlaylistId: Long?
+): List<PlaylistEntity> = playlists.filterNot { it.id == activePlaylistId }
 
 @Composable
 fun PlaylistsScreen(
@@ -365,14 +378,23 @@ fun PlaylistsScreen(
                 }
             )
         } else {
+            val otherPlaylists = remember(playlists, activePlaylist?.id) {
+                filterOtherSavedPlaylists(playlists, activePlaylist?.id)
+            }
+
             LazyColumn(
-                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    end = 16.dp,
+                    top = 8.dp,
+                    bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 28.dp
+                ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
                 modifier = Modifier
                     .fillMaxSize()
                     .testTag("playlists_list")
             ) {
-                // 1. Active Account Hero Dashboard
+                // 1. Active Account Hero Dashboard (displayed once; never duplicated below)
                 activePlaylist?.let { active ->
                     item(key = "active_hero_${active.id}") {
                         ActiveAccountHeroDashboard(
@@ -386,49 +408,50 @@ fun PlaylistsScreen(
                             onEdit = {
                                 viewModel.clearConnectionTestState()
                                 editingPlaylist = active
-                            }
+                            },
+                            onDelete = { deletingPlaylist = active }
                         )
                     }
                 }
 
-                // 2. Saved Accounts Switcher Header
-                item(key = "saved_accounts_header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 6.dp, bottom = 2.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Saved Accounts (${playlists.size})",
-                            color = TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = "Tap an account to switch active server",
-                            color = TextMuted,
-                            fontSize = 11.sp
+                // 2. Other Saved Accounts Switcher Header & Cards (only when additional accounts exist)
+                if (otherPlaylists.isNotEmpty()) {
+                    item(key = "saved_accounts_header") {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp, bottom = 2.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Other Saved Accounts (${otherPlaylists.size})",
+                                color = TextPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = "Tap an account to switch active server",
+                                color = TextMuted,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+
+                    items(otherPlaylists, key = { it.id }) { playlist ->
+                        SavedAccountCard(
+                            playlist = playlist,
+                            isActive = false,
+                            isSyncing = false,
+                            onSwitchActive = { viewModel.switchPlaylist(playlist.id) },
+                            onSync = { viewModel.syncSpecificPlaylist(playlist.id) },
+                            onEdit = {
+                                viewModel.clearConnectionTestState()
+                                editingPlaylist = playlist
+                            },
+                            onDelete = { deletingPlaylist = playlist }
                         )
                     }
-                }
-
-                // 3. Saved Accounts Cards
-                items(playlists, key = { it.id }) { playlist ->
-                    val isActive = playlist.id == activePlaylist?.id
-                    SavedAccountCard(
-                        playlist = playlist,
-                        isActive = isActive,
-                        isSyncing = syncProgress.isSyncing && isActive,
-                        onSwitchActive = { viewModel.switchPlaylist(playlist.id) },
-                        onSync = { viewModel.syncSpecificPlaylist(playlist.id) },
-                        onEdit = {
-                            viewModel.clearConnectionTestState()
-                            editingPlaylist = playlist
-                        },
-                        onDelete = { deletingPlaylist = playlist }
-                    )
                 }
 
                 // 3.5 Preferred VOD Audio & Subtitle Language Selector (Phone + Android TV)
@@ -512,6 +535,7 @@ fun PlaylistsScreen(
             initialUrl = "",
             initialUser = "",
             initialPass = "",
+            isTvEdition = isTvEdition,
             connectionTestState = connectionTestState,
             onTestConnection = { url, user, pass ->
                 viewModel.testConnection(url, user, pass)
@@ -536,6 +560,7 @@ fun PlaylistsScreen(
             initialUrl = target.serverUrl,
             initialUser = target.username,
             initialPass = target.password,
+            isTvEdition = isTvEdition,
             connectionTestState = connectionTestState,
             onTestConnection = { url, user, pass ->
                 viewModel.testConnection(url, user, pass)
@@ -601,7 +626,8 @@ fun ActiveAccountHeroDashboard(
     connectionTestState: ConnectionTestState,
     onSync: () -> Unit,
     onTestServer: () -> Unit,
-    onEdit: () -> Unit
+    onEdit: () -> Unit,
+    onDelete: (() -> Unit)? = null
 ) {
     val isHttps = playlist.serverUrl.startsWith("https", ignoreCase = true)
     val formattedExp = remember(playlist.expDate) { formatExpirationDate(playlist.expDate) }
@@ -790,6 +816,16 @@ fun ActiveAccountHeroDashboard(
                     modifier = Modifier.testTag("edit_active_account_btn")
                 ) {
                     Icon(Icons.Default.Edit, contentDescription = "Edit Account", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                }
+
+                if (onDelete != null) {
+                    OutlinedButton(
+                        onClick = onDelete,
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.testTag("delete_playlist_${playlist.id}")
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete Account", tint = LiveRed, modifier = Modifier.size(16.dp))
+                    }
                 }
             }
         }
@@ -1061,7 +1097,12 @@ fun EmptyAccountOnboardingView(
     var showPassword by remember { mutableStateOf(false) }
 
     LazyColumn(
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(
+            start = 16.dp,
+            end = 16.dp,
+            top = 16.dp,
+            bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 28.dp
+        ),
         modifier = Modifier
             .fillMaxSize()
             .testTag("empty_accounts_onboarding")
@@ -1098,70 +1139,84 @@ fun EmptyAccountOnboardingView(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
-
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Account Name (Optional)") },
-                        placeholder = { Text("e.g. Living Room IPTV") },
-                        singleLine = true,
-                        colors = customFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("onboarding_name_input")
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = { Text("Server URL (http:// or https://)") },
-                        placeholder = { Text("http://provider-domain.com:8080") },
-                        singleLine = true,
-                        colors = customFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("onboarding_url_input")
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = { Text("Username") },
-                        leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, tint = TextSecondary) },
-                        singleLine = true,
-                        colors = customFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("onboarding_user_input")
-                    )
-
-                    Spacer(modifier = Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text("Password") },
-                        leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = TextSecondary) },
-                        trailingIcon = {
-                            IconButton(onClick = { showPassword = !showPassword }) {
-                                Icon(
-                                    imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = "Toggle password visibility",
-                                    tint = TextSecondary
+                    if (isTvEdition) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Surface(
+                            color = NeonCyan.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(0.8.dp, NeonCyan.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(Icons.Default.QrCode2, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "Tip: Pair your phone via TV QR Sync to skip remote typing",
+                                    color = NeonCyan,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
                                 )
                             }
-                        },
-                        visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                        singleLine = true,
-                        colors = customFieldColors(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("onboarding_pass_input")
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(16.dp))
+
+                    SetPlayOutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = "Account Name",
+                        placeholder = "e.g. Living Room IPTV",
+                        required = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.testTag("onboarding_name_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetPlayOutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = "Server URL",
+                        placeholder = "http://provider-domain.com:8080",
+                        helperText = "Example: http://server.example:8080",
+                        required = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.testTag("onboarding_url_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetPlayOutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = "Username",
+                        required = true,
+                        leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, tint = TextSecondary) },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.testTag("onboarding_user_input")
+                    )
+
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    SetPlayOutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "Password",
+                        required = true,
+                        isPassword = true,
+                        leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = TextSecondary) },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        modifier = Modifier.testTag("onboarding_pass_input")
                     )
 
                     ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
@@ -1308,6 +1363,7 @@ private fun AccountFormDialog(
     initialUrl: String,
     initialUser: String,
     initialPass: String,
+    isTvEdition: Boolean = false,
     connectionTestState: ConnectionTestState,
     onTestConnection: (String, String, String) -> Unit,
     onConfirm: (String, String, String, String) -> Unit,
@@ -1317,64 +1373,79 @@ private fun AccountFormDialog(
     var serverUrl by remember { mutableStateOf(initialUrl) }
     var username by remember { mutableStateOf(initialUser) }
     var password by remember { mutableStateOf(initialPass) }
-    var showPassword by remember { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(title, color = TextPrimary, fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = { Text("Account / Playlist Name") },
-                    placeholder = { Text("e.g. Main Xtream Account") },
-                    singleLine = true,
-                    colors = customFieldColors(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_account_name_input")
-                )
-                OutlinedTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = { Text("Server URL (http:// or https://)") },
-                    placeholder = { Text("http://example.com:8080") },
-                    singleLine = true,
-                    colors = customFieldColors(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_server_url_input")
-                )
-                OutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = { Text("Username") },
-                    singleLine = true,
-                    colors = customFieldColors(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_username_input")
-                )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text("Password") },
-                    trailingIcon = {
-                        IconButton(onClick = { showPassword = !showPassword }) {
-                            Icon(
-                                imageVector = if (showPassword) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = "Toggle password",
-                                tint = TextSecondary
+            Column(
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.imePadding()
+            ) {
+                if (isTvEdition) {
+                    Surface(
+                        color = NeonCyan.copy(alpha = 0.12f),
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(0.8.dp, NeonCyan.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        ) {
+                            Icon(Icons.Default.QrCode2, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(15.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Tip: Pair your phone via TV QR Sync to skip remote typing",
+                                color = NeonCyan,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold
                             )
                         }
-                    },
-                    visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
-                    singleLine = true,
-                    colors = customFieldColors(),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_password_input")
+                    }
+                }
+
+                SetPlayOutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = "Account Name",
+                    placeholder = "e.g. Main Xtream Account",
+                    required = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.testTag("dialog_account_name_input")
+                )
+                SetPlayOutlinedTextField(
+                    value = serverUrl,
+                    onValueChange = { serverUrl = it },
+                    label = "Server URL",
+                    placeholder = "http://example.com:8080",
+                    helperText = "Example: http://server.example:8080",
+                    required = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Uri,
+                        imeAction = ImeAction.Next
+                    ),
+                    modifier = Modifier.testTag("dialog_server_url_input")
+                )
+                SetPlayOutlinedTextField(
+                    value = username,
+                    onValueChange = { username = it },
+                    label = "Username",
+                    required = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                    modifier = Modifier.testTag("dialog_username_input")
+                )
+                SetPlayOutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it },
+                    label = "Password",
+                    required = true,
+                    isPassword = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done
+                    ),
+                    modifier = Modifier.testTag("dialog_password_input")
                 )
 
                 ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
@@ -1737,9 +1808,9 @@ internal fun PlaybackSettingsCard(
 ) {
     val profileOptions = remember {
         listOf(
-            Triple(BufferProfile.FAST_ZAP, "Low Latency", "Fast Zap (1.5s)"),
-            Triple(BufferProfile.BALANCED, "Balanced", "Balanced (5s)"),
-            Triple(BufferProfile.STABLE_4K, "High Stability", "Ultra Stable 4K (15s)")
+            BufferProfile.FAST_ZAP to "Fast Zap (1.5s)",
+            BufferProfile.BALANCED to "Balanced (5s)",
+            BufferProfile.STABLE_4K to "Stable 4K (15s)"
         )
     }
 
@@ -1826,7 +1897,7 @@ internal fun PlaybackSettingsCard(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                profileOptions.forEach { (profile, shortTitle, subtitle) ->
+                profileOptions.forEach { (profile, label) ->
                     val isSelected = selectedBufferProfile == profile
                     val chipModifier = if (isTvEdition) {
                         Modifier.tvFocusableControl(
@@ -1862,7 +1933,7 @@ internal fun PlaybackSettingsCard(
                                 )
                             }
                             Text(
-                                text = "$shortTitle • $subtitle",
+                                text = label,
                                 color = if (isSelected) NeonCyan else TextPrimary,
                                 fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp,
                                 fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium

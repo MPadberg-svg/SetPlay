@@ -117,6 +117,7 @@ import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
 import com.example.data.sync.VaultSyncPayload
+import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.ArenaFloodlightLime
@@ -720,7 +721,7 @@ fun TvSyncModalSheet(
         ModalBottomSheet(
             onDismissRequest = onDismiss,
             sheetState = sheetState,
-            containerColor = KickoffOceanBase,
+            containerColor = DarkGraphite,
             modifier = Modifier.testTag("tv_sync_modal_sheet")
         ) {
             TvSyncSheetContent(
@@ -847,16 +848,13 @@ fun TvSyncSheetContent(
                     modifier = Modifier
                         .size(40.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            Brush.linearGradient(
-                                listOf(KickoffTropicalTeal, KickoffCeruleanBlue)
-                            )
-                        )
+                        .background(MetalCharcoal)
+                        .border(1.dp, AmberGold.copy(alpha = 0.45f), RoundedCornerShape(12.dp))
                 ) {
                     Icon(
                         imageVector = Icons.Default.CastConnected,
                         contentDescription = null,
-                        tint = DarkGraphite,
+                        tint = AmberGold,
                         modifier = Modifier.size(22.dp)
                     )
                 }
@@ -1391,57 +1389,55 @@ fun TvSyncSheetContent(
                 }
             }
 
-            // Prominent Camera QR Scanner Button & Live Camera2 Viewfinder Card (v2 + legacy URIs)
-            Surface(
-                color = KickoffTropicalTeal.copy(alpha = 0.20f),
-                shape = RoundedCornerShape(14.dp),
-                border = BorderStroke(1.2.dp, if (showCameraScanner) AmberGold else KickoffTropicalTeal),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .clickable { onToggleCameraScanner() }
-                    .testTag("tv_sync_scan_qr_camera_btn")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+            // Prominent Camera QR Scanner Button & Live Camera2 Viewfinder Card
+            if (!showCameraScanner) {
+                Surface(
+                    color = MetalCharcoal,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.2.dp, AmberGold.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { onToggleCameraScanner() }
+                        .testTag("tv_sync_scan_qr_camera_btn")
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(AmberGold)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.QrCodeScanner,
-                                contentDescription = "Scan TV QR Code",
-                                tint = DarkGraphite,
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
-                        Column {
-                            Text(
-                                text = if (showCameraScanner) {
-                                    "Close Camera QR Scanner"
-                                } else {
-                                    "Scan TV QR Code with Camera"
-                                },
-                                color = PaleGold,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                            Text(
-                                text = "Supports encrypted Sync v2 (setplay://pair?v=2) and legacy QR codes",
-                                color = Champagne,
-                                fontSize = 11.sp
-                            )
+                            Box(
+                                contentAlignment = Alignment.Center,
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(AmberGold)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.QrCodeScanner,
+                                    contentDescription = "Scan TV QR Code",
+                                    tint = DarkGraphite,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                            Column {
+                                Text(
+                                    text = "Scan TV QR Code with Camera",
+                                    color = PaleGold,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.ExtraBold
+                                )
+                                Text(
+                                    text = "Point your camera at the QR code shown on SetPlay TV",
+                                    color = Champagne,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
                     }
                 }
@@ -1461,7 +1457,7 @@ fun TvSyncSheetContent(
             }
 
             // Auto-Discovered Wi-Fi TVs on LAN (NsdManager)
-            if (syncState.discoveredTvHosts.isNotEmpty()) {
+            if (!showCameraScanner && syncState.discoveredTvHosts.isNotEmpty()) {
                 Text(
                     text = "Auto-Discovered TVs on Your Wi-Fi",
                     color = PaleGold,
@@ -1471,14 +1467,14 @@ fun TvSyncSheetContent(
                 syncState.discoveredTvHosts.forEach { host: DiscoveredTvHost ->
                     val normalizedPin = SyncCryptoEngine.normalizeCrockfordCode(pinInput)
                     Surface(
-                        color = KickoffOceanElevated,
+                        color = MetalCharcoal,
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, KickoffTropicalTeal.copy(alpha = 0.55f)),
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.45f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(12.dp))
                             .tvFocusableControl(
-                                accentColor = KickoffTropicalTeal,
+                                accentColor = AmberGold,
                                 shape = RoundedCornerShape(12.dp),
                                 onClick = {
                                     onIpInputChange("${host.hostIp}:${host.port}")
@@ -1497,7 +1493,7 @@ fun TvSyncSheetContent(
                                 Icon(
                                     imageVector = Icons.Default.Wifi,
                                     contentDescription = null,
-                                    tint = KickoffTropicalTeal,
+                                    tint = AmberGold,
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
@@ -1517,7 +1513,7 @@ fun TvSyncSheetContent(
                             }
                             Text(
                                 text = if (normalizedPin.length == 6) "Tap to Pair Now" else "Tap to Select TV",
-                                color = KickoffTropicalTeal,
+                                color = AmberGold,
                                 fontSize = 11.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
@@ -1526,122 +1522,106 @@ fun TvSyncSheetContent(
                 }
             }
 
-            // Manual IP / v2 or Legacy QR URI + 6-Character Crockford Base32 Pairing Code (XXX-XXX)
-            Card(
-                colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(
-                    modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+            // Manual IP + 6-Character Pairing Code (XXX-XXX) — collapsed while Camera QR Scanner is open
+            if (!showCameraScanner) {
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        text = "Enter TV Wi-Fi IP & 6-Character Pairing Code (XXX-XXX)",
-                        color = PaleGold,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    OutlinedTextField(
-                        value = ipInput,
-                        onValueChange = { raw ->
-                            val parsedAny = parseAnyPairingUri(raw)
-                            if (parsedAny != null) {
-                                onIpInputChange("${parsedAny.ip}:${parsedAny.port}")
-                                onPinInputChange(SyncCryptoEngine.formatCrockfordCode(parsedAny.codeOrPin))
-                            } else {
-                                onIpInputChange(raw)
-                            }
-                        },
-                        label = { Text("TV Wi-Fi IP or QR URI (e.g. 192.168.1.50)", fontSize = 12.sp) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AmberGold,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                            focusedContainerColor = DarkGraphite,
-                            unfocusedContainerColor = DarkGraphite,
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("tv_sync_ip_input")
-                    )
-
-                    OutlinedTextField(
-                        value = pinInput,
-                        onValueChange = { raw ->
-                            val normalized = SyncCryptoEngine.normalizeCrockfordCode(raw)
-                                .filter { it in SyncCryptoEngine.CROCKFORD_ALPHABET }
-                                .take(6)
-                            val formatted = if (normalized.length > 3) {
-                                SyncCryptoEngine.formatCrockfordCode(normalized)
-                            } else {
-                                normalized
-                            }
-                            onPinInputChange(formatted)
-                        },
-                        label = { Text("6-Digit Pairing PIN / Code (XXX-XXX)", fontSize = 12.sp) },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AmberGold,
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.20f),
-                            focusedContainerColor = DarkGraphite,
-                            unfocusedContainerColor = DarkGraphite,
-                            focusedTextColor = AmberGold,
-                            unfocusedTextColor = AmberGold
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("tv_sync_pin_input")
-                    )
-
-                    if (!statusErrorMessage.isNullOrBlank()) {
-                        Text(
-                            text = statusErrorMessage,
-                            color = LiveRed,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
-
-                    Button(
-                        onClick = {
-                            val parsedAny = parseAnyPairingUri(ipInput)
-                            if (parsedAny != null) {
-                                onConnectToTv(parsedAny.ip, parsedAny.port, parsedAny.codeOrPin)
-                            } else {
-                                val rawHost = ipInput.trim()
-                                val hostPart = rawHost.substringBefore(":")
-                                val portPart = rawHost.substringAfter(":", "").toIntOrNull()
-                                    ?: savedTvHostSummary?.second
-                                    ?: TvSyncManager.DEFAULT_PORT
-                                val cleanCode = SyncCryptoEngine.normalizeCrockfordCode(pinInput)
-                                onConnectToTv(hostPart, portPart, cleanCode)
-                            }
-                        },
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = AmberGold,
-                            contentColor = DarkGraphite
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("tv_sync_connect_btn")
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.Smartphone,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
                         Text(
-                            text = "Pair Phone & Sync Vault to TV",
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 13.5.sp
+                            text = "Manual Pairing (IP & 6-Character Code)",
+                            color = PaleGold,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold
                         )
+
+                        SetPlayOutlinedTextField(
+                            value = ipInput,
+                            onValueChange = { raw ->
+                                val parsedAny = parseAnyPairingUri(raw)
+                                if (parsedAny != null) {
+                                    onIpInputChange("${parsedAny.ip}:${parsedAny.port}")
+                                    onPinInputChange(SyncCryptoEngine.formatCrockfordCode(parsedAny.codeOrPin))
+                                } else {
+                                    onIpInputChange(raw)
+                                }
+                            },
+                            label = "TV Wi-Fi IP Address",
+                            placeholder = "192.168.1.50",
+                            singleLine = true,
+                            modifier = Modifier.testTag("tv_sync_ip_input")
+                        )
+
+                        SetPlayOutlinedTextField(
+                            value = pinInput,
+                            onValueChange = { raw ->
+                                val normalized = SyncCryptoEngine.normalizeCrockfordCode(raw)
+                                    .filter { it in SyncCryptoEngine.CROCKFORD_ALPHABET }
+                                    .take(6)
+                                val formatted = if (normalized.length > 3) {
+                                    SyncCryptoEngine.formatCrockfordCode(normalized)
+                                } else {
+                                    normalized
+                                }
+                                onPinInputChange(formatted)
+                            },
+                            label = "6-Character Pairing Code",
+                            placeholder = "XXX-XXX",
+                            singleLine = true,
+                            modifier = Modifier.testTag("tv_sync_pin_input")
+                        )
+
+                        if (!statusErrorMessage.isNullOrBlank()) {
+                            Text(
+                                text = statusErrorMessage,
+                                color = LiveRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+
+                        Button(
+                            onClick = {
+                                val parsedAny = parseAnyPairingUri(ipInput)
+                                if (parsedAny != null) {
+                                    onConnectToTv(parsedAny.ip, parsedAny.port, parsedAny.codeOrPin)
+                                } else {
+                                    val rawHost = ipInput.trim()
+                                    val hostPart = rawHost.substringBefore(":")
+                                    val portPart = rawHost.substringAfter(":", "").toIntOrNull()
+                                        ?: savedTvHostSummary?.second
+                                        ?: TvSyncManager.DEFAULT_PORT
+                                    val cleanCode = SyncCryptoEngine.normalizeCrockfordCode(pinInput)
+                                    onConnectToTv(hostPart, portPart, cleanCode)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmberGold,
+                                contentColor = DarkGraphite
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("tv_sync_connect_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Smartphone,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Pair Phone & Sync Vault to TV",
+                                fontWeight = FontWeight.ExtraBold,
+                                fontSize = 13.5.sp
+                            )
+                        }
                     }
                 }
             }
@@ -1814,7 +1794,7 @@ fun TvSyncSheetContent(
                             text = if (isV2SessionActive) {
                                 "Scan QR or Enter Rotating Pairing Code"
                             } else {
-                                "Scan QR or Enter 6-Digit Pairing PIN"
+                                "Scan QR or Enter 6-Character Pairing Code"
                             },
                             color = PaleGold,
                             fontSize = 15.sp,
@@ -2232,21 +2212,22 @@ fun PhoneCameraQrScannerCard(
                         modifier = Modifier.size(18.dp)
                     )
                     Text(
-                        text = "Point Camera at SetPlay TV QR Code",
+                        text = "Point your camera at the QR code shown on SetPlay TV",
                         color = PaleGold,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         fontWeight = FontWeight.ExtraBold
                     )
                 }
                 Text(
-                    text = "Close",
-                    color = Champagne,
+                    text = "Cancel Scan",
+                    color = AmberGold,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .clickable { onClose() }
                         .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("tv_sync_cancel_scan_btn")
                 )
             }
 
@@ -2329,7 +2310,7 @@ private fun DisposableCamera2Preview(
             } ?: manager.cameraIdList.firstOrNull()
 
             if (cameraId == null) {
-                onCameraError("No camera found on this device. Use the 6-digit Pairing PIN below.")
+                onCameraError("No camera found on this device. Use the 6-character pairing code below.")
                 return@runCatching
             }
 

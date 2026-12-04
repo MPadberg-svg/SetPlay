@@ -521,7 +521,7 @@ fun HomeScreen(
                                 )
                             }
                             .testTag("match_center_list"),
-                        contentPadding = PaddingValues(bottom = 112.dp)
+                        contentPadding = PaddingValues(bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp)
                     ) {
                         // Pinned Matches ("My Games") Sticky Live Rail
                         if (pinnedMatches.isNotEmpty()) {

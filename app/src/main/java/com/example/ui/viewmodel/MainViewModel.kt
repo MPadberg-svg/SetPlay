@@ -78,7 +78,6 @@ enum class AppScreen {
     MOVIES,
     SERIES,
     FAVORITES,
-    GLOBAL_SEARCH,
     PLAYLISTS,
     PARENTAL_SETTINGS
 }
@@ -2014,12 +2013,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun connectPhoneToTv(ip: String, port: Int, pin: String, onSuccess: () -> Unit = {}) {
         viewModelScope.launch {
             _tvSyncErrorMessage.value = null
+            val trimmedIp = ip.trim()
             val trimmedPin = pin.trim()
+            if (trimmedIp.isEmpty() || trimmedPin.isEmpty() || port !in 1..65535) {
+                _tvSyncErrorMessage.value = "Enter a valid TV IP address and 6-character pairing code."
+                return@launch
+            }
             val isLegacyNumericPin = trimmedPin.length == 6 && trimmedPin.all(Char::isDigit)
 
             if (tvSyncManager.syncV2Enabled) {
                 val v2Result = tvSyncManager.pairAndConnectV2(
-                    hostIp = ip,
+                    hostIp = trimmedIp,
                     bootstrapPort = port,
                     pairingCode = trimmedPin
                 )

@@ -5951,7 +5951,7 @@ class TvSyncDeviceSeparationComposeTest {
         assertEquals(2, composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("nav_movies")).fetchSemanticsNodes().size)
         assertEquals(2, composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("nav_series")).fetchSemanticsNodes().size)
         assertEquals(2, composeTestRule.onAllNodes(androidx.compose.ui.test.hasTestTag("nav_favorites")).fetchSemanticsNodes().size)
-        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("top_search_btn")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("top_search_btn")).assertDoesNotExist()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("top_tv_sync_btn")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("top_playlists_btn")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("tv_rail_parental_lock_btn")).assertExists()

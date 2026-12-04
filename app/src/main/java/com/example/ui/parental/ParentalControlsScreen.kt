@@ -6,11 +6,15 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -59,6 +63,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
+import com.example.ui.components.SetPlayPinInput
+import com.example.ui.components.SetPlaySearchBar
+import com.example.ui.components.validateNewParentalPin
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CatchupGreen
 import com.example.ui.theme.Champagne
@@ -79,9 +86,26 @@ import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
 import com.example.util.SecurityManager
 import com.example.util.SetPlayEdition
+import com.example.util.StreamMetadataParser
+import java.security.MessageDigest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+
+internal fun isDefaultFactoryPinStored(storedPinOrHash: String?): Boolean {
+    if (storedPinOrHash.isNullOrBlank() || storedPinOrHash == "0000") return true
+    if (!storedPinOrHash.startsWith(SecurityManager.HASHED_PIN_PREFIX)) return false
+    return runCatching {
+        val parts = storedPinOrHash.removePrefix(SecurityManager.HASHED_PIN_PREFIX).split(":")
+        if (parts.size != 2) return@runCatching false
+        val salt = android.util.Base64.decode(parts[0], android.util.Base64.NO_WRAP)
+        val expected = android.util.Base64.decode(parts[1], android.util.Base64.NO_WRAP)
+        val md = MessageDigest.getInstance("SHA-256")
+        md.update(salt)
+        val actual = md.digest("0000".toByteArray(Charsets.UTF_8))
+        MessageDigest.isEqual(expected, actual)
+    }.getOrDefault(false)
+}
 
 @Composable
 fun ParentalControlsScreen(
@@ -102,6 +126,10 @@ fun ParentalControlsScreen(
 
     var showChangePinDialog by remember { mutableStateOf(false) }
     var selectedCategoryType by remember { mutableStateOf("LIVE") }
+    var categorySearchQuery by remember { mutableStateOf("") }
+    val isDefaultPin = remember(parentalSettings?.pin) {
+        isDefaultFactoryPinStored(parentalSettings?.pin)
+    }
 
     LaunchedEffect(parentalSettings?.isEnabled, isSessionUnlocked) {
         showPinDialog = parentalSettings?.isEnabled == true && !isSessionUnlocked
@@ -115,6 +143,18 @@ fun ParentalControlsScreen(
         }
     }
     val categories by categoriesFlow.collectAsStateWithLifecycle(emptyList())
+    val filteredCategories = remember(categories, categorySearchQuery) {
+        val trimmed = categorySearchQuery.trim()
+        if (trimmed.isEmpty()) {
+            categories
+        } else {
+            categories.filter { cat ->
+                val cleaned = StreamMetadataParser.cleanDisplayTitle(cat.categoryName).ifBlank { cat.categoryName }
+                cat.categoryName.contains(trimmed, ignoreCase = true) ||
+                    cleaned.contains(trimmed, ignoreCase = true)
+            }
+        }
+    }
 
     val lockedCatIds = remember(parentalSettings?.lockedCategoriesJson) {
         try {
@@ -145,7 +185,7 @@ fun ParentalControlsScreen(
                         .size(44.dp)
                         .background(
                             if (parentalSettings?.isEnabled == true) LiveRed.copy(alpha = 0.15f)
-                            else CatchupGreen.copy(alpha = 0.15f),
+                            else AmberGold.copy(alpha = 0.15f),
                             CircleShape
                         ),
                     contentAlignment = Alignment.Center
@@ -153,7 +193,7 @@ fun ParentalControlsScreen(
                     Icon(
                         imageVector = if (parentalSettings?.isEnabled == true) Icons.Default.Lock else Icons.Default.LockOpen,
                         contentDescription = null,
-                        tint = if (parentalSettings?.isEnabled == true) LiveRed else CatchupGreen,
+                        tint = if (parentalSettings?.isEnabled == true) LiveRed else AmberGold,
                         modifier = Modifier.size(24.dp)
                     )
                 }
@@ -275,9 +315,12 @@ fun ParentalControlsScreen(
                 .fillMaxWidth()
                 .testTag("change_pin_button")
         ) {
-            Icon(Icons.Default.Security, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+            Icon(Icons.Default.Security, contentDescription = null, tint = AmberGold, modifier = Modifier.size(16.dp))
             Spacer(modifier = Modifier.width(8.dp))
-            Text("Change PIN (Default: 0000)", fontSize = 13.sp)
+            Text(
+                text = if (isDefaultPin) "Change PIN (Default: 0000)" else "Change 4-Digit PIN",
+                fontSize = 13.sp
+            )
         }
 
         Spacer(modifier = Modifier.height(18.dp))
@@ -354,14 +397,30 @@ fun ParentalControlsScreen(
 
         Spacer(modifier = Modifier.height(8.dp))
 
+        SetPlaySearchBar(
+            query = categorySearchQuery,
+            onQueryChange = { categorySearchQuery = it },
+            placeholder = "Search categories...",
+            accentColor = AmberGold,
+            modifier = Modifier.testTag("parental_category_search_input")
+        )
+
+        Spacer(modifier = Modifier.height(8.dp))
+
         LazyColumn(
+            contentPadding = PaddingValues(
+                bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 28.dp
+            ),
             verticalArrangement = Arrangement.spacedBy(8.dp),
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("categories_lock_list")
         ) {
-            items(categories, key = { "${selectedCategoryType}_${it.categoryId}" }) { cat ->
+            items(filteredCategories, key = { "${selectedCategoryType}_${it.categoryId}" }) { cat ->
                 val isLocked = lockedCatIds.contains(cat.categoryId) || cat.isLocked
+                val cleanCategoryTitle = remember(cat.categoryName) {
+                    StreamMetadataParser.cleanDisplayTitle(cat.categoryName).ifBlank { cat.categoryName }
+                }
                 Card(
                     shape = RoundedCornerShape(10.dp),
                     colors = CardDefaults.cardColors(containerColor = CinemaSurface),
@@ -387,7 +446,7 @@ fun ParentalControlsScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Text(
-                            text = cat.categoryName,
+                            text = cleanCategoryTitle,
                             color = TextPrimary,
                             fontSize = 14.sp,
                             fontWeight = FontWeight.Medium,
@@ -511,51 +570,109 @@ fun ParentalControlsScreen(
     // Change PIN Dialog
     if (showChangePinDialog && !isGateLocked) {
         var newPin by remember { mutableStateOf("") }
+        var confirmPin by remember { mutableStateOf("") }
+        var pinValidationError by remember { mutableStateOf<String?>(null) }
+        var tvConfirmStep by remember { mutableStateOf(false) }
+
         AlertDialog(
             onDismissRequest = { showChangePinDialog = false },
-            title = { Text("Set New 4-Digit PIN", color = TextPrimary, fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    text = if (isTvEdition && tvConfirmStep) "Confirm 4-Digit PIN" else "Set New 4-Digit PIN",
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 if (isTvEdition) {
                     TvNumericPinPad(
-                        pin = newPin,
-                        onPinChange = { newPin = it },
-                        accentColor = NeonCyan
+                        pin = if (tvConfirmStep) confirmPin else newPin,
+                        onPinChange = { updated ->
+                            pinValidationError = null
+                            if (tvConfirmStep) {
+                                confirmPin = updated
+                            } else {
+                                newPin = updated
+                            }
+                        },
+                        errorMessage = pinValidationError,
+                        accentColor = AmberGold
                     )
                 } else {
-                    OutlinedTextField(
-                        value = newPin,
-                        onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) newPin = it },
-                        placeholder = { Text("4 Digits (e.g. 1234)") },
-                        singleLine = true,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = NeonCyan,
-                            unfocusedBorderColor = Color(0xFF26324A),
-                            focusedContainerColor = CinemaSurfaceElevated,
-                            unfocusedContainerColor = CinemaSurfaceElevated,
-                            focusedTextColor = TextPrimary,
-                            unfocusedTextColor = TextPrimary
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SetPlayPinInput(
+                            pin = newPin,
+                            onPinChange = {
+                                newPin = it
+                                pinValidationError = null
+                            },
+                            label = "New 4-Digit PIN",
+                            modifier = Modifier.testTag("new_pin_input")
                         )
-                    )
+                        SetPlayPinInput(
+                            pin = confirmPin,
+                            onPinChange = {
+                                confirmPin = it
+                                pinValidationError = null
+                            },
+                            label = "Confirm 4-Digit PIN",
+                            modifier = Modifier.testTag("confirm_pin_input")
+                        )
+                        if (!pinValidationError.isNullOrBlank()) {
+                            Text(
+                                text = pinValidationError!!,
+                                color = LiveRed,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
                 }
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        if (newPin.length == 4) {
-                            scope.launch {
-                                viewModel.repository.updateParentalPin(newPin)
-                                showChangePinDialog = false
+                        if (isTvEdition && !tvConfirmStep) {
+                            if (newPin.length != 4 || !newPin.all(Char::isDigit)) {
+                                pinValidationError = "Enter a 4-digit PIN"
+                            } else {
+                                pinValidationError = null
+                                tvConfirmStep = true
+                            }
+                        } else {
+                            val validationError = validateNewParentalPin(newPin, confirmPin)
+                            if (validationError != null) {
+                                pinValidationError = validationError
+                            } else {
+                                scope.launch {
+                                    viewModel.repository.updateParentalPin(newPin)
+                                    showChangePinDialog = false
+                                }
                             }
                         }
                     },
-                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = AmberGold, contentColor = DarkGraphite),
+                    modifier = Modifier.testTag("save_new_pin_btn")
                 ) {
-                    Text("Save PIN", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isTvEdition && !tvConfirmStep) "Next" else "Save PIN",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showChangePinDialog = false }) {
-                    Text("Cancel", color = TextSecondary)
+                TextButton(
+                    onClick = {
+                        if (isTvEdition && tvConfirmStep) {
+                            tvConfirmStep = false
+                            confirmPin = ""
+                            pinValidationError = null
+                        } else {
+                            showChangePinDialog = false
+                        }
+                    }
+                ) {
+                    Text(if (isTvEdition && tvConfirmStep) "Back" else "Cancel", color = TextSecondary)
                 }
             },
             containerColor = CinemaSurface

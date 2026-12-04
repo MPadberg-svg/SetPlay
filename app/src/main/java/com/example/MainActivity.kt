@@ -66,6 +66,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.EventNote
 import androidx.compose.material.icons.filled.Cast
 import androidx.compose.material.icons.filled.Close
@@ -108,6 +109,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -145,6 +147,7 @@ import com.example.ui.theme.TvBackResolution
 import com.example.ui.theme.resolveTvBackAction
 import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
@@ -163,7 +166,10 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.ui.components.SetPlayBrandLogo
+import com.example.ui.components.SetPlayCompactEmblem
 import com.example.ui.components.SetPlaySectionNavIcon
+import com.example.ui.components.resolveSetPlayLogoSpec
 import com.example.ui.favorites.FavoritesScreen
 import com.example.ui.home.HomeScreen
 import com.example.ui.home.KickoffSettingsHexGearIcon
@@ -174,11 +180,12 @@ import com.example.ui.parental.ParentalControlsScreen
 import com.example.ui.player.PlayerScreen
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.playlists.PlaylistsScreen
-import com.example.ui.search.GlobalSearchScreen
 import com.example.data.sync.SyncRole
 import com.example.ui.sync.TvSyncCompanionBar
 import com.example.ui.sync.TvSyncModalSheet
 import com.example.ui.theme.AmberGold
+import com.example.ui.theme.LocalBottomOverlayPadding
+import com.example.ui.theme.shouldShowPhoneBottomNav
 import com.example.ui.theme.ArenaFloodlightLime
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.DarkGraphite
@@ -436,7 +443,6 @@ fun MainAppContent(
                 "${favorites.size} Saved • $liveFavs Live TV"
             }
             AppScreen.PLAYLISTS -> activePlaylist?.name ?: "Account Management"
-            AppScreen.GLOBAL_SEARCH -> "Channels, Movies & Series"
             AppScreen.PARENTAL_SETTINGS -> "PIN & Category Locks"
         }
     }
@@ -489,9 +495,19 @@ fun MainAppContent(
         }
         hasRestoredSavedScreen = true
     }
+    var lastPrimaryScreenName by rememberSaveable { mutableStateOf(AppScreen.HOME.name) }
+    val previousPrimaryScreen = remember(lastPrimaryScreenName) {
+        runCatching { AppScreen.valueOf(lastPrimaryScreenName) }
+            .getOrNull()
+            ?.takeIf { shouldShowPhoneBottomNav(it) }
+            ?: AppScreen.HOME
+    }
     LaunchedEffect(currentScreen, hasRestoredSavedScreen) {
         if (hasRestoredSavedScreen) {
             savedScreenName = currentScreen.name
+        }
+        if (shouldShowPhoneBottomNav(currentScreen)) {
+            lastPrimaryScreenName = currentScreen.name
         }
     }
 
@@ -883,6 +899,8 @@ fun MainAppContent(
         } else {
             if (effectiveFullScreenPlayer) {
                 isFullScreenPlayer = false
+            } else if (!shouldShowPhoneBottomNav(currentScreen)) {
+                mainViewModel.setScreen(previousPrimaryScreen)
             } else if (currentScreen != AppScreen.HOME) {
                 mainViewModel.setScreen(AppScreen.HOME)
             }
@@ -1072,11 +1090,6 @@ fun MainAppContent(
                                 }
                             }
                         )
-                        AppScreen.GLOBAL_SEARCH -> GlobalSearchScreen(
-                            viewModel = mainViewModel,
-                            activePlaylist = activePlaylist,
-                            onStreamClick = requestPlayStream
-                        )
                         AppScreen.PLAYLISTS -> PlaylistsScreen(
                             viewModel = mainViewModel
                         )
@@ -1208,6 +1221,11 @@ fun MainAppContent(
             // =========================================================================
             // TOUCH-FIRST LUXURY PHONE & TABLET SHELL (`SetPlayEdition.PHONE`)
             // =========================================================================
+            val showBottomNav = shouldShowPhoneBottomNav(currentScreen)
+            val showSyncBar = tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive
+            val density = LocalDensity.current
+            var measuredBottomOverlayDp by remember { mutableStateOf(96.dp) }
+
             Scaffold(
                 containerColor = sectionBaseColor,
                 topBar = {
@@ -1219,12 +1237,13 @@ fun MainAppContent(
                         isTvSyncActive = tvSyncState.isSyncActive,
                         hasKickoffSourceIssue = hasKickoffSourceIssue,
                         onDrawerMenuClick = { showNavigationMenuSheet = true },
+                        onNavigateBack = { mainViewModel.setScreen(previousPrimaryScreen) },
+                        onNavigateHome = { mainViewModel.setScreen(AppScreen.HOME) },
                         onTvSyncClick = {
                             openTvSyncSheetOnHostTab = false
                             showTvSyncSheet = true
                         },
                         onCastOrAccountsClick = { mainViewModel.setScreen(AppScreen.PLAYLISTS) },
-                        onSearchClick = { mainViewModel.setScreen(AppScreen.GLOBAL_SEARCH) },
                         onKickoffSettingsClick = {
                             mainViewModel.openKickoffSettingsCenter(if (hasKickoffSourceIssue) 3 else 0)
                         }
@@ -1240,81 +1259,99 @@ fun MainAppContent(
                         .fillMaxSize()
                         .padding(top = innerPadding.calculateTopPadding())
                 ) {
-                    renderMainScreenContent(Modifier.fillMaxSize())
+                    val effectiveOverlayPadding = if (showBottomNav || showSyncBar) {
+                        measuredBottomOverlayDp
+                    } else {
+                        0.dp
+                    }
+                    CompositionLocalProvider(LocalBottomOverlayPadding provides effectiveOverlayPadding) {
+                        renderMainScreenContent(Modifier.fillMaxSize())
+                    }
 
-                    // Non-interactive soft vertical fade scrim so content glides seamlessly underneath the floating glass dock
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                            .height(96.dp)
-                            .background(
-                                Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        sectionBaseColor.copy(alpha = 0.72f),
-                                        sectionBaseColor.copy(alpha = 0.94f)
+                    // Primary-tab soft vertical fade scrim (64dp) so content glides cleanly under the floating bottom dock
+                    if (showBottomNav) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(64.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(
+                                            Color.Transparent,
+                                            sectionBaseColor.copy(alpha = 0.88f)
+                                        )
                                     )
                                 )
-                            )
-                    )
-
-                    Column(
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .fillMaxWidth()
-                    ) {
-                        if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive) {
-                            TvSyncCompanionBar(
-                                syncState = tvSyncState,
-                                tvStateSnapshot = tvStateSnapshot,
-                                lifecycleState = tvSyncLifecycleState,
-                                onTogglePlayPauseOnTv = {
-                                    mainViewModel.sendControlToSyncedTv(action = "TOGGLE_PLAY_PAUSE")
-                                },
-                                onStopPlaybackOnTv = {
-                                    mainViewModel.sendControlToSyncedTv(action = "STOP")
-                                },
-                                onRollbackPreviousOnTv = {
-                                    mainViewModel.requestTvRollbackPreviousStream()
-                                },
-                                onZapPrevOnTv = {
-                                    mainViewModel.sendControlToSyncedTv(action = "ZAP_PREV")
-                                },
-                                onZapNextOnTv = {
-                                    mainViewModel.sendControlToSyncedTv(action = "ZAP_NEXT")
-                                },
-                                onPullStreamToPhone = {
-                                    mainViewModel.pullStreamFromTvToPhone { pulledStream, playlist ->
-                                        isFullScreenPlayer = true
-                                        playerViewModel.playStream(pulledStream, playlist)
-                                    }
-                                },
-                                onLeaveSyncMode = {
-                                    mainViewModel.leaveTvSyncMode()
-                                },
-                                onOpenSyncSheet = {
-                                    openTvSyncSheetOnHostTab = false
-                                    showTvSyncSheet = true
-                                }
-                            )
-                        }
-                        BottomStreamingNav(
-                            currentScreen = currentScreen,
-                            isStreamPlaying = playerUiState.currentStream != null && playerUiState.isPlaying,
-                            liveMatchesCount = liveMatchesCount,
-                            favoritesCount = favorites.size,
-                            onScreenSelected = { screen ->
-                                mainViewModel.setScreen(screen)
-                            }
                         )
+                    }
+
+                    if (showBottomNav || showSyncBar) {
+                        Column(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .onGloballyPositioned { coords ->
+                                    val heightDp = with(density) { coords.size.height.toDp() }
+                                    if (heightDp > 0.dp) {
+                                        measuredBottomOverlayDp = heightDp
+                                    }
+                                }
+                        ) {
+                            if (showSyncBar) {
+                                TvSyncCompanionBar(
+                                    syncState = tvSyncState,
+                                    tvStateSnapshot = tvStateSnapshot,
+                                    lifecycleState = tvSyncLifecycleState,
+                                    onTogglePlayPauseOnTv = {
+                                        mainViewModel.sendControlToSyncedTv(action = "TOGGLE_PLAY_PAUSE")
+                                    },
+                                    onStopPlaybackOnTv = {
+                                        mainViewModel.sendControlToSyncedTv(action = "STOP")
+                                    },
+                                    onRollbackPreviousOnTv = {
+                                        mainViewModel.requestTvRollbackPreviousStream()
+                                    },
+                                    onZapPrevOnTv = {
+                                        mainViewModel.sendControlToSyncedTv(action = "ZAP_PREV")
+                                    },
+                                    onZapNextOnTv = {
+                                        mainViewModel.sendControlToSyncedTv(action = "ZAP_NEXT")
+                                    },
+                                    onPullStreamToPhone = {
+                                        mainViewModel.pullStreamFromTvToPhone { pulledStream, playlist ->
+                                            isFullScreenPlayer = true
+                                            playerViewModel.playStream(pulledStream, playlist)
+                                        }
+                                    },
+                                    onLeaveSyncMode = {
+                                        mainViewModel.leaveTvSyncMode()
+                                    },
+                                    onOpenSyncSheet = {
+                                        openTvSyncSheetOnHostTab = false
+                                        showTvSyncSheet = true
+                                    }
+                                )
+                            }
+                            if (showBottomNav) {
+                                BottomStreamingNav(
+                                    currentScreen = currentScreen,
+                                    isStreamPlaying = playerUiState.currentStream != null && playerUiState.isPlaying,
+                                    liveMatchesCount = liveMatchesCount,
+                                    favoritesCount = favorites.size,
+                                    onScreenSelected = { screen ->
+                                        mainViewModel.setScreen(screen)
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
     }
 
-    // Royal Gold Navigation Drawer Menu Sheet (Accounts, Parental Controls, Edition Switcher)
+    // Account & Tools Quick Navigation Sheet (Accounts, Parental Controls, Edition Switcher)
     if (showNavigationMenuSheet) {
         ModalBottomSheet(
             onDismissRequest = { showNavigationMenuSheet = false },
@@ -1333,7 +1370,7 @@ fun MainAppContent(
                 ) {
                     Column {
                         Text(
-                            text = "SetPlay Luxury Suite",
+                            text = "Account & Tools",
                             color = PaleGold,
                             fontSize = 19.sp,
                             fontWeight = FontWeight.ExtraBold
@@ -1342,18 +1379,6 @@ fun MainAppContent(
                             text = activePlaylist?.let { "Active Server: ${it.name}" } ?: "No Xtream account connected",
                             color = Champagne,
                             fontSize = 12.sp
-                        )
-                    }
-                    Surface(
-                        color = PaleGold,
-                        shape = RoundedCornerShape(50)
-                    ) {
-                        Text(
-                            text = "VIP SECURE",
-                            color = DarkGraphite,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                         )
                     }
                 }
@@ -1763,227 +1788,212 @@ fun TopStreamingBar(
     isTvSyncActive: Boolean = false,
     hasKickoffSourceIssue: Boolean = false,
     onDrawerMenuClick: () -> Unit,
+    onNavigateBack: () -> Unit = onDrawerMenuClick,
+    onNavigateHome: () -> Unit = {},
     onTvSyncClick: () -> Unit = {},
     onCastOrAccountsClick: () -> Unit,
-    onSearchClick: () -> Unit,
-    onKickoffSettingsClick: () -> Unit = onSearchClick
+    onKickoffSettingsClick: () -> Unit = {}
 ) {
-    val (targetSurface, targetPrimary, sectionBadgeTitle) = when (currentScreen) {
-        AppScreen.HOME -> Triple(KickoffPitchBlack, KickoffPitchEmerald, "KICKOFF ARENA")
-        AppScreen.LIVE_TV -> Triple(TvMidnightSlate, TvBroadcastScarlet, "LIVE TV")
-        AppScreen.MOVIES -> Triple(MoviesSapphireNavy, MoviesCyanTeal, "MOVIES")
-        AppScreen.SERIES -> Triple(SeriesPineBase, SeriesMistTeal, "SERIES")
-        AppScreen.FAVORITES -> Triple(FavoritesObsidianBase, FavoritesSagePrimary, "FAVORITES")
-        AppScreen.PLAYLISTS -> Triple(DarkGraphite, AmberGold, "XTREAM SERVERS")
-        AppScreen.GLOBAL_SEARCH -> Triple(DarkGraphite, KickoffPitchEmerald, "GLOBAL SEARCH")
-        AppScreen.PARENTAL_SETTINGS -> Triple(DarkGraphite, AmberGold, "PARENTAL LOCK")
+    val logoSpec = remember(currentScreen) { resolveSetPlayLogoSpec(currentScreen) }
+    val targetSurface = when (currentScreen) {
+        AppScreen.HOME -> KickoffPitchBlack
+        AppScreen.LIVE_TV -> TvMidnightSlate
+        AppScreen.MOVIES -> MoviesSapphireNavy
+        AppScreen.SERIES -> SeriesPineBase
+        AppScreen.FAVORITES -> FavoritesObsidianBase
+        AppScreen.PLAYLISTS -> DarkGraphite
+        AppScreen.PARENTAL_SETTINGS -> DarkGraphite
     }
-
-    val sectionUnderlineStops = when (currentScreen) {
-        AppScreen.HOME -> listOf(KickoffPitchEmerald, KickoffFloodlightVolt, KickoffTrophyGold, KickoffLiveCrimson)
-        AppScreen.LIVE_TV -> listOf(AmberGold, TvBroadcastScarlet, TvCrimsonRose, TvPlumMagenta)
-        AppScreen.MOVIES -> listOf(MoviesMintSpring, MoviesAquamarine, MoviesCyanTeal, MoviesAtlanticTeal)
-        AppScreen.SERIES -> listOf(SeriesIceAqua, SeriesMistTeal, SeriesSeaJade, AmberGold)
-        AppScreen.FAVORITES -> listOf(FavoritesPaleMint, FavoritesSagePrimary, FavoritesBotanicalBorder, AmberGold)
-        else -> listOf(AmberGold, PaleGold, Champagne, AmberGold)
-    }
+    val sectionBadgeTitle = logoSpec.sectionLabel
 
     val barSurfaceColor by animateColorAsState(targetSurface, tween(300), label = "top_bar_surface")
-    val sectionPrimaryAccent by animateColorAsState(targetPrimary, tween(300), label = "top_bar_primary")
+    val sectionPrimaryAccent by animateColorAsState(logoSpec.primaryAccent, tween(300), label = "top_bar_primary")
+    val isPrimaryTab = shouldShowPhoneBottomNav(currentScreen)
 
     Surface(
         color = barSurfaceColor,
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            GhostTopBarIconButton(
-                icon = Icons.Default.Menu,
-                contentDescription = "Navigation Drawer Menu",
-                iconTint = Color.White.copy(alpha = 0.92f),
-                accentColor = sectionPrimaryAccent,
-                onClick = onDrawerMenuClick,
-                testTag = "top_drawer_menu_btn"
-            )
-
-            Spacer(modifier = Modifier.width(10.dp))
-
-            Column(
-                horizontalAlignment = Alignment.Start,
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .tvFocusableControl(
-                        accentColor = sectionPrimaryAccent,
-                        shape = RoundedCornerShape(8.dp),
-                        onClick = onCastOrAccountsClick
-                    )
-                    .padding(horizontal = 2.dp, vertical = 1.dp)
-                    .testTag("setplay_creative_wordmark")
+                    .fillMaxWidth()
+                    .statusBarsPadding()
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Set",
-                        color = Color.White,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.Light,
-                        letterSpacing = 0.5.sp
+                if (isPrimaryTab) {
+                    GhostTopBarIconButton(
+                        icon = Icons.Default.Menu,
+                        contentDescription = "Navigation Drawer Menu",
+                        iconTint = Color.White.copy(alpha = 0.92f),
+                        accentColor = sectionPrimaryAccent,
+                        onClick = onDrawerMenuClick,
+                        testTag = "top_drawer_menu_btn"
                     )
+                } else {
+                    GhostTopBarIconButton(
+                        icon = Icons.AutoMirrored.Filled.ArrowBack,
+                        contentDescription = "Back",
+                        iconTint = Color.White.copy(alpha = 0.92f),
+                        accentColor = sectionPrimaryAccent,
+                        onClick = onNavigateBack,
+                        testTag = "top_back_btn"
+                    )
+                }
+
+                Spacer(modifier = Modifier.width(10.dp))
+
+                if (isPrimaryTab) {
+                    SetPlayBrandLogo(
+                        currentScreen = currentScreen,
+                        isTv = false,
+                        showUnderline = true,
+                        onClick = {
+                            if (currentScreen != AppScreen.HOME) {
+                                onNavigateHome()
+                            }
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.width(10.dp))
+
+                    Surface(
+                        color = sectionPrimaryAccent.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(0.8.dp, sectionPrimaryAccent.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(5.5.dp)
+                                    .clip(CircleShape)
+                                    .background(sectionPrimaryAccent)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = sectionBadgeTitle,
+                                color = Color.White,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.5.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                } else {
+                    val utilityTitle = when (currentScreen) {
+                        AppScreen.PLAYLISTS -> "Xtream Accounts"
+                        AppScreen.PARENTAL_SETTINGS -> "Parental Controls"
+                        else -> sectionBadgeTitle
+                    }
+                    Column(
+                        horizontalAlignment = Alignment.Start,
+                        modifier = Modifier.testTag("top_utility_page_title")
+                    ) {
+                        Text(
+                            text = utilityTitle,
+                            color = Color.White,
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (sectionDetailSummary.isNotBlank()) {
+                            Text(
+                                text = sectionDetailSummary,
+                                color = Champagne.copy(alpha = 0.78f),
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                GhostTopBarIconButton(
+                    icon = Icons.Default.Tv,
+                    contentDescription = "Wi-Fi Phone to TV QR Sync",
+                    iconTint = if (isTvSyncActive) ArenaFloodlightLime else Color.White.copy(alpha = 0.88f),
+                    accentColor = if (isTvSyncActive) ArenaFloodlightLime else sectionPrimaryAccent,
+                    showStatusDot = isTvSyncActive,
+                    statusDotColor = ArenaFloodlightLime,
+                    onClick = onTvSyncClick,
+                    testTag = "top_tv_sync_btn"
+                )
+
+                if (currentScreen != AppScreen.PLAYLISTS) {
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    GhostTopBarIconButton(
+                        icon = Icons.Default.Dns,
+                        contentDescription = "Xtream Accounts & Servers",
+                        iconTint = if (activePlaylist != null) AmberGold else Color.White.copy(alpha = 0.88f),
+                        accentColor = sectionPrimaryAccent,
+                        showStatusDot = activePlaylist != null,
+                        statusDotColor = sectionPrimaryAccent,
+                        onClick = onCastOrAccountsClick,
+                        testTag = "top_playlists_btn"
+                    )
+                }
+
+                if (currentScreen == AppScreen.HOME) {
+                    Spacer(modifier = Modifier.width(6.dp))
+
+                    val settingsIconTint = if (hasKickoffSourceIssue) KickoffTrophyGold else KickoffFloodlightVolt
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .padding(horizontal = 2.dp)
-                            .size(18.dp)
-                            .background(
-                                Brush.radialGradient(
-                                    colors = listOf(
-                                        sectionPrimaryAccent.copy(alpha = 0.35f),
-                                        Color.Transparent
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.06f))
+                            .border(
+                                width = 0.8.dp,
+                                brush = Brush.verticalGradient(
+                                    listOf(
+                                        Color.White.copy(alpha = 0.18f),
+                                        KickoffPitchEmerald.copy(alpha = 0.30f)
                                     )
                                 ),
                                 shape = CircleShape
                             )
+                            .tvFocusableControl(
+                                accentColor = KickoffPitchEmerald,
+                                shape = CircleShape,
+                                onClick = onKickoffSettingsClick
+                            )
+                            .padding(7.dp)
+                            .testTag("top_kickoff_settings_btn")
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = sectionPrimaryAccent,
-                            modifier = Modifier.size(16.dp)
+                        KickoffSettingsHexGearIcon(
+                            modifier = Modifier.size(19.dp),
+                            tint = settingsIconTint
                         )
-                    }
-                    Text(
-                        text = "Play",
-                        color = AmberGold,
-                        fontSize = 21.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.3.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(2.dp))
-
-                Box(
-                    modifier = Modifier
-                        .width(96.dp)
-                        .height(2.5.dp)
-                        .clip(RoundedCornerShape(50))
-                        .background(Brush.horizontalGradient(colors = sectionUnderlineStops))
-                )
-            }
-
-            if (currentScreen != AppScreen.HOME) {
-                Spacer(modifier = Modifier.width(10.dp))
-
-                Surface(
-                    color = sectionPrimaryAccent.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(0.8.dp, sectionPrimaryAccent.copy(alpha = 0.55f))
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(5.5.dp)
-                                .clip(CircleShape)
-                                .background(sectionPrimaryAccent)
-                        )
-                        Spacer(modifier = Modifier.width(5.dp))
-                        Text(
-                            text = sectionBadgeTitle,
-                            color = Color.White,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.5.sp,
-                            maxLines = 1
-                        )
+                        if (hasKickoffSourceIssue) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(6.5.dp)
+                                    .clip(CircleShape)
+                                    .background(KickoffLiveCrimson)
+                            )
+                        }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.weight(1f))
-
-            GhostTopBarIconButton(
-                icon = Icons.Default.Tv,
-                contentDescription = "Wi-Fi Phone to TV QR Sync",
-                iconTint = if (isTvSyncActive) ArenaFloodlightLime else Color.White.copy(alpha = 0.88f),
-                accentColor = if (isTvSyncActive) ArenaFloodlightLime else sectionPrimaryAccent,
-                showStatusDot = isTvSyncActive,
-                statusDotColor = ArenaFloodlightLime,
-                onClick = onTvSyncClick,
-                testTag = "top_tv_sync_btn"
+            // Crisp 1.dp hairline bottom divider for upper scroll boundary
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Color.White.copy(alpha = 0.08f))
             )
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            GhostTopBarIconButton(
-                icon = Icons.Default.Dns,
-                contentDescription = "Xtream Accounts & Servers",
-                iconTint = if (activePlaylist != null) AmberGold else Color.White.copy(alpha = 0.88f),
-                accentColor = sectionPrimaryAccent,
-                showStatusDot = activePlaylist != null,
-                statusDotColor = sectionPrimaryAccent,
-                onClick = onCastOrAccountsClick,
-                testTag = "top_playlists_btn"
-            )
-
-            Spacer(modifier = Modifier.width(6.dp))
-
-            if (currentScreen == AppScreen.HOME) {
-                val settingsIconTint = if (hasKickoffSourceIssue) KickoffTrophyGold else KickoffFloodlightVolt
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(38.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.06f))
-                        .border(
-                            width = 0.8.dp,
-                            brush = Brush.verticalGradient(
-                                listOf(
-                                    Color.White.copy(alpha = 0.18f),
-                                    KickoffPitchEmerald.copy(alpha = 0.30f)
-                                )
-                            ),
-                            shape = CircleShape
-                        )
-                        .tvFocusableControl(
-                            accentColor = KickoffPitchEmerald,
-                            shape = CircleShape,
-                            onClick = onKickoffSettingsClick
-                        )
-                        .padding(7.dp)
-                        .testTag("top_search_btn")
-                ) {
-                    KickoffSettingsHexGearIcon(
-                        modifier = Modifier.size(19.dp),
-                        tint = settingsIconTint
-                    )
-                    if (hasKickoffSourceIssue) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .size(6.5.dp)
-                                .clip(CircleShape)
-                                .background(KickoffLiveCrimson)
-                        )
-                    }
-                }
-            } else {
-                GhostTopBarIconButton(
-                    icon = Icons.Default.Search,
-                    contentDescription = "Search",
-                    iconTint = Color.White.copy(alpha = 0.88f),
-                    accentColor = sectionPrimaryAccent,
-                    onClick = onSearchClick,
-                    testTag = "top_search_btn"
-                )
-            }
         }
     }
 }
@@ -2547,49 +2557,49 @@ fun TvLeftNavigationRail(
     }
 
     val utilityEntries = remember(currentScreen, hasKickoffSourceIssue) {
-        listOf(
+        buildList {
             if (currentScreen == AppScreen.HOME) {
-                TvRailNavEntry(
-                    label = "KickOff Settings",
-                    testTag = "top_search_btn",
-                    systemIcon = Icons.Default.Tune,
-                    badgeText = if (hasKickoffSourceIssue) "ALERT" else null,
-                    hasCollapsedDot = hasKickoffSourceIssue,
-                    dotColor = KickoffTrophyGold,
-                    isPrimaryMedia = false,
-                    customAction = onOpenKickoffSettings
+                add(
+                    TvRailNavEntry(
+                        label = "KickOff Settings",
+                        testTag = "top_kickoff_settings_btn",
+                        systemIcon = Icons.Default.Tune,
+                        badgeText = if (hasKickoffSourceIssue) "ALERT" else null,
+                        hasCollapsedDot = hasKickoffSourceIssue,
+                        dotColor = KickoffTrophyGold,
+                        isPrimaryMedia = false,
+                        customAction = onOpenKickoffSettings
+                    )
                 )
-            } else {
+            }
+            add(
                 TvRailNavEntry(
-                    label = "Global Search",
-                    testTag = "top_search_btn",
-                    targetScreen = AppScreen.GLOBAL_SEARCH,
-                    systemIcon = Icons.Default.Search,
+                    label = "Phone Sync QR",
+                    testTag = "top_tv_sync_btn",
+                    systemIcon = Icons.Default.Tv,
+                    isPrimaryMedia = false,
+                    customAction = onOpenTvSyncQr
+                )
+            )
+            add(
+                TvRailNavEntry(
+                    label = "Xtream Servers",
+                    testTag = "top_playlists_btn",
+                    targetScreen = AppScreen.PLAYLISTS,
+                    systemIcon = Icons.Default.Dns,
                     isPrimaryMedia = false
                 )
-            },
-            TvRailNavEntry(
-                label = "Phone Sync QR",
-                testTag = "top_tv_sync_btn",
-                systemIcon = Icons.Default.Tv,
-                isPrimaryMedia = false,
-                customAction = onOpenTvSyncQr
-            ),
-            TvRailNavEntry(
-                label = "Xtream Servers",
-                testTag = "top_playlists_btn",
-                targetScreen = AppScreen.PLAYLISTS,
-                systemIcon = Icons.Default.Dns,
-                isPrimaryMedia = false
-            ),
-            TvRailNavEntry(
-                label = "Parental Lock",
-                testTag = "tv_rail_parental_lock_btn",
-                targetScreen = AppScreen.PARENTAL_SETTINGS,
-                systemIcon = Icons.Default.Security,
-                isPrimaryMedia = false
             )
-        )
+            add(
+                TvRailNavEntry(
+                    label = "Parental Lock",
+                    testTag = "tv_rail_parental_lock_btn",
+                    targetScreen = AppScreen.PARENTAL_SETTINGS,
+                    systemIcon = Icons.Default.Security,
+                    isPrimaryMedia = false
+                )
+            )
+        }
     }
 
     val isPhonePaired = tvSyncState.connectedPeerName.isNotBlank()
@@ -2636,24 +2646,7 @@ fun TvLeftNavigationRail(
                     .fillMaxWidth()
                     .padding(horizontal = 4.dp, vertical = 2.dp)
             ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(railAccentPrimary, railAccentHighlight)
-                            )
-                        )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = "SetPlay TV",
-                        tint = KickoffPitchBlack,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
+                SetPlayCompactEmblem(currentScreen = currentScreen)
 
                 AnimatedVisibility(
                     visible = isRailFocused,
@@ -2665,13 +2658,11 @@ fun TvLeftNavigationRail(
                         modifier = Modifier.padding(start = 10.dp)
                     ) {
                         Column(modifier = Modifier.weight(1f, fill = false)) {
-                            Text(
-                                text = "Set ▶ Play",
-                                color = Color.White,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
-                                softWrap = false
+                            SetPlayBrandLogo(
+                                currentScreen = currentScreen,
+                                isTv = true,
+                                showUnderline = false,
+                                onClick = null
                             )
                             Text(
                                 text = "TV EDITION",
