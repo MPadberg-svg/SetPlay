@@ -2,8 +2,8 @@ package com.example
 
 import android.app.Application
 import androidx.test.core.app.ApplicationProvider
-import com.example.data.local.CategoryEntity
-import com.example.data.local.StreamEntity
+import com.example.data.model.CategoryEntity
+import com.example.data.model.StreamEntity
 import com.example.data.local.StreamVaultDatabase
 import com.example.player.core.PlayerTrackManager
 import com.example.ui.player.AspectRatioMode
@@ -44,26 +44,24 @@ class PlayerPhase1CorrectnessTest {
     @Test
     fun loadTvDualRailBrowser_loadsUppercaseLiveCategoriesFromRoom() = runBlocking {
         val app = ApplicationProvider.getApplicationContext<Application>()
-        val db = StreamVaultDatabase.getDatabase(app)
+        val db = StreamVaultDatabase.getInstance(app)
         val playlistId = 4801L
         val playerViewModel = PlayerViewModel(app)
         try {
-            db.categoryDao().deleteCategoriesForPlaylist(playlistId, "LIVE")
-            db.streamDao().deleteStreamsByType(playlistId, "LIVE")
+            db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
+            db.streamDao().deleteStreamsByType(playlistId, "live")
 
             val sportsCat = CategoryEntity(
                 playlistId = playlistId,
                 categoryId = "cat_sports_live",
                 categoryName = "UK | Sports HD",
-                type = "LIVE",
-                providerSortOrder = 1
+                type = "LIVE"
             )
             val newsCat = CategoryEntity(
                 playlistId = playlistId,
                 categoryId = "cat_news_live",
                 categoryName = "UK | News",
-                type = "LIVE",
-                providerSortOrder = 2
+                type = "LIVE"
             )
             db.categoryDao().insertCategories(listOf(sportsCat, newsCat))
 
@@ -71,15 +69,14 @@ class PlayerPhase1CorrectnessTest {
                 playlistId = playlistId,
                 streamId = 9001L,
                 name = "Sky Sports Main Event FHD",
-                streamType = "LIVE",
-                categoryId = "cat_sports_live",
-                providerSortOrder = 1
+                streamType = "live",
+                categoryId = "cat_sports_live"
             )
-            db.streamDao().insertStreams(listOf(ch1))
+            db.streamDao().insertStreamsBatch(listOf(ch1))
 
             playerViewModel.loadTvDualRailBrowser(
                 playlistId = playlistId,
-                currentCategoryId = "cat_sports_live"
+                currentStream = ch1
             )
 
             // Wait briefly for IO coroutine to populate tvBrowserState
@@ -95,11 +92,11 @@ class PlayerPhase1CorrectnessTest {
                 browserState.categories.map { it.categoryId }
             )
             assertEquals("cat_sports_live", browserState.selectedCategoryId)
-            assertEquals(listOf(9001L), browserState.channelsInCategory.map { it.streamId })
+            assertEquals(listOf(9001L), browserState.channels.map { it.streamId })
         } finally {
             playerViewModel.stopAndClosePlayer()
-            db.categoryDao().deleteCategoriesForPlaylist(playlistId, "LIVE")
-            db.streamDao().deleteStreamsByType(playlistId, "LIVE")
+            db.categoryDao().clearCategoriesByType(playlistId, "LIVE")
+            db.streamDao().deleteStreamsByType(playlistId, "live")
         }
     }
 
@@ -122,7 +119,7 @@ class PlayerPhase1CorrectnessTest {
             assertEquals(0, playerViewModel.uiState.value.volumePercent)
 
             playerViewModel.setVolumePercent(80, showHudBadge = false)
-            playerViewModel.onVolumeSwipeRatio(deltaRatio = 0.8f)
+            playerViewModel.onVolumeSwipeRatio(deltaNormalized = 0.8f)
             assertEquals(100, playerViewModel.uiState.value.volumePercent)
         } finally {
             playerViewModel.stopAndClosePlayer()
