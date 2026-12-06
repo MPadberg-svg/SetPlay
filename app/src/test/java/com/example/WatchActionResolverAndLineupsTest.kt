@@ -229,7 +229,18 @@ class WatchActionResolverAndLineupsTest {
         assertEquals("", enricher.buildSofascorePlayerPhotoUrl(814594L))
 
         // LineupStatus enum exposes all 4 explicit states & defaults safely
-        val emptyLineups = MatchLineupsData()
+        val emptyLineups = MatchLineupsData(
+            isConfirmed = false,
+            homeFormation = "",
+            awayFormation = "",
+            homeCoach = "",
+            awayCoach = "",
+            homeStartingXI = emptyList(),
+            awayStartingXI = emptyList(),
+            homeBench = emptyList(),
+            awayBench = emptyList(),
+            missingPlayers = emptyList()
+        )
         assertEquals(LineupStatus.UNAVAILABLE, emptyLineups.lineupStatus)
         assertEquals(4, LineupStatus.entries.size)
 
