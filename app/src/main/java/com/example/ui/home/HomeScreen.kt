@@ -466,7 +466,7 @@ fun HomeScreen(
                 )
             }
 
-            // Pinned Two-Tier Command Header (TC-1 `KickoffMobileCommandBar` + MD-1 `KickoffAnchoredMatchDaysRail`)
+            // Clean Single-Row Mobile Match Days Bar (`InstantSevenDayDateStrip`) with zero controls above it
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -480,42 +480,13 @@ fun HomeScreen(
                     )
                     .padding(bottom = 2.dp)
             ) {
-                KickoffMobileCommandBar(
-                    activeCompetitionButtonLabel = activeCompetitionButtonLabel,
-                    activeCompetitionId = activeTournamentCatalogItem?.tournamentId,
-                    isCompetitionFiltered = selectedTournamentFilter != "ALL" && selectedTournamentFilter != "LIVE",
-                    isLiveFilterSelected = selectedTournamentFilter == "LIVE",
-                    liveMatchesCount = liveMatchesCount,
-                    selectedMatchDay = selectedMatchDay,
-                    sortByKickoffTime = sortByKickoffTime,
-                    isSearchActive = isKickoffInlineSearchActive,
-                    searchQuery = kickoffInlineSearchQuery,
-                    onOpenCompetitionsPicker = { showCompetitionsSelectorModal = true },
-                    onToggleLiveFilter = {
-                        if (selectedTournamentFilter == "LIVE") {
-                            mainViewModel.selectTournamentFilter("ALL")
-                        } else {
-                            if (selectedMatchDay != MatchDayTab.TODAY) {
-                                mainViewModel.selectMatchDay(MatchDayTab.TODAY)
-                            }
-                            mainViewModel.selectTournamentFilter("LIVE")
-                        }
-                    },
-                    onToggleSearchActive = { active -> isKickoffInlineSearchActive = active },
-                    onSearchQueryChange = { q -> kickoffInlineSearchQuery = q },
-                    onToggleSortMode = { sortByKickoffTime = !sortByKickoffTime },
-                    modifier = Modifier
-                        .padding(horizontal = 14.dp, vertical = 3.dp)
-                        .testTag("match_center_hero_card")
-                )
-
-                KickoffAnchoredMatchDaysRail(
+                InstantSevenDayDateStrip(
                     selectedDay = selectedMatchDay,
-                    matchCountByDay = matchCountByDay,
-                    liveCountToday = liveMatchesCount,
+                    selectedCountryZone = selectedCountryZone,
+                    matchesByDay = matchesByDay,
                     onSelectDay = { mainViewModel.selectMatchDay(it) },
-                    timeZoneId = selectedCountryZone.timeZoneId,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 3.dp)
+                    activeEdition = SetPlayEdition.PHONE,
+                    onOpenDateSelectorModal = { showDateSelectorModal = true }
                 )
 
                 val hasStaleSnapshotPhone = activeDayMatches.isNotEmpty() &&
@@ -1696,20 +1667,21 @@ private fun KickOffArenaHeaderCard(
 }
 
 /**
- * Tier 2 of the Pinned Sticky Command Header (`InstantSevenDayDateStrip`, `.testTag("five_day_timeline_ribbon")`):
- * Flashscore-inspired non-scrolling Day Navigator supporting Yesterday + 7 forward days (`MatchDayTab.ALL_NAVIGABLE_DAYS`):
+ * Clean Single-Row Mobile Match Days Bar (`InstantSevenDayDateStrip`, `.testTag("five_day_timeline_ribbon")`):
+ * Non-scrolling Day Navigator supporting Yesterday + 7 forward days (`MatchDayTab.ALL_NAVIGABLE_DAYS`):
  * - Left `<` stepper button (`kickoff_prev_day_btn`, cleanly dimmed when on `YESTERDAY`).
- * - Center interactive calendar pill (`kickoff_date_selector_btn`, `weight(1f)`) showing Calendar icon, pulsing live dot (on TODAY when live),
- *   compact date label (`selectedDay.getCompactNavigatorLabel(tzId)`), and subtle match count pill.
+ * - Center interactive calendar pill (`kickoff_date_selector_btn`, `weight(1f)`) showing Calendar icon,
+ *   compact date label (`selectedDay.getCompactNavigatorLabel(tzId)`), independent per-day total match count badge,
+ *   and independent per-day crimson live badge (`"● N LIVE"`) ONLY when `dayStats.liveCount > 0` for that day.
  * - Right `>` stepper button (`kickoff_next_day_btn`, cleanly dimmed when on `DAY_PLUS_6`).
- * - Quick Return to Today emerald pill (`kickoff_reset_today_btn`) shown beside the bar whenever `selectedDay != MatchDayTab.TODAY`.
+ * - Zero "Today" direct shortcut button so `<` and `>` sit cleanly at the left and right edges with zero layout shift.
  */
 @Composable
 internal fun InstantSevenDayDateStrip(
     selectedDay: MatchDayTab,
     selectedCountryZone: UserCountryZone = UserZoneRegistry.defaultCountryZone,
     matchesByDay: Map<MatchDayTab, List<FootballMatch>>,
-    liveCountToday: Int,
+    liveCountToday: Int = 0,
     onSelectDay: (MatchDayTab) -> Unit,
     activeEdition: SetPlayEdition = SetPlayEdition.PHONE,
     onOpenDateSelectorModal: () -> Unit = {},
@@ -1723,13 +1695,12 @@ internal fun InstantSevenDayDateStrip(
     val canStepPrev = currentIndex > 0
     val canStepNext = currentIndex < allDays.lastIndex
     val tzId = selectedCountryZone.timeZoneId
-    val navigatorLabel = remember(selectedDay, tzId) {
-        selectedDay.getCompactNavigatorLabel(tzId)
+    val dayStats = remember(matchesByDay, selectedDay) {
+        computePerDayMatchStats(matchesByDay[selectedDay].orEmpty())
     }
-    val activeDayMatchCount = matchesByDay[selectedDay].orEmpty().size
-    val showLivePulse = selectedDay == MatchDayTab.TODAY && liveCountToday > 0
+    val hasLiveOnDay = dayStats.liveCount > 0
 
-    val pulseAlpha = if (showLivePulse) {
+    val pulseAlpha = if (hasLiveOnDay) {
         val infiniteTransition = rememberInfiniteTransition(label = "day_nav_live_pulse")
         val animated by infiniteTransition.animateFloat(
             initialValue = 1f,
@@ -1799,8 +1770,8 @@ internal fun InstantSevenDayDateStrip(
             color = KickoffCanopyElevated,
             shape = controlShape,
             border = BorderStroke(
-                width = if (showLivePulse) 1.1.dp else 0.9.dp,
-                color = if (showLivePulse) KickoffLiveCrimson.copy(alpha = 0.65f) else KickoffPitchEmerald.copy(alpha = 0.65f)
+                width = if (hasLiveOnDay) 1.1.dp else 0.9.dp,
+                color = if (hasLiveOnDay) KickoffLiveCrimson.copy(alpha = 0.65f) else KickoffPitchEmerald.copy(alpha = 0.65f)
             ),
             modifier = Modifier
                 .weight(1f)
@@ -1825,16 +1796,6 @@ internal fun InstantSevenDayDateStrip(
                     tint = KickoffPitchEmerald
                 )
                 Spacer(modifier = Modifier.width(7.dp))
-                if (showLivePulse) {
-                    Box(
-                        modifier = Modifier
-                            .size(6.dp)
-                            .alpha(pulseAlpha)
-                            .clip(CircleShape)
-                            .background(KickoffLiveCrimson)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                }
                 AnimatedContent(
                     targetState = selectedDay,
                     transitionSpec = {
@@ -1861,19 +1822,39 @@ internal fun InstantSevenDayDateStrip(
                         modifier = Modifier.testTag("kickoff_navigator_date_label")
                     )
                 }
-                if (activeDayMatchCount > 0) {
-                    Spacer(modifier = Modifier.width(7.dp))
+                if (dayStats.totalCount > 0) {
+                    Spacer(modifier = Modifier.width(6.dp))
                     Surface(
                         color = KickoffPitchEmerald.copy(alpha = 0.18f),
                         shape = RoundedCornerShape(50),
-                        border = BorderStroke(0.6.dp, KickoffPitchEmerald.copy(alpha = 0.45f))
+                        border = BorderStroke(0.6.dp, KickoffPitchEmerald.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("kickoff_day_total_count_badge")
                     ) {
                         Text(
-                            text = "$activeDayMatchCount",
+                            text = "${dayStats.totalCount}",
                             color = KickoffFloodlightVolt,
                             fontSize = resolveKickoffTextSp(isTv, 9.5f, isBadge = true).sp,
                             fontWeight = FontWeight.ExtraBold,
                             style = TabularNumeralTextStyle,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
+                        )
+                    }
+                }
+                if (hasLiveOnDay) {
+                    Spacer(modifier = Modifier.width(5.dp))
+                    Surface(
+                        color = KickoffLiveCrimson.copy(alpha = 0.20f),
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(0.75.dp, KickoffLiveCrimson.copy(alpha = pulseAlpha)),
+                        modifier = Modifier.testTag("kickoff_day_live_count_badge")
+                    ) {
+                        Text(
+                            text = "● ${dayStats.liveCount} LIVE",
+                            color = KickoffFloodlightWhite,
+                            fontSize = resolveKickoffTextSp(isTv, 9.0f, isBadge = true).sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            style = TabularNumeralTextStyle,
+                            maxLines = 1,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
                         )
                     }
@@ -1916,39 +1897,6 @@ internal fun InstantSevenDayDateStrip(
                 )
             }
         }
-
-        // Quick Return to Today Pill (shown whenever not on TODAY)
-        if (selectedDay != MatchDayTab.TODAY) {
-            Surface(
-                color = KickoffPitchEmerald.copy(alpha = 0.20f),
-                shape = controlShape,
-                border = BorderStroke(1.dp, KickoffPitchEmerald),
-                modifier = Modifier
-                    .height(barHeight)
-                    .clip(controlShape)
-                    .tvFocusableControl(
-                        accentColor = KickoffFloodlightVolt,
-                        shape = controlShape,
-                        onClick = onResetToToday
-                    )
-                    .testTag("kickoff_reset_today_btn")
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .padding(horizontal = if (isTv) 12.dp else 10.dp)
-                ) {
-                    Text(
-                        text = "Today",
-                        color = KickoffFloodlightVolt,
-                        fontSize = if (isTv) 12.sp else 11.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        maxLines = 1
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -1976,7 +1924,10 @@ internal fun KickoffDateSelectorModal(
         val isSelected = day == selectedDay
         val isToday = day == MatchDayTab.TODAY
         val dayMatches = matchesByDay[day].orEmpty()
-        val matchCount = dayMatches.size
+        val dayStats = remember(dayMatches) {
+            computePerDayMatchStats(dayMatches)
+        }
+        val matchCount = dayStats.totalCount
         val activeLeaguesCount = remember(dayMatches) {
             dayMatches.map { it.tournamentId }.distinct().size
         }
@@ -2001,7 +1952,7 @@ internal fun KickoffDateSelectorModal(
                 width = if (isSelected) 1.5.dp else 0.8.dp,
                 color = when {
                     isSelected -> KickoffFloodlightVolt
-                    isToday && liveMatchesCount > 0 -> KickoffLiveCrimson.copy(alpha = 0.7f)
+                    dayStats.liveCount > 0 -> KickoffLiveCrimson.copy(alpha = 0.7f)
                     else -> KickoffEmeraldBorder
                 }
             ),
@@ -2062,7 +2013,7 @@ internal fun KickoffDateSelectorModal(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (isToday && liveMatchesCount > 0) {
+                    if (dayStats.liveCount > 0) {
                         Surface(
                             color = KickoffLiveCrimson.copy(alpha = 0.20f),
                             shape = RoundedCornerShape(50),
@@ -2078,7 +2029,7 @@ internal fun KickoffDateSelectorModal(
                                 )
                                 Spacer(modifier = Modifier.width(3.dp))
                                 Text(
-                                    text = "$liveMatchesCount LIVE",
+                                    text = "${dayStats.liveCount} LIVE",
                                     color = KickoffFloodlightWhite,
                                     fontSize = 9.sp,
                                     fontWeight = FontWeight.ExtraBold
@@ -2107,7 +2058,7 @@ internal fun KickoffDateSelectorModal(
                         )
                     ) {
                         Text(
-                            text = if (day == MatchDayTab.YESTERDAY && dayMatches.isEmpty()) "View" else "${dayMatches.size} Matches",
+                            text = if (day == MatchDayTab.YESTERDAY && dayMatches.isEmpty()) "View" else "${dayStats.totalCount} Matches",
                             color = if (isSelected) KickoffPitchBlack else KickoffFloodlightWhite,
                             fontSize = 10.5.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -2912,27 +2863,6 @@ internal fun resolveTournamentLogoContrastMode(tournamentId: String): Tournament
     }
 }
 
-internal val AdaptiveCrestIvoryPlaque = Color(0xFFF4F7F6)
-
-internal fun usesIvoryAdaptiveCrestPlaque(idOrTeamName: String): Boolean {
-    val key = idOrTeamName.lowercase(Locale.ROOT).trim()
-    if (key in setOf(
-            "bundesliga", "serie_a", "seriea", "saudi_pro", "saudi_pro_league", "spl",
-            "botola_pro", "botola", "caf_cl", "caf_champions_league",
-            "caf_confed", "caf_confederation_cup", "laliga", "la_liga", "uefa_el", "uel"
-        )
-    ) {
-        return true
-    }
-    val darkCrestClubKeywords = listOf(
-        "juventus", "tottenham", "spurs", "newcastle", "valencia",
-        "monchengladbach", "mönchengladbach", "gladbach", "sporting",
-        "al ittihad", "al-ittihad", "udinese", "fulham", "besiktas", "beşiktaş",
-        "paok", "partizan", "sturm graz", "santos", "botafogo", "vasco", "corinthians"
-    )
-    return darkCrestClubKeywords.any { key.contains(it) }
-}
-
 @Composable
 internal fun TournamentLogoMedallion(
     tournamentId: String,
@@ -2951,9 +2881,6 @@ internal fun TournamentLogoMedallion(
     val contrastMode = remember(tournamentId) {
         resolveTournamentLogoContrastMode(tournamentId)
     }
-    val usesIvoryPlaque = remember(tournamentId) {
-        usesIvoryAdaptiveCrestPlaque(tournamentId)
-    }
     val badgeScale by animateFloatAsState(
         targetValue = if (isSelected) 1.08f else 1f,
         animationSpec = spring(
@@ -2962,21 +2889,16 @@ internal fun TournamentLogoMedallion(
         ),
         label = "tournament_logo_scale_$tournamentId"
     )
-    val emblemShape = RoundedCornerShape((sizeDp * 0.28f).coerceIn(6f, 10f).dp)
 
     val renderMonogramFallback: @Composable () -> Unit = {
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier
-                .fillMaxSize()
-                .clip(emblemShape)
-                .background(KickoffCanopyElevated)
-                .border(0.8.dp, accentColor.copy(alpha = 0.45f), emblemShape)
+            modifier = Modifier.size(sizeDp.dp)
         ) {
             Text(
                 text = monogram,
                 color = accentColor,
-                fontSize = (sizeDp * 0.31f).sp,
+                fontSize = (sizeDp * 0.34f).sp,
                 fontWeight = FontWeight.ExtraBold,
                 maxLines = 1
             )
@@ -2993,72 +2915,32 @@ internal fun TournamentLogoMedallion(
             }
     ) {
         if (useCustomVector) {
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(emblemShape)
-            ) {
-                KickoffCustomCompetitionEmblem(
-                    tournamentId = tournamentId,
-                    modifier = Modifier.fillMaxSize()
-                )
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .border(
-                            width = 1.dp,
-                            color = if (isSelected) KickoffFloodlightVolt else accentColor.copy(alpha = 0.72f),
-                            shape = emblemShape
-                        )
-                )
-            }
+            KickoffCustomCompetitionEmblem(
+                tournamentId = tournamentId,
+                modifier = Modifier.size(sizeDp.dp)
+            )
         } else {
-            val plaqueBackgroundColor = if (usesIvoryPlaque && contrastMode != TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
-                AdaptiveCrestIvoryPlaque
-            } else {
-                KickoffCanopyElevated.copy(alpha = 0.72f)
-            }
-            val plaqueBorderColor = if (usesIvoryPlaque && contrastMode != TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
-                accentColor.copy(alpha = 0.45f)
-            } else {
-                Color.White.copy(alpha = 0.14f)
-            }
             val logoColorFilter = if (contrastMode == TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
                 ColorFilter.tint(Color.White.copy(alpha = 0.94f))
             } else {
                 null
             }
-            val imageModifier = Modifier
-                .fillMaxSize()
-                .padding((sizeDp * 0.08f).coerceAtLeast(1.5f).dp)
-
-            // Adaptive Crest Plaque backing with crisp contrast for both dark/multicolor and monochrome emblems
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(emblemShape)
-                    .background(plaqueBackgroundColor)
-                    .border(0.75.dp, plaqueBorderColor, emblemShape)
-            ) {
-                if (logoUrl.isNotBlank()) {
-                    var showFallback by remember(logoUrl) { mutableStateOf(true) }
-                    if (showFallback) {
-                        renderMonogramFallback()
-                    }
-                    AsyncImage(
-                        model = logoUrl,
-                        contentDescription = tournamentName,
-                        contentScale = ContentScale.Fit,
-                        colorFilter = logoColorFilter,
-                        onSuccess = { showFallback = false },
-                        onError = { showFallback = true },
-                        modifier = imageModifier
-                    )
-                } else {
+            if (logoUrl.isNotBlank()) {
+                var showFallback by remember(logoUrl) { mutableStateOf(true) }
+                if (showFallback) {
                     renderMonogramFallback()
                 }
+                AsyncImage(
+                    model = logoUrl,
+                    contentDescription = tournamentName,
+                    contentScale = ContentScale.Fit,
+                    colorFilter = logoColorFilter,
+                    onSuccess = { showFallback = false },
+                    onError = { showFallback = true },
+                    modifier = Modifier.size(sizeDp.dp)
+                )
+            } else {
+                renderMonogramFallback()
             }
         }
     }
@@ -5109,8 +4991,11 @@ private fun TvEightDayDateRibbon(
         allDays.forEach { day ->
             val isSelected = day == selectedDay
             val dayMatches = matchesByDay[day].orEmpty()
-            val dayCount = dayMatches.size
-            val isTodayWithLive = day == MatchDayTab.TODAY && liveCountToday > 0
+            val dayStats = remember(dayMatches) {
+                computePerDayMatchStats(dayMatches)
+            }
+            val dayCount = dayStats.totalCount
+            val hasLiveOnDay = dayStats.liveCount > 0
             val shortLabel = remember(day, tzId) {
                 when (day) {
                     MatchDayTab.YESTERDAY -> "YEST"
@@ -5120,7 +5005,7 @@ private fun TvEightDayDateRibbon(
                 }
             }
             val subLabel = when {
-                isTodayWithLive -> "● $liveCountToday LIVE"
+                hasLiveOnDay -> "$dayCount • ● ${dayStats.liveCount} LIVE"
                 dayCount > 0 -> "$dayCount"
                 else -> "—"
             }
@@ -5128,7 +5013,7 @@ private fun TvEightDayDateRibbon(
             Surface(
                 color = when {
                     isSelected -> KickoffPitchEmerald
-                    isTodayWithLive -> KickoffStadiumForest
+                    hasLiveOnDay -> KickoffStadiumForest
                     else -> KickoffTurfSurface
                 },
                 shape = RoundedCornerShape(10.dp),
@@ -5136,7 +5021,7 @@ private fun TvEightDayDateRibbon(
                     width = if (isSelected) 1.4.dp else 0.85.dp,
                     color = when {
                         isSelected -> KickoffFloodlightVolt
-                        isTodayWithLive -> KickoffLiveCrimson.copy(alpha = 0.72f)
+                        hasLiveOnDay -> KickoffLiveCrimson.copy(alpha = 0.72f)
                         else -> KickoffEmeraldBorder
                     }
                 ),
@@ -5171,7 +5056,7 @@ private fun TvEightDayDateRibbon(
                         text = subLabel,
                         color = when {
                             isSelected -> KickoffPitchBlack.copy(alpha = 0.85f)
-                            isTodayWithLive -> KickoffLiveCrimson
+                            hasLiveOnDay -> KickoffLiveCrimson
                             else -> KickoffMistSilver
                         },
                         fontSize = 12.sp,
@@ -6325,35 +6210,12 @@ fun TeamCrestImage(
     val resolvedUrl = remember(teamName, badgeUrl) {
         FootballRepository.resolveFallbackClubCrestPngUrl(teamName, badgeUrl)
     }
-    val usesIvoryPlaque = remember(teamName) {
-        usesIvoryAdaptiveCrestPlaque(teamName)
-    }
-    val crestPlaqueShape = RoundedCornerShape((sizeDp * 0.28f).coerceIn(6f, 10f).dp)
 
     if (resolvedUrl.isNotBlank()) {
         var showFallback by remember(resolvedUrl) { mutableStateOf(true) }
-        val plaqueModifier = if (usesIvoryPlaque && !showFallback) {
-            Modifier
-                .size(sizeDp.dp)
-                .clip(crestPlaqueShape)
-                .background(AdaptiveCrestIvoryPlaque)
-                .border(0.75.dp, Color.White.copy(alpha = 0.28f), crestPlaqueShape)
-        } else {
-            Modifier
-                .size(sizeDp.dp)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(
-                            Color.White.copy(alpha = 0.24f),
-                            Color.White.copy(alpha = 0.08f),
-                            Color.Transparent
-                        )
-                    )
-                )
-        }
         Box(
             contentAlignment = Alignment.Center,
-            modifier = plaqueModifier
+            modifier = Modifier.size(sizeDp.dp)
         ) {
             if (showFallback) {
                 KickoffCrestShieldPlaceholder(teamName = teamName, size = sizeDp.dp)
@@ -6364,9 +6226,7 @@ fun TeamCrestImage(
                 contentScale = ContentScale.Fit,
                 onSuccess = { showFallback = false },
                 onError = { showFallback = true },
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding((sizeDp * 0.06f).coerceAtLeast(1.2f).dp)
+                modifier = Modifier.size(sizeDp.dp)
             )
         }
     } else {

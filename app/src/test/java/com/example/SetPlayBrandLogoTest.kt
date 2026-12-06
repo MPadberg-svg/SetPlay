@@ -1,7 +1,9 @@
 package com.example
 
+import com.example.ui.components.SetPlaySectionIcon
 import com.example.ui.components.resolveLogoTransitionDurationMs
 import com.example.ui.components.resolveSetPlayLogoSpec
+import com.example.ui.components.resolveSetPlaySectionIcon
 import com.example.ui.theme.resolveSectionPalette
 import com.example.ui.viewmodel.AppScreen
 import java.io.File
@@ -11,11 +13,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Shared SetPlayBrandLogo (L1 Faceted Prism Core) & SectionThemeState Alignment Tests:
- * (a) `resolveSetPlayLogoSpec` derives WCAG-verified accents from `resolveSectionPalette` across all 7 AppScreen values,
- * (b) `resolveLogoTransitionDurationMs` returns `0` when `reducedMotion=true`, `180` on TV, and `240` on Phone,
- * (c) static checks confirming `MainActivity.kt` uses `SetPlayBrandLogo` and `SetPlayCompactEmblem`,
- *     wires wordmark tap to `onNavigateHome()`, and `SetPlayBrandLogo.kt` uses `IntrinsicSize.Max` without `.width(96.dp)`.
+ * Dynamic In-App SetPlayBrandLogo & SectionThemeState Alignment Tests (PH-16 Phase 2 / AND v2.15.0):
+ * (a) `resolveSetPlaySectionIcon` returns 5 distinct icons for HOME, LIVE_TV, MOVIES, SERIES, FAVORITES
+ *     and UTILITY_PLAY for utility screens,
+ * (b) `resolveSetPlayLogoSpec` derives WCAG-verified section wordmark, icon, and accent-bar colors from
+ *     `resolveSectionPalette` across all 7 AppScreen values,
+ * (c) `resolveLogoTransitionDurationMs` returns `0` when `reducedMotion=true`, `180` on TV, and `280` on Phone,
+ * (d) static checks confirming `MainActivity.kt` TopStreamingBar removes the sectionBadgeTitle pill beside
+ *     `SetPlayBrandLogo`, `SetPlayBrandLogo.kt` uses `drawWithCache` and `IntrinsicSize.Max` without `.width(96.dp)`,
+ *     and `gradle.properties` declares `SETPLAY_VERSION_CODE=39` and `SETPLAY_VERSION_NAME=2.15.0`.
  */
 class SetPlayBrandLogoTest {
 
@@ -27,6 +33,40 @@ class SetPlayBrandLogoTest {
         )
         return candidates.firstOrNull { it.exists() }
             ?: error("Could not locate main source file: $relPath")
+    }
+
+    private fun resolveProjectFile(relPath: String): File {
+        val candidates = listOf(
+            File(relPath),
+            File("app/$relPath"),
+            File("../$relPath")
+        )
+        return candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate project file: $relPath")
+    }
+
+    @Test
+    fun resolveSetPlaySectionIcon_mapsFiveDistinctPrimaryIconsAndUtilityPlay() {
+        val primaryScreens = listOf(
+            AppScreen.HOME,
+            AppScreen.LIVE_TV,
+            AppScreen.MOVIES,
+            AppScreen.SERIES,
+            AppScreen.FAVORITES
+        )
+        val primaryIcons = primaryScreens.map { resolveSetPlaySectionIcon(it) }
+        assertEquals(
+            "Expected 5 distinct section icons across the 5 primary screens",
+            5,
+            primaryIcons.toSet().size
+        )
+        assertEquals(SetPlaySectionIcon.KICKOFF_FOOTBALL, resolveSetPlaySectionIcon(AppScreen.HOME))
+        assertEquals(SetPlaySectionIcon.LIVE_BROADCAST, resolveSetPlaySectionIcon(AppScreen.LIVE_TV))
+        assertEquals(SetPlaySectionIcon.MOVIES_CLAPPER, resolveSetPlaySectionIcon(AppScreen.MOVIES))
+        assertEquals(SetPlaySectionIcon.SERIES_STACK, resolveSetPlaySectionIcon(AppScreen.SERIES))
+        assertEquals(SetPlaySectionIcon.FAVORITES_STAR, resolveSetPlaySectionIcon(AppScreen.FAVORITES))
+        assertEquals(SetPlaySectionIcon.UTILITY_PLAY, resolveSetPlaySectionIcon(AppScreen.PLAYLISTS))
+        assertEquals(SetPlaySectionIcon.UTILITY_PLAY, resolveSetPlaySectionIcon(AppScreen.PARENTAL_SETTINGS))
     }
 
     @Test
@@ -45,9 +85,12 @@ class SetPlayBrandLogoTest {
             val spec = resolveSetPlayLogoSpec(screen)
             val palette = resolveSectionPalette(screen)
             assertEquals(expectedLabels[screen], spec.sectionLabel)
+            assertEquals(resolveSetPlaySectionIcon(screen), spec.icon)
+            assertEquals(palette.logoSetColor, spec.logoSetColor)
+            assertEquals(palette.logoPlayColor, spec.logoPlayColor)
             assertEquals(palette.primaryAccent, spec.primaryAccent)
             assertEquals(palette.highlightAccent, spec.highlightAccent)
-            assertEquals(listOf(palette.primaryAccent, palette.highlightAccent), spec.underlineStops)
+            assertEquals(listOf(palette.accentBarStart, palette.accentBarEnd), spec.underlineStops)
         }
     }
 
@@ -56,13 +99,14 @@ class SetPlayBrandLogoTest {
         assertEquals(0, resolveLogoTransitionDurationMs(isTv = false, reducedMotion = true))
         assertEquals(0, resolveLogoTransitionDurationMs(isTv = true, reducedMotion = true))
         assertEquals(180, resolveLogoTransitionDurationMs(isTv = true, reducedMotion = false))
-        assertEquals(240, resolveLogoTransitionDurationMs(isTv = false, reducedMotion = false))
+        assertEquals(280, resolveLogoTransitionDurationMs(isTv = false, reducedMotion = false))
     }
 
     @Test
-    fun staticSourceCheck_mainActivityUsesSetPlayBrandLogoAndFacetedPrismCore() {
+    fun staticSourceCheck_mainActivityAndBrandLogoAndReleaseVersion() {
         val mainActivityText = resolveMainFile("MainActivity.kt").readText()
         val brandLogoText = resolveMainFile("ui/components/SetPlayBrandLogo.kt").readText()
+        val gradleProps = resolveProjectFile("gradle.properties").readText()
 
         assertTrue(
             "Expected MainActivity.kt to render SetPlayBrandLogo",
@@ -84,13 +128,33 @@ class SetPlayBrandLogoTest {
             "Expected TopStreamingBar wordmark tap to call onNavigateHome()",
             mainActivityText.contains("onNavigateHome()")
         )
+
+        val primaryTabBranch = mainActivityText
+            .substringAfter("if (isPrimaryTab) {\n                    SetPlayBrandLogo(")
+            .substringBefore("} else {")
+        assertFalse(
+            "Expected TopStreamingBar primary tab branch to have zero sectionBadgeTitle pill beside SetPlayBrandLogo",
+            primaryTabBranch.contains("sectionBadgeTitle")
+        )
+
         assertTrue(
-            "Expected SetPlayBrandLogo.kt to use L1 Faceted Prism Core inside drawWithCache",
-            brandLogoText.contains("drawWithCache") && brandLogoText.contains("IntrinsicSize.Max")
+            "Expected SetPlayBrandLogo.kt to render SetPlaySectionBrandIcon via drawWithCache and IntrinsicSize.Max",
+            brandLogoText.contains("fun SetPlaySectionBrandIcon(") &&
+                brandLogoText.contains("drawWithCache") &&
+                brandLogoText.contains("IntrinsicSize.Max")
         )
         assertFalse(
             "Expected hardcoded overhanging .width(96.dp) underline to be removed",
             brandLogoText.contains(".width(96.dp)")
+        )
+
+        assertTrue(
+            "Expected SETPLAY_VERSION_CODE=39 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=39")
+        )
+        assertTrue(
+            "Expected SETPLAY_VERSION_NAME=2.15.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.15.0")
         )
     }
 }

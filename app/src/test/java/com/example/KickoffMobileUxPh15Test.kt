@@ -3,10 +3,8 @@ package com.example
 import com.example.data.repository.FootballMatch
 import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchStatus
-import com.example.ui.home.TodayReturnDirection
 import com.example.ui.home.computeLiveProgressFraction
 import com.example.ui.home.filterKickoffMatchesByQuery
-import com.example.ui.home.resolveTodayReturnDirection
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -45,18 +43,6 @@ class KickoffMobileUxPh15Test {
         beinChannelNumberHint = "1",
         kickoffEpochMs = 1_730_000_000_000L
     )
-
-    @Test
-    fun `resolveTodayReturnDirection maps YESTERDAY to RIGHT, TODAY to NONE, and future days to LEFT`() {
-        assertEquals(TodayReturnDirection.RIGHT, resolveTodayReturnDirection(MatchDayTab.YESTERDAY))
-        assertEquals(TodayReturnDirection.NONE, resolveTodayReturnDirection(MatchDayTab.TODAY))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.TOMORROW))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.DAY_PLUS_2))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.DAY_PLUS_3))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.DAY_PLUS_4))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.DAY_PLUS_5))
-        assertEquals(TodayReturnDirection.LEFT, resolveTodayReturnDirection(MatchDayTab.DAY_PLUS_6))
-    }
 
     @Test
     fun `filterKickoffMatchesByQuery matches home, away, competition, and sanitized broadcaster`() {

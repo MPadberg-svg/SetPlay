@@ -13,7 +13,7 @@ import com.example.ui.viewmodel.AppScreen
 
 /**
  * WCAG-verified per-section color tokens for SetPlay's unified surface, floating glass dock,
- * brand prism accents, and pill label contrast.
+ * section-adaptive wordmark ("Set" + "Play"), central section brand icon, and gradient accent bar.
  */
 @Immutable
 data class SectionPaletteTokens(
@@ -21,7 +21,11 @@ data class SectionPaletteTokens(
     val dockGlassSurface: Color,
     val primaryAccent: Color,
     val highlightAccent: Color,
-    val labelOnPill: Color
+    val labelOnPill: Color,
+    val logoSetColor: Color,
+    val logoPlayColor: Color,
+    val accentBarStart: Color,
+    val accentBarEnd: Color
 )
 
 @Immutable
@@ -31,7 +35,11 @@ data class SectionThemeState(
     val dockGlassSurface: Color,
     val primaryAccent: Color,
     val highlightAccent: Color,
-    val labelOnPill: Color
+    val labelOnPill: Color,
+    val logoSetColor: Color,
+    val logoPlayColor: Color,
+    val accentBarStart: Color,
+    val accentBarEnd: Color
 )
 
 fun resolveSectionPalette(screen: AppScreen): SectionPaletteTokens = when (screen) {
@@ -40,35 +48,55 @@ fun resolveSectionPalette(screen: AppScreen): SectionPaletteTokens = when (scree
         dockGlassSurface = Color(0xFF071915),
         primaryAccent = Color(0xFF10B981),
         highlightAccent = Color(0xFFD4FF33),
-        labelOnPill = Color(0xFF070B0A)
+        labelOnPill = Color(0xFF070B0A),
+        logoSetColor = Color(0xFFECFDF5),
+        logoPlayColor = Color(0xFFA3E635),
+        accentBarStart = Color(0xFF10B981),
+        accentBarEnd = Color(0xFFD4FF33)
     )
     AppScreen.LIVE_TV -> SectionPaletteTokens(
         baseSurface = Color(0xFF1F313B),
         dockGlassSurface = Color(0xFF241016),
         primaryAccent = Color(0xFFFF4D5E),
         highlightAccent = Color(0xFFF5B041),
-        labelOnPill = Color(0xFFFFFFFF)
+        labelOnPill = Color(0xFFFFFFFF),
+        logoSetColor = Color(0xFFFFF1F2),
+        logoPlayColor = Color(0xFFFF6B7A),
+        accentBarStart = Color(0xFFFF4D5E),
+        accentBarEnd = Color(0xFFF5B041)
     )
     AppScreen.MOVIES -> SectionPaletteTokens(
         baseSurface = Color(0xFF213A58),
         dockGlassSurface = Color(0xFF0B1B2E),
         primaryAccent = Color(0xFF09D1C7),
         highlightAccent = Color(0xFF46DFB1),
-        labelOnPill = Color(0xFF07131A)
+        labelOnPill = Color(0xFF07131A),
+        logoSetColor = Color(0xFFECFEFF),
+        logoPlayColor = Color(0xFF38BDF8),
+        accentBarStart = Color(0xFF09D1C7),
+        accentBarEnd = Color(0xFF46DFB1)
     )
     AppScreen.SERIES -> SectionPaletteTokens(
         baseSurface = Color(0xFF113B3A),
         dockGlassSurface = Color(0xFF09201F),
         primaryAccent = Color(0xFF4CD4CF),
         highlightAccent = Color(0xFFB7E6E5),
-        labelOnPill = Color(0xFF071A1A)
+        labelOnPill = Color(0xFF071A1A),
+        logoSetColor = Color(0xFFF0FDFA),
+        logoPlayColor = Color(0xFF5EEAD4),
+        accentBarStart = Color(0xFF4CD4CF),
+        accentBarEnd = Color(0xFFB7E6E5)
     )
     AppScreen.FAVORITES -> SectionPaletteTokens(
         baseSurface = Color(0xFF051F20),
         dockGlassSurface = Color(0xFF0A1E19),
         primaryAccent = Color(0xFF8EB69B),
         highlightAccent = Color(0xFFF6E8C8),
-        labelOnPill = Color(0xFF071412)
+        labelOnPill = Color(0xFF071412),
+        logoSetColor = Color(0xFFFEFCE8),
+        logoPlayColor = Color(0xFFEAB308),
+        accentBarStart = Color(0xFF8EB69B),
+        accentBarEnd = Color(0xFFF6E8C8)
     )
     AppScreen.PLAYLISTS,
     AppScreen.PARENTAL_SETTINGS -> SectionPaletteTokens(
@@ -76,13 +104,17 @@ fun resolveSectionPalette(screen: AppScreen): SectionPaletteTokens = when (scree
         dockGlassSurface = Color(0xFF141619),
         primaryAccent = Color(0xFFD4A238),
         highlightAccent = Color(0xFFF6E8C8),
-        labelOnPill = Color(0xFF141619)
+        labelOnPill = Color(0xFF141619),
+        logoSetColor = Color(0xFFF8FAFC),
+        logoPlayColor = Color(0xFFD4A238),
+        accentBarStart = Color(0xFFD4A238),
+        accentBarEnd = Color(0xFFF6E8C8)
     )
 }
 
 fun resolveSectionThemeDurationMs(isTv: Boolean, reducedMotion: Boolean): Int {
     if (reducedMotion) return 0
-    return if (isTv) 180 else 240
+    return if (isTv) 180 else 280
 }
 
 private fun SectionPaletteTokens.toState(screen: AppScreen): SectionThemeState = SectionThemeState(
@@ -91,7 +123,11 @@ private fun SectionPaletteTokens.toState(screen: AppScreen): SectionThemeState =
     dockGlassSurface = dockGlassSurface,
     primaryAccent = primaryAccent,
     highlightAccent = highlightAccent,
-    labelOnPill = labelOnPill
+    labelOnPill = labelOnPill,
+    logoSetColor = logoSetColor,
+    logoPlayColor = logoPlayColor,
+    accentBarStart = accentBarStart,
+    accentBarEnd = accentBarEnd
 )
 
 val LocalSectionTheme = compositionLocalOf {
@@ -100,7 +136,7 @@ val LocalSectionTheme = compositionLocalOf {
 
 /**
  * Single coordinated `updateTransition(currentScreen)` driving all section palette colors in lockstep
- * (240ms Mobile / 180ms TV / 0ms reducedMotion).
+ * (280ms Mobile / 180ms TV / 0ms reducedMotion).
  */
 @Composable
 fun rememberSectionThemeState(
@@ -140,12 +176,36 @@ fun rememberSectionThemeState(
         label = "section_label_on_pill"
     ) { screen -> resolveSectionPalette(screen).labelOnPill }
 
+    val logoSetColor by transition.animateColor(
+        transitionSpec = { tween(durationMillis = durationMs) },
+        label = "section_logo_set_color"
+    ) { screen -> resolveSectionPalette(screen).logoSetColor }
+
+    val logoPlayColor by transition.animateColor(
+        transitionSpec = { tween(durationMillis = durationMs) },
+        label = "section_logo_play_color"
+    ) { screen -> resolveSectionPalette(screen).logoPlayColor }
+
+    val accentBarStart by transition.animateColor(
+        transitionSpec = { tween(durationMillis = durationMs) },
+        label = "section_accent_bar_start"
+    ) { screen -> resolveSectionPalette(screen).accentBarStart }
+
+    val accentBarEnd by transition.animateColor(
+        transitionSpec = { tween(durationMillis = durationMs) },
+        label = "section_accent_bar_end"
+    ) { screen -> resolveSectionPalette(screen).accentBarEnd }
+
     return SectionThemeState(
         screen = currentScreen,
         baseSurface = baseSurface,
         dockGlassSurface = dockGlassSurface,
         primaryAccent = primaryAccent,
         highlightAccent = highlightAccent,
-        labelOnPill = labelOnPill
+        labelOnPill = labelOnPill,
+        logoSetColor = logoSetColor,
+        logoPlayColor = logoPlayColor,
+        accentBarStart = accentBarStart,
+        accentBarEnd = accentBarEnd
     )
 }

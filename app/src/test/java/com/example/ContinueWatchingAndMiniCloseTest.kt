@@ -115,7 +115,7 @@ class ContinueWatchingAndMiniCloseTest {
     }
 
     @Test
-    fun `MainActivity removes mini player undo snackbar and gradle properties declares 38 and 2_14_0`() {
+    fun `MainActivity removes mini player undo snackbar and gradle properties declares 39 and 2_15_0`() {
         val mainActivitySrc = resolveProjectFile("src/main/java/com/example/MainActivity.kt").readText()
         assertFalse(
             "Expected mini_player_undo_snackbar removed from MainActivity.kt",
@@ -134,12 +134,12 @@ class ContinueWatchingAndMiniCloseTest {
 
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=38 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=38")
+            "Expected SETPLAY_VERSION_CODE=39 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=39")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.14.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.14.0")
+            "Expected SETPLAY_VERSION_NAME=2.15.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.15.0")
         )
     }
 }

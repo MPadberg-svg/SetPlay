@@ -13,12 +13,10 @@ import com.example.data.repository.ProviderAuthorityEngine
 import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.UserZoneRegistry
 import com.example.data.repository.formatDynamicKickoffTime
-import com.example.ui.home.AdaptiveCrestIvoryPlaque
 import com.example.ui.home.hasCustomCompetitionVectorEmblem
 import com.example.ui.home.parseHalfTimePairFromLabel
 import com.example.ui.home.resolveCompetitionAccentColor
 import com.example.ui.home.shouldDisplayHalfTimeScore
-import com.example.ui.home.usesIvoryAdaptiveCrestPlaque
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -268,11 +266,5 @@ class KickoffTimezoneAndAuthorityPh15Test {
 
         assertEquals(Color(0xFFF5C451), resolveCompetitionAccentColor("caf_cl"))
         assertEquals(Color(0xFF14B8A6), resolveCompetitionAccentColor("caf_confed"))
-
-        assertEquals(Color(0xFFF4F7F6), AdaptiveCrestIvoryPlaque)
-        assertTrue(usesIvoryAdaptiveCrestPlaque("bundesliga"))
-        assertTrue(usesIvoryAdaptiveCrestPlaque("caf_cl"))
-        assertTrue(usesIvoryAdaptiveCrestPlaque("Juventus"))
-        assertTrue(usesIvoryAdaptiveCrestPlaque("Tottenham Hotspur"))
     }
 }

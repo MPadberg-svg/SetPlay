@@ -9482,7 +9482,7 @@ class TvSyncDeviceSeparationComposeTest {
         ).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertDoesNotExist()
 
-        // Step backward to YESTERDAY -> Today reset pill appears
+        // Step backward to YESTERDAY -> zero Today reset pill (balanced < and > layout)
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_prev_day_btn")).performClick()
         composeTestRule.waitForIdle()
         assertEquals(com.example.data.repository.MatchDayTab.YESTERDAY, selectedDayState.value)
@@ -9491,15 +9491,15 @@ class TvSyncDeviceSeparationComposeTest {
                 com.example.data.repository.MatchDayTab.YESTERDAY.getCompactNavigatorLabel(tzId)
             )
         ).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertDoesNotExist()
 
         // Boundary check: clicking prev on YESTERDAY does not crash or change day
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_prev_day_btn")).performClick()
         composeTestRule.waitForIdle()
         assertEquals(com.example.data.repository.MatchDayTab.YESTERDAY, selectedDayState.value)
 
-        // Tap quick Today reset pill -> returns to TODAY and hides reset pill
-        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).performClick()
+        // Step forward back to TODAY via next day button
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_next_day_btn")).performClick()
         composeTestRule.waitForIdle()
         assertEquals(com.example.data.repository.MatchDayTab.TODAY, selectedDayState.value)
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertDoesNotExist()
@@ -9516,7 +9516,7 @@ class TvSyncDeviceSeparationComposeTest {
                 com.example.data.repository.MatchDayTab.DAY_PLUS_2.getCompactNavigatorLabel(tzId)
             )
         ).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_reset_today_btn")).assertDoesNotExist()
 
         // Tapping center calendar pill opens modal
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("kickoff_date_selector_btn")).performClick()

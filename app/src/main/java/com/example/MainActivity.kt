@@ -1865,37 +1865,6 @@ fun TopStreamingBar(
                             }
                         }
                     )
-
-                    if (currentScreen != AppScreen.HOME) {
-                        Spacer(modifier = Modifier.width(10.dp))
-
-                        Surface(
-                            color = sectionPrimaryAccent.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(0.8.dp, sectionPrimaryAccent.copy(alpha = 0.55f))
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(5.5.dp)
-                                        .clip(CircleShape)
-                                        .background(sectionPrimaryAccent)
-                                )
-                                Spacer(modifier = Modifier.width(5.dp))
-                                Text(
-                                    text = sectionBadgeTitle,
-                                    color = Color.White,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    letterSpacing = 0.5.sp,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
                 } else {
                     val utilityTitle = when (currentScreen) {
                         AppScreen.PLAYLISTS -> "Xtream Accounts"
