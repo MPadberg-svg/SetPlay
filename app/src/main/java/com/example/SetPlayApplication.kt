@@ -6,11 +6,15 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import coil.ImageLoader
 import coil.ImageLoaderFactory
+import coil.decode.SvgDecoder
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.data.remote.WyzieSubtitleService
+import com.example.data.repository.FootballRepository
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
+import okhttp3.OkHttpClient
+import java.util.concurrent.TimeUnit
 
 class SetPlayApplication : Application(), ImageLoaderFactory {
 
@@ -31,7 +35,27 @@ class SetPlayApplication : Application(), ImageLoaderFactory {
         val isTvOrLowRam = EditionResolver.resolveEdition(this) == SetPlayEdition.TV ||
             activityManager?.isLowRamDevice == true
 
+        val imageHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val original = chain.request()
+                val reqBuilder = original.newBuilder()
+                if (original.header("User-Agent").isNullOrBlank()) {
+                    reqBuilder.header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
+                }
+                if (original.header("Accept").isNullOrBlank()) {
+                    reqBuilder.header("Accept", "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8")
+                }
+                chain.proceed(reqBuilder.build())
+            }
+            .build()
+
         return ImageLoader.Builder(this)
+            .okHttpClient(imageHttpClient)
+            .components {
+                add(SvgDecoder.Factory())
+            }
             .memoryCache {
                 MemoryCache.Builder(this)
                     .maxSizePercent(if (isTvOrLowRam) 0.10 else 0.18)

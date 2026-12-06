@@ -52,6 +52,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -71,7 +72,10 @@ import com.example.ui.theme.FavoritesPaleMint
 import com.example.ui.theme.FavoritesSagePrimary
 import com.example.ui.theme.PaleGold
 import com.example.ui.theme.luxuryFocusableCard
+import com.example.ui.tv.TvFavoritesGridScreen
 import com.example.ui.viewmodel.MainViewModel
+import com.example.util.EditionResolver
+import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
 
 @Composable
@@ -119,7 +123,23 @@ fun FavoritesScreen(
         return
     }
 
+    val context = LocalContext.current
+    val editionOverride by viewModel.editionOverride.collectAsStateWithLifecycle()
+    val activeEdition = remember(editionOverride, context) {
+        EditionResolver.resolveEdition(context)
+    }
+
     val favorites by viewModel.favorites.collectAsStateWithLifecycle()
+    if (activeEdition == SetPlayEdition.TV) {
+        TvFavoritesGridScreen(
+            favorites = favorites,
+            onStreamClick = onStreamClick,
+            onToggleFavorite = onToggleFavorite,
+            modifier = modifier
+        )
+        return
+    }
+
     var selectedFilter by remember { mutableStateOf<String?>(null) } // null = All, "live", "movie", "series"
     var searchQuery by remember { mutableStateOf("") }
 

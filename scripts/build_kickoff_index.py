@@ -236,6 +236,22 @@ _FALLBACK_CLUB_ALIASES: dict[str, str] = {
     "sporting gijon": "sporting_gijon",
 }
 
+SECOND_TIER_SANDBOX_CLUB_KEYWORDS: tuple[str, ...] = (
+    "schalke", "elversberg", "coventry", "kaiserslautern", "paderborn",
+    "hannover", "karlsruher", "darmstadt", "greuther", "magdeburg",
+    "hertha", "nurnberg", "nürnberg", "braunschweig", "ulm",
+    "munster", "münster", "regensburg", "sunderland", "sheffield wed",
+    "middlesbrough", "west brom", "blackburn", "watford", "norwich",
+    "bristol city", "millwall", "swansea", "stoke", "hull city",
+    "preston", "qpr", "portsmouth", "oxford utd", "derby county",
+    "luton", "cardiff", "plymouth",
+)
+
+
+def is_second_tier_sandbox_fixture(home_name: str, away_name: str) -> bool:
+    combined = f"{home_name} {away_name}".lower()
+    return any(keyword in combined for keyword in SECOND_TIER_SANDBOX_CLUB_KEYWORDS)
+
 
 def _fold_arabic(text: str) -> str:
     cleaned = re.sub(r"[\u064B-\u065F\u0670]", "", text)
@@ -757,11 +773,11 @@ def merge_fixtures(existing: dict[str, Any], incoming: dict[str, Any]) -> dict[s
 def build_schedule_window() -> dict[str, Any]:
     now_utc = dt.datetime.now(tz=dt.timezone.utc)
     today_date = now_utc.date()
-    start_date = today_date - dt.timedelta(days=1)
-    end_date = today_date + dt.timedelta(days=6)
+    start_date = today_date - dt.timedelta(days=2)
+    end_date = today_date + dt.timedelta(days=7)
     window_dates = {
         (start_date + dt.timedelta(days=offset)).isoformat()
-        for offset in range(8)
+        for offset in range(10)
     }
 
     window_start = start_date.isoformat()
@@ -774,6 +790,11 @@ def build_schedule_window() -> dict[str, Any]:
     def ingest(records: list[tuple[str, dict[str, Any]]]) -> None:
         for iso_date, fixture in records:
             if iso_date not in days_map:
+                continue
+            if is_second_tier_sandbox_fixture(
+                str(fixture.get("homeTeam", "")),
+                str(fixture.get("awayTeam", "")),
+            ):
                 continue
             cid = fixture["canonicalId"]
             existing = days_map[iso_date].get(cid)

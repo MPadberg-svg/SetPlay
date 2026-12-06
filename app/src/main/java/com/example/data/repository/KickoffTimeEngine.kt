@@ -266,6 +266,83 @@ object KickoffTimeEngine {
     }
 
     /**
+     * Resolves the UTC offset in minutes for [timeZoneId] at [epochMs].
+     */
+    fun getZoneOffsetMinutes(
+        epochMs: Long,
+        timeZoneId: String,
+        manualOffsetMinutes: Int = 0,
+        deviceTzVersion: String = resolveDeviceTzDataVersion()
+    ): Int {
+        return resolveOffsetMillis(
+            timeZoneId = timeZoneId,
+            epochMs = epochMs,
+            manualOffsetMinutes = manualOffsetMinutes,
+            deviceTzVersion = deviceTzVersion
+        ) / MILLIS_PER_MINUTE
+    }
+
+    /**
+     * Returns true iff [kickoffEpochMs] falls within `[localDayStartUtcMs, localDayEndUtcMsExclusive)`
+     * for [localIsoDate] in [timeZoneId] (+ [manualOffsetMinutes]).
+     */
+    fun isEpochInLocalDay(
+        kickoffEpochMs: Long,
+        localIsoDate: String,
+        timeZoneId: String = java.time.ZoneId.systemDefault().id,
+        manualOffsetMinutes: Int = 0,
+        deviceTzVersion: String = resolveDeviceTzDataVersion()
+    ): Boolean {
+        if (kickoffEpochMs <= 0L || localIsoDate.isBlank()) return false
+        val (startUtcMs, endUtcMsExclusive) = computeLocalDayUtcRange(
+            localIsoDate = localIsoDate,
+            timeZoneId = timeZoneId,
+            manualOffsetMinutes = manualOffsetMinutes,
+            deviceTzVersion = deviceTzVersion
+        )
+        return kickoffEpochMs in startUtcMs until endUtcMsExclusive
+    }
+
+    /**
+     * Resolves the [MatchDayTab] corresponding to [kickoffEpochMs] relative to [nowEpochMs]
+     * in [timeZoneId] (+ [manualOffsetMinutes]).
+     */
+    fun resolveDayTabForEpoch(
+        kickoffEpochMs: Long,
+        nowEpochMs: Long = System.currentTimeMillis(),
+        timeZoneId: String = java.time.ZoneId.systemDefault().id,
+        manualOffsetMinutes: Int = 0,
+        deviceTzVersion: String = resolveDeviceTzDataVersion()
+    ): MatchDayTab {
+        if (kickoffEpochMs <= 0L) return MatchDayTab.TODAY
+        val todayLocalIso = formatLocalIsoDate(nowEpochMs, timeZoneId, manualOffsetMinutes, deviceTzVersion)
+        val matchLocalIso = formatLocalIsoDate(kickoffEpochMs, timeZoneId, manualOffsetMinutes, deviceTzVersion)
+        val dayDiff = runCatching {
+            val todayDate = java.time.LocalDate.parse(todayLocalIso)
+            val matchDate = java.time.LocalDate.parse(matchLocalIso)
+            java.time.temporal.ChronoUnit.DAYS.between(todayDate, matchDate).toInt()
+        }.getOrDefault(0)
+        return when {
+            dayDiff <= -1 -> MatchDayTab.YESTERDAY
+            dayDiff == 0 -> MatchDayTab.TODAY
+            dayDiff == 1 -> MatchDayTab.TOMORROW
+            dayDiff == 2 -> MatchDayTab.DAY_PLUS_2
+            dayDiff == 3 -> MatchDayTab.DAY_PLUS_3
+            dayDiff == 4 -> MatchDayTab.DAY_PLUS_4
+            else -> MatchDayTab.DAY_PLUS_5
+        }
+    }
+
+    /**
+     * Formats [epochMs] into UTC ISO date `"yyyy-MM-dd"`.
+     */
+    fun formatUtcIsoDate(epochMs: Long): String {
+        return SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("UTC")
+        }.format(Date(epochMs))
+    }
+
+    /**
      * Formats [offsetMillis] into a canonical GMT offset badge (`"GMT+0"`, `"GMT+3"`, `"GMT-6"`, `"GMT+5:30"`).
      */
     fun formatOffsetLabel(offsetMillis: Int): String {

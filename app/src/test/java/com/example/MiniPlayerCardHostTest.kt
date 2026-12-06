@@ -195,9 +195,5 @@ class MiniPlayerCardHostTest {
             "Expected editionPolicy.allowInAppPip guard in MainActivity.kt",
             mainActivitySrc.contains("if (editionPolicy.allowInAppPip && playerUiState.currentStream != null)")
         )
-        assertTrue(
-            "Expected mini_player_undo_snackbar in MainActivity.kt",
-            mainActivitySrc.contains("mini_player_undo_snackbar")
-        )
     }
 }

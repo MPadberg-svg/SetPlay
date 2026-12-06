@@ -391,8 +391,10 @@ data class UserCountryZone(
     }
 
     /**
-     * Converts a kickoff time formatted in Morocco reference timezone (`GMT+1`, i.e., UTC+60m, e.g. `"20:00"`)
-     * into this Country Zone's local `HH:mm` time, respecting Winter vs. Summer time ([mode] and [epochMs]).
+     * Converts a kickoff time formatted in Morocco reference timezone (`Africa/Casablanca`)
+     * into this Country Zone's local `HH:mm` time, respecting [mode] and [epochMs].
+     * In [SeasonTimeMode.AUTO], resolves Morocco's offset dynamically via [KickoffTimeEngine]
+     * (0 minutes post-2026-09-20 under tzdata 2026c) so post-2026c times never shift by -1h.
      */
     fun convertMoroccoTimeToZoneTime(
         moroccoTimeHHmm: String,
@@ -405,7 +407,10 @@ data class UserCountryZone(
         val hour = parts[0].filter { it.isDigit() }.toIntOrNull() ?: return cleaned
         val minute = parts[1].take(2).filter { it.isDigit() }.toIntOrNull() ?: return cleaned
 
-        val referenceMoroccoOffsetMinutes = 60 // Reference time is always GMT+1 (+60 mins)
+        val referenceMoroccoOffsetMinutes = when (mode) {
+            SeasonTimeMode.AUTO -> KickoffTimeEngine.getZoneOffsetMinutes(epochMs, "Africa/Casablanca")
+            SeasonTimeMode.WINTER, SeasonTimeMode.SUMMER -> 60
+        }
         val targetOffsetMinutes = getEffectiveOffsetMinutes(mode = mode, epochMs = epochMs)
         val diffMinutes = targetOffsetMinutes - referenceMoroccoOffsetMinutes
 

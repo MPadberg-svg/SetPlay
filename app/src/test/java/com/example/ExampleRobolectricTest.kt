@@ -3701,7 +3701,7 @@ class TvSyncDeviceSeparationComposeTest {
             enricher.buildApiSportsPlayerPhotoUrl(278L)
         )
         assertEquals(
-            "https://api.sofascore.com/api/v1/player/814594/image",
+            "",
             enricher.buildSofascorePlayerPhotoUrl(814594L)
         )
         assertEquals(
@@ -3743,7 +3743,7 @@ class TvSyncDeviceSeparationComposeTest {
         val (sofaStarters, _) = enricher.parseSofascoreSideEntries(sofascoreSideJson)
         assertEquals(1, sofaStarters.size)
         val hakimiEntry = sofaStarters.first()
-        assertEquals("https://api.sofascore.com/api/v1/player/814594/image", hakimiEntry.photoUrl)
+        assertEquals("", hakimiEntry.photoUrl)
         assertEquals(90, hakimiEntry.minutesPlayed)
         assertEquals(4, hakimiEntry.shotsTotal)
         assertEquals(2, hakimiEntry.shotsOnTarget)
@@ -5043,8 +5043,8 @@ class TvSyncDeviceSeparationComposeTest {
         assertEquals(com.example.ui.theme.CompUelOrange, com.example.ui.home.resolveCompetitionAccentColor("uefa_el"))
         assertEquals(com.example.ui.theme.CompEplViolet, com.example.ui.home.resolveCompetitionAccentColor("epl"))
         assertEquals(com.example.ui.theme.CompBotolaCrimson, com.example.ui.home.resolveCompetitionAccentColor("botola_pro"))
-        assertEquals(com.example.ui.theme.CompCafEmerald, com.example.ui.home.resolveCompetitionAccentColor("caf_cl"))
-        assertEquals(com.example.ui.theme.CompCafEmerald, com.example.ui.home.resolveCompetitionAccentColor("caf_confed"))
+        assertEquals(Color(0xFFF5C451), com.example.ui.home.resolveCompetitionAccentColor("caf_cl"))
+        assertEquals(Color(0xFF14B8A6), com.example.ui.home.resolveCompetitionAccentColor("caf_confed"))
         assertEquals(com.example.ui.theme.CompIntlGold, com.example.ui.home.resolveCompetitionAccentColor("intl_friendlies"))
         assertEquals(com.example.ui.theme.CompIntlGold, com.example.ui.home.resolveCompetitionAccentColor("intl_official"))
 
@@ -5689,8 +5689,8 @@ class TvSyncDeviceSeparationComposeTest {
         // 2. Custom Competition Vector Emblem Registry (hasCustomCompetitionVectorEmblem)
         assertTrue(com.example.ui.home.hasCustomCompetitionVectorEmblem("intl_official"))
         assertTrue(com.example.ui.home.hasCustomCompetitionVectorEmblem("intl_friendly"))
-        assertTrue(com.example.ui.home.hasCustomCompetitionVectorEmblem("caf_cl"))
-        assertTrue(com.example.ui.home.hasCustomCompetitionVectorEmblem("caf_confed"))
+        assertFalse(com.example.ui.home.hasCustomCompetitionVectorEmblem("caf_cl"))
+        assertFalse(com.example.ui.home.hasCustomCompetitionVectorEmblem("caf_confed"))
         assertFalse(com.example.ui.home.hasCustomCompetitionVectorEmblem("uefa_cl"))
     }
 

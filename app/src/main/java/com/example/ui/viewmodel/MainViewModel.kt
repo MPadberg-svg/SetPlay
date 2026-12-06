@@ -19,6 +19,7 @@ import com.example.data.repository.KickoffSourceHealthState
 import com.example.data.repository.LiveScoreSyncState
 import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchFullDossier
+import com.example.data.repository.MatchLineupsData
 import com.example.data.repository.MatchStatus
 import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.SyncProgress
@@ -770,7 +771,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _isLoadingMatches.value = true
             try {
                 val updatedMap = coroutineScope {
-                    MatchDayTab.forwardTimelineTabs.map { tab ->
+                    MatchDayTab.ALL_NAVIGABLE_DAYS.map { tab ->
                         async {
                             val fetcher = dayMatchesFetcherOverrideForTesting
                             val list = if (fetcher != null) {
@@ -1560,6 +1561,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun openMatchCenterDossier(match: FootballMatch) {
+        if (_selectedMatchDossier.value?.match?.matchId != match.matchId) {
+            _selectedMatchDossier.value = MatchFullDossier(
+                match = match,
+                halfTimeScoreLabel = match.halfTimeScore?.let { "HT $it" } ?: "HT - : -",
+                fullTimeScoreLabel = null,
+                refereeName = "",
+                attendanceLabel = "",
+                pitchConditionLabel = "",
+                timelineEvents = emptyList(),
+                lineups = MatchLineupsData(
+                    isConfirmed = false,
+                    homeFormation = "",
+                    awayFormation = "",
+                    homeCoach = "",
+                    awayCoach = "",
+                    homeStartingXI = emptyList(),
+                    awayStartingXI = emptyList(),
+                    homeBench = emptyList(),
+                    awayBench = emptyList(),
+                    missingPlayers = emptyList()
+                ),
+                stats = emptyList(),
+                homeFormLast5 = emptyList(),
+                awayFormLast5 = emptyList(),
+                h2hMeetings = emptyList(),
+                standingsTable = emptyList(),
+                menaBroadcastGuide = emptyList(),
+                countryZone = _selectedCountryZone.value,
+                seasonTimeMode = _selectedSeasonTimeMode.value
+            )
+        }
         viewModelScope.launch {
             _isLoadingMatchDossier.value = true
             try {
@@ -1569,6 +1601,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _isLoadingMatchDossier.value = false
             }
         }
+    }
+
+    fun refreshActiveMatchDossier() {
+        val currentMatch = _selectedMatchDossier.value?.match ?: return
+        openMatchCenterDossier(currentMatch)
     }
 
     fun closeMatchCenterDossier() {

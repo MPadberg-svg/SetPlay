@@ -103,6 +103,13 @@ enum class LineupAvailability {
     UNAVAILABLE
 }
 
+enum class LineupStatus {
+    CONFIRMED,
+    PREDICTED,
+    PROBABLE_SQUAD,
+    UNAVAILABLE
+}
+
 enum class ChannelConfidence {
     CONFIRMED,
     INFERRED,
@@ -111,8 +118,8 @@ enum class ChannelConfidence {
 
 data class MatchLineupsData(
     val isConfirmed: Boolean,     // true = "CONFIRMED XI", false = "UNCONFIRMED" or "UNAVAILABLE"
-    val homeFormation: String,    // e.g. "4-3-3"
-    val awayFormation: String,    // e.g. "4-2-3-1"
+    val homeFormation: String,    // e.g. "4-3-3" or "" when upstream formation is absent
+    val awayFormation: String,    // e.g. "4-2-3-1" or "" when upstream formation is absent
     val homeCoach: String,
     val awayCoach: String,
     val homeStartingXI: List<PitchPlayerNode>,
@@ -131,6 +138,12 @@ data class MatchLineupsData(
         LineupAvailability.UNCONFIRMED
     } else {
         LineupAvailability.UNAVAILABLE
+    },
+    val lineupStatus: LineupStatus = when {
+        isConfirmed -> LineupStatus.CONFIRMED
+        availability == LineupAvailability.UNAVAILABLE -> LineupStatus.UNAVAILABLE
+        homeStartingXI.isNotEmpty() || awayStartingXI.isNotEmpty() -> LineupStatus.PREDICTED
+        else -> LineupStatus.UNAVAILABLE
     }
 )
 
@@ -668,7 +681,7 @@ class MatchCenterEnricher(
                 return node.copy(photoUrl = cached)
             }
 
-            // 5. Fallback `searchplayers.php` with separate starter (11) vs bench (4) budgets and concurrency throttle
+            // 5. Fallback scoped photo lookup with separate starter (11) vs bench (4) budgets and concurrency throttle
             if (fallbackCounter.incrementAndGet() <= maxSearchBudget) {
                 val fetched = searchSemaphore.withPermit {
                     sportsDbPhotoFetcher(node.name)
@@ -718,32 +731,9 @@ class MatchCenterEnricher(
     internal fun fetchPlayerPhotoFromSportsDb(playerName: String, scopeKey: String = ""): String {
         val cleanKey = normalizePlayerNameForMatch(playerName)
         if (cleanKey.isBlank() || cleanKey.startsWith("player ") || cleanKey.contains("#")) return ""
-        val cached = resolveCuratedOrCachedPlayerPhoto(playerName, scopeKey = scopeKey)
-        if (cached.isNotBlank()) return cached
-
-        val encoded = java.net.URLEncoder.encode(playerName.trim(), "UTF-8")
-        val json = runCatching {
-            fetchTheSportsDbJson("${FootballRepository.THESPORTSDB_BASE_URL}/searchplayers.php?p=$encoded")
-        }.getOrNull()
-
-        val players = json?.optJSONArray("player")
-        if (players != null) {
-            for (i in 0 until players.length()) {
-                val p = players.optJSONObject(i) ?: continue
-                val sport = p.optString("strSport", "Soccer")
-                if (!sport.equals("Soccer", ignoreCase = true)) continue
-                val photo = p.optString("strCutout", "").takeIf { it.startsWith("http") }
-                    ?: p.optString("strThumb", "").takeIf { it.startsWith("http") }
-                    ?: p.optString("strRender", "").takeIf { it.startsWith("http") }
-                    ?: ""
-                if (photo.isNotBlank()) {
-                    cachePlayerPhoto(playerName, photo, scopeKey = scopeKey)
-                    return photo
-                }
-            }
-        }
-        // Never cache empty "" strings on network failure or miss!
-        return ""
+        // Unscoped name-only player portrait network lookups were intentionally removed (T-059)
+        // to prevent misattributing portraits across namesakes and burning rate limits.
+        return resolveCuratedOrCachedPlayerPhoto(playerName, scopeKey = scopeKey)
     }
 
     private fun fetchJsonWithBrowserHeaders(urlStr: String): JSONObject? {
@@ -1209,10 +1199,47 @@ class MatchCenterEnricher(
         return starters to bench
     }
 
+    internal fun extractEspnSubstitutionMinutes(espnSummaryJson: JSONObject?): Map<String, String> {
+        if (espnSummaryJson == null) return emptyMap()
+        val keyEvents = espnSummaryJson.optJSONArray("keyEvents")
+            ?: espnSummaryJson.optJSONObject("header")
+                ?.optJSONArray("competitions")
+                ?.optJSONObject(0)
+                ?.optJSONArray("details")
+            ?: return emptyMap()
+
+        val minutesByPlayer = mutableMapOf<String, String>()
+        for (i in 0 until keyEvents.length()) {
+            val ev = keyEvents.optJSONObject(i) ?: continue
+            val typeText = ev.optJSONObject("type")?.optString("text", "").orEmpty()
+            if (!typeText.contains("Substitution", ignoreCase = true)) continue
+            val clockDisplay = ev.optJSONObject("clock")
+                ?.optString("displayValue", "")
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: continue
+
+            val participants = ev.optJSONArray("participants") ?: ev.optJSONArray("athletesInvolved") ?: continue
+            for (pIdx in 0 until participants.length()) {
+                val pObj = participants.optJSONObject(pIdx) ?: continue
+                val athleteObj = pObj.optJSONObject("athlete")
+                val name = athleteObj?.optString("displayName", "")?.ifBlank {
+                    athleteObj.optString("fullName", "")
+                } ?: pObj.optString("displayName", "")
+                val norm = normalizePlayerNameForMatch(name)
+                if (norm.isNotBlank()) {
+                    minutesByPlayer[norm] = clockDisplay
+                }
+            }
+        }
+        return minutesByPlayer
+    }
+
     private fun parseEspnRosterEntries(
         rosterObj: JSONObject?,
         defaultGoalkeeper: Pair<String, Int>? = null,
-        teamName: String = ""
+        teamName: String = "",
+        subMinutesByPlayer: Map<String, String> = emptyMap()
     ): Pair<List<RawPlayerEntry>, List<RawPlayerEntry>> {
         val starters = mutableListOf<RawPlayerEntry>()
         val bench = mutableListOf<RawPlayerEntry>()
@@ -1262,6 +1289,7 @@ class MatchCenterEnricher(
 
             val subbedOut = item.optBoolean("subbedOut", false)
             val subbedIn = item.optBoolean("subbedIn", false)
+            val realSubMinute = subMinutesByPlayer[normalizePlayerNameForMatch(pName)]
             val entry = RawPlayerEntry(
                 name = pName,
                 jersey = jersey,
@@ -1272,8 +1300,8 @@ class MatchCenterEnricher(
                 assists = assists,
                 yellowCard = yellow,
                 redCard = red,
-                subbedOffMin = if (subbedOut) "68'" else null,
-                subbedOnMin = if (subbedIn) "68'" else null,
+                subbedOffMin = if (subbedOut) realSubMinute else null,
+                subbedOnMin = if (subbedIn) realSubMinute else null,
                 isCaptain = isCaptain
             )
 
@@ -1388,13 +1416,13 @@ class MatchCenterEnricher(
             val (sofaAwayStarters, sofaAwayBench) = parseSofascoreSideEntries(awaySideObj, teamScope = awayScope)
 
             if (sofaHomeStarters.size >= 11 && sofaAwayStarters.size >= 11) {
-                val homeFormation = homeSideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
-                val awayFormation = awaySideObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+                val homeFormationRaw = homeSideObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
+                val awayFormationRaw = awaySideObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
                 val homeCoach = homeSideObj?.optJSONObject("manager")?.optString("name", "").orEmpty().trim()
                 val awayCoach = awaySideObj?.optJSONObject("manager")?.optString("name", "").orEmpty().trim()
                 val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "home_${match.matchId}",
-                    formation = homeFormation,
+                    formation = homeFormationRaw,
                     entries = sofaHomeStarters.take(11),
                     teamSquad = tsdbHomeSquad,
                     goalsScored = homeGoals,
@@ -1403,7 +1431,7 @@ class MatchCenterEnricher(
                 )
                 val rawAwayStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "away_${match.matchId}",
-                    formation = awayFormation,
+                    formation = awayFormationRaw,
                     entries = sofaAwayStarters.take(11),
                     teamSquad = tsdbAwaySquad,
                     goalsScored = awayGoals,
@@ -1425,8 +1453,9 @@ class MatchCenterEnricher(
                 return MatchLineupsData(
                     isConfirmed = sofaConfirmed,
                     availability = if (sofaConfirmed) LineupAvailability.OFFICIAL else LineupAvailability.UNCONFIRMED,
-                    homeFormation = homeFormation,
-                    awayFormation = awayFormation,
+                    lineupStatus = if (sofaConfirmed) LineupStatus.CONFIRMED else LineupStatus.PREDICTED,
+                    homeFormation = homeFormationRaw,
+                    awayFormation = awayFormationRaw,
                     homeCoach = homeCoach,
                     awayCoach = awayCoach,
                     homeStartingXI = homeStarting,
@@ -1510,24 +1539,27 @@ class MatchCenterEnricher(
                 if (r.optString("homeAway") == "away") awayRosterObj = r
             }
 
+            val subMinutesByPlayer = extractEspnSubstitutionMinutes(espnSummaryJson)
             val (espnHomeStarters, espnHomeBench) = parseEspnRosterEntries(
                 rosterObj = homeRosterObj,
                 defaultGoalkeeper = null,
-                teamName = match.homeTeamName
+                teamName = match.homeTeamName,
+                subMinutesByPlayer = subMinutesByPlayer
             )
             val (espnAwayStarters, espnAwayBench) = parseEspnRosterEntries(
                 rosterObj = awayRosterObj,
                 defaultGoalkeeper = null,
-                teamName = match.awayTeamName
+                teamName = match.awayTeamName,
+                subMinutesByPlayer = subMinutesByPlayer
             )
 
             if (espnHomeStarters.size >= 11 && espnAwayStarters.size >= 11) {
-                val homeFormation = homeRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
-                val awayFormation = awayRosterObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+                val homeFormationRaw = homeRosterObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
+                val awayFormationRaw = awayRosterObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
 
                 val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "home_${match.matchId}",
-                    formation = homeFormation,
+                    formation = homeFormationRaw,
                     entries = espnHomeStarters.take(11),
                     teamSquad = tsdbHomeSquad,
                     goalsScored = homeGoals,
@@ -1536,7 +1568,7 @@ class MatchCenterEnricher(
                 )
                 val rawAwayStarting = mapFormationToPitchNodesFromEntries(
                     teamKey = "away_${match.matchId}",
-                    formation = awayFormation,
+                    formation = awayFormationRaw,
                     entries = espnAwayStarters.take(11),
                     teamSquad = tsdbAwaySquad,
                     goalsScored = awayGoals,
@@ -1594,18 +1626,20 @@ class MatchCenterEnricher(
                     )
                 }
 
+                val espnConfirmed = isPlayedOrLive
                 val (headline, subtext, _) = buildLineupStatusMetadata(
                     match = match,
-                    isConfirmed = true,
+                    isConfirmed = espnConfirmed,
                     hasSofascoreRatings = false,
                     isPlayedOrLive = isPlayedOrLive
                 )
 
                 return MatchLineupsData(
-                    isConfirmed = true,
-                    availability = LineupAvailability.OFFICIAL,
-                    homeFormation = homeFormation,
-                    awayFormation = awayFormation,
+                    isConfirmed = espnConfirmed,
+                    availability = if (espnConfirmed) LineupAvailability.OFFICIAL else LineupAvailability.UNCONFIRMED,
+                    lineupStatus = if (espnConfirmed) LineupStatus.CONFIRMED else LineupStatus.PREDICTED,
+                    homeFormation = homeFormationRaw,
+                    awayFormation = awayFormationRaw,
                     homeCoach = "",
                     awayCoach = "",
                     homeStartingXI = homeStarting,
@@ -1658,7 +1692,7 @@ class MatchCenterEnricher(
         if (tsdbHomeEntries.size >= 11 && tsdbAwayEntries.size >= 11) {
             val rawHomeStarting = mapFormationToPitchNodesFromEntries(
                 teamKey = "home_${match.matchId}",
-                formation = "4-3-3",
+                formation = "",
                 entries = tsdbHomeEntries.take(11),
                 teamSquad = tsdbHomeSquad,
                 goalsScored = homeGoals,
@@ -1667,7 +1701,7 @@ class MatchCenterEnricher(
             )
             val rawAwayStarting = mapFormationToPitchNodesFromEntries(
                 teamKey = "away_${match.matchId}",
-                formation = "4-3-3",
+                formation = "",
                 entries = tsdbAwayEntries.take(11),
                 teamSquad = tsdbAwaySquad,
                 goalsScored = awayGoals,
@@ -1715,17 +1749,19 @@ class MatchCenterEnricher(
                     photoUrl = photo
                 )
             }
+            val tsdbConfirmed = isPlayedOrLive
             val (headline, subtext, _) = buildLineupStatusMetadata(
                 match = match,
-                isConfirmed = true,
+                isConfirmed = tsdbConfirmed,
                 hasSofascoreRatings = false,
                 isPlayedOrLive = isPlayedOrLive
             )
             return MatchLineupsData(
-                isConfirmed = true,
-                availability = LineupAvailability.OFFICIAL,
-                homeFormation = "4-3-3",
-                awayFormation = "4-3-3",
+                isConfirmed = tsdbConfirmed,
+                availability = if (tsdbConfirmed) LineupAvailability.OFFICIAL else LineupAvailability.UNCONFIRMED,
+                lineupStatus = if (tsdbConfirmed) LineupStatus.CONFIRMED else LineupStatus.PROBABLE_SQUAD,
+                homeFormation = "",
+                awayFormation = "",
                 homeCoach = "",
                 awayCoach = "",
                 homeStartingXI = homeStarting,
@@ -1745,6 +1781,7 @@ class MatchCenterEnricher(
         return MatchLineupsData(
             isConfirmed = false,
             availability = LineupAvailability.UNAVAILABLE,
+            lineupStatus = LineupStatus.UNAVAILABLE,
             homeFormation = "",
             awayFormation = "",
             homeCoach = "",
@@ -1941,8 +1978,10 @@ class MatchCenterEnricher(
                 "CM" -> 80
                 "RCM" -> 72
                 "MF" -> 72
-                "LM", "LAM", "CAM" -> 32
-                "RM", "RAM" -> 20
+                "LM" -> 28
+                "LAM", "CAM" -> -30
+                "RM", "RAM" -> -40
+                "LW", "RW", "W", "ST", "LST", "RST", "FW" -> -110
                 "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
                 else -> -85
             }
@@ -1950,7 +1989,9 @@ class MatchCenterEnricher(
                 "LDM", "RDM" -> 110
                 "CM", "LCM", "RCM" -> 82
                 "MF" -> 74
-                "CAM", "LM", "RM" -> 30
+                "LM", "RM" -> 22
+                "CAM", "LAM", "RAM" -> -35
+                "LW", "RW", "W", "ST", "LST", "RST", "FW" -> -110
                 "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
                 else -> -85
             }
@@ -1961,8 +2002,10 @@ class MatchCenterEnricher(
                 "CM" -> 80
                 "LCM" -> 72
                 "MF" -> 72
-                "RM", "RAM", "CAM" -> 32
-                "LM", "LAM" -> 20
+                "RM" -> 28
+                "RAM", "CAM" -> -30
+                "LM", "LAM" -> -40
+                "LW", "RW", "W", "ST", "LST", "RST", "FW" -> -110
                 "CB", "LCB", "RCB", "LB", "RB", "LWB", "RWB", "DF" -> -45
                 else -> -85
             }
@@ -2006,36 +2049,38 @@ class MatchCenterEnricher(
                 else -> -80
             }
             "LM" -> when (role) {
-                "LWB" -> 112
-                "LB" -> 96
-                "LW" -> 92
-                "LAM" -> 76
-                "W" -> 70
+                "LWB" -> 108
+                "LW" -> 98
+                "LAM" -> 82
+                "LB" -> 74
+                "W" -> 72
                 "MF" -> 66
                 "LCM" -> 60
                 "CM", "CAM" -> 48
                 "RM", "RWB", "RB", "RW" -> 10
+                "CDM", "LDM", "RDM" -> -45
                 "DF" -> 20
                 "CB", "LCB", "RCB" -> -65
                 else -> -65
             }
             "RM" -> when (role) {
-                "RWB" -> 112
-                "RB" -> 96
-                "RW" -> 92
-                "RAM" -> 76
-                "W" -> 70
+                "RWB" -> 108
+                "RW" -> 98
+                "RAM" -> 82
+                "RB" -> 74
+                "W" -> 72
                 "MF" -> 66
                 "RCM" -> 60
                 "CM", "CAM" -> 48
                 "LM", "LWB", "LB", "LW" -> 10
+                "CDM", "LDM", "RDM" -> -45
                 "DF" -> 20
                 "CB", "LCB", "RCB" -> -65
                 else -> -65
             }
             "LAM" -> when (role) {
                 "CAM" -> 106
-                "LW" -> 96
+                "LW" -> 98
                 "LM" -> 88
                 "RAM" -> 80
                 "W" -> 76
@@ -2044,8 +2089,8 @@ class MatchCenterEnricher(
                 "FW" -> 45
                 "ST", "LST", "RST" -> 15
                 "RW", "RM" -> 30
-                "CDM", "LDM", "RDM" -> -15
-                else -> -85
+                "CDM", "LDM", "RDM" -> -95
+                else -> -105
             }
             "CAM", "AM" -> when (role) {
                 "LAM", "RAM" -> 108
@@ -2054,12 +2099,12 @@ class MatchCenterEnricher(
                 "LW", "RW", "LM", "RM", "W" -> 56
                 "FW" -> 35
                 "ST", "LST", "RST" -> 10
-                "CDM", "LDM", "RDM" -> -15
-                else -> -85
+                "CDM", "LDM", "RDM" -> -95
+                else -> -105
             }
             "RAM" -> when (role) {
                 "CAM" -> 106
-                "RW" -> 96
+                "RW" -> 98
                 "RM" -> 88
                 "LAM" -> 80
                 "W" -> 76
@@ -2068,8 +2113,8 @@ class MatchCenterEnricher(
                 "FW" -> 45
                 "ST", "LST", "RST" -> 15
                 "LW", "LM" -> 30
-                "CDM", "LDM", "RDM" -> -15
-                else -> -85
+                "CDM", "LDM", "RDM" -> -95
+                else -> -105
             }
             "LW" -> when (role) {
                 "LM" -> 96
@@ -2080,9 +2125,10 @@ class MatchCenterEnricher(
                 "LWB" -> 55
                 "CAM" -> 52
                 "ST", "RST" -> 36
-                "RW", "RM", "RAM" -> 28
-                "MF", "CM", "LCM" -> 20
-                else -> -80
+                "RW", "RM", "RAM" -> 24
+                "MF", "CM", "LCM" -> 16
+                "CDM", "LDM", "RDM" -> -105
+                else -> -110
             }
             "RW" -> when (role) {
                 "RM" -> 96
@@ -2093,9 +2139,10 @@ class MatchCenterEnricher(
                 "RWB" -> 55
                 "CAM" -> 52
                 "ST", "LST" -> 36
-                "LW", "LM", "LAM" -> 28
-                "MF", "CM", "RCM" -> 20
-                else -> -80
+                "LW", "LM", "LAM" -> 24
+                "MF", "CM", "RCM" -> 16
+                "CDM", "LDM", "RDM" -> -105
+                else -> -110
             }
             "LST" -> when (role) {
                 "ST" -> 112
@@ -2105,8 +2152,8 @@ class MatchCenterEnricher(
                 "RW", "W" -> 50
                 "CAM", "LAM" -> 24
                 "RAM", "LM", "RM", "MF", "CM" -> -20
-                "CDM", "LDM", "RDM" -> -65
-                else -> -100
+                "CDM", "LDM", "RDM" -> -95
+                else -> -110
             }
             "RST" -> when (role) {
                 "ST" -> 112
@@ -2116,8 +2163,8 @@ class MatchCenterEnricher(
                 "LW", "W" -> 50
                 "CAM", "RAM" -> 24
                 "LAM", "LM", "RM", "MF", "CM" -> -20
-                "CDM", "LDM", "RDM" -> -65
-                else -> -100
+                "CDM", "LDM", "RDM" -> -95
+                else -> -110
             }
             "ST", "FW" -> when (role) {
                 "ST", "LST", "RST" -> 114
@@ -2125,14 +2172,39 @@ class MatchCenterEnricher(
                 "LW", "RW", "W" -> 52
                 "CAM", "LAM", "RAM" -> 20
                 "LM", "RM", "CM", "LCM", "RCM", "MF" -> -25
-                "CDM", "LDM", "RDM" -> -65
-                else -> -100
+                "CDM", "LDM", "RDM" -> -95
+                else -> -110
             }
             else -> when (role) {
                 "MF" -> 40
                 "DF", "FW" -> 20
                 else -> 0
             }
+        } + computeFormationPlaceBandBonus(formationPlace, slotPosCode)
+    }
+
+    private fun computeFormationPlaceBandBonus(formationPlace: Int, slotPosCode: String): Int {
+        if (formationPlace !in 2..11) return 0
+        val isDefenseSlot = slotPosCode in setOf("LB", "RB", "LCB", "CB", "RCB", "LWB", "RWB", "DF")
+        val isMidfieldSlot = slotPosCode in setOf("CDM", "LDM", "RDM", "CM", "LCM", "RCM", "LM", "RM", "CAM", "LAM", "RAM", "AM", "MF")
+        val isAttackSlot = slotPosCode in setOf("LW", "RW", "ST", "LST", "RST", "FW", "CAM", "LAM", "RAM")
+        val isDefensiveMidSlot = slotPosCode in setOf("CDM", "LDM", "RDM")
+        return when (formationPlace) {
+            in 2..5 -> when {
+                isDefenseSlot -> 24
+                isAttackSlot -> -24
+                else -> 0
+            }
+            in 6..8 -> when {
+                isMidfieldSlot -> 16
+                else -> 0
+            }
+            in 9..11 -> when {
+                isAttackSlot -> 24
+                isDefenseSlot || isDefensiveMidSlot -> -24
+                else -> 0
+            }
+            else -> 0
         }
     }
 
@@ -2672,8 +2744,8 @@ class MatchCenterEnricher(
         val (awayStarters, awayBenchRaw) = parseSideEntries(awayLineupObj, tsdbAwaySquad, awayScope)
         if (homeStarters.size < 11 || awayStarters.size < 11) return null
 
-        val homeFormation = homeLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
-        val awayFormation = awayLineupObj?.optString("formation", "")?.takeIf { it.contains("-") } ?: "4-3-3"
+        val homeFormation = homeLineupObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
+        val awayFormation = awayLineupObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
         val homeCoach = homeLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
         val awayCoach = awayLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
 
@@ -2711,6 +2783,7 @@ class MatchCenterEnricher(
         return MatchLineupsData(
             isConfirmed = true,
             availability = LineupAvailability.OFFICIAL,
+            lineupStatus = LineupStatus.CONFIRMED,
             homeFormation = homeFormation,
             awayFormation = awayFormation,
             homeCoach = homeCoach,
@@ -3459,81 +3532,7 @@ class MatchCenterEnricher(
     fun computeLiveInPlayStandings(
         officialStandings: List<LeagueStandingRow>,
         match: FootballMatch
-    ): List<LeagueStandingRow> {
-        if (officialStandings.isEmpty()) return emptyList()
-        val hScore = match.homeScore ?: return officialStandings
-        val aScore = match.awayScore ?: return officialStandings
-
-        fun parseGoalDiff(gd: String): Int =
-            gd.replace("+", "").trim().toIntOrNull() ?: 0
-
-        fun formatGoalDiff(gd: Int): String =
-            if (gd > 0) "+$gd" else gd.toString()
-
-        val adjusted = officialStandings.map { row ->
-            val matchesHome = row.isHomeTeam || FootballRepository.areSameClubNames(row.teamName, match.homeTeamName)
-            val matchesAway = row.isAwayTeam || FootballRepository.areSameClubNames(row.teamName, match.awayTeamName)
-            when {
-                matchesHome -> {
-                    val winInc = if (hScore > aScore) 1 else 0
-                    val drawInc = if (hScore == aScore) 1 else 0
-                    val lossInc = if (hScore < aScore) 1 else 0
-                    val ptsInc = when {
-                        hScore > aScore -> 3
-                        hScore == aScore -> 1
-                        else -> 0
-                    }
-                    val newGd = parseGoalDiff(row.goalDiffFormatted) + (hScore - aScore)
-                    row.copy(
-                        played = row.played + 1,
-                        wins = row.wins + winInc,
-                        draws = row.draws + drawInc,
-                        losses = row.losses + lossInc,
-                        goalDiffFormatted = formatGoalDiff(newGd),
-                        points = row.points + ptsInc,
-                        isHomeTeam = true
-                    )
-                }
-                matchesAway -> {
-                    val winInc = if (aScore > hScore) 1 else 0
-                    val drawInc = if (aScore == hScore) 1 else 0
-                    val lossInc = if (aScore < hScore) 1 else 0
-                    val ptsInc = when {
-                        aScore > hScore -> 3
-                        aScore == hScore -> 1
-                        else -> 0
-                    }
-                    val newGd = parseGoalDiff(row.goalDiffFormatted) + (aScore - hScore)
-                    row.copy(
-                        played = row.played + 1,
-                        wins = row.wins + winInc,
-                        draws = row.draws + drawInc,
-                        losses = row.losses + lossInc,
-                        goalDiffFormatted = formatGoalDiff(newGd),
-                        points = row.points + ptsInc,
-                        isAwayTeam = true
-                    )
-                }
-                else -> row
-            }
-        }
-
-        val sorted = adjusted.sortedWith(
-            compareByDescending<LeagueStandingRow> { it.points }
-                .thenByDescending { parseGoalDiff(it.goalDiffFormatted) }
-                .thenByDescending { it.wins }
-                .thenBy { it.rank }
-        )
-
-        return sorted.mapIndexed { index, row ->
-            val newRank = index + 1
-            val delta = row.rank - newRank
-            row.copy(
-                rank = newRank,
-                liveRankDelta = delta
-            )
-        }
-    }
+    ): List<LeagueStandingRow> = Companion.computeLiveInPlayStandings(officialStandings, match)
 
     /**
      * Computes up to 3 data-driven 365Scores-style "Pre-Match Buzz & H2H Streaks" insights
@@ -3904,11 +3903,93 @@ class MatchCenterEnricher(
     companion object {
         const val DOSSIER_CACHE_TTL_MS = 2 * 60 * 60 * 1000L
 
+        fun computeLiveInPlayStandings(
+            officialStandings: List<LeagueStandingRow>,
+            match: FootballMatch
+        ): List<LeagueStandingRow> {
+            if (officialStandings.isEmpty()) return emptyList()
+            val hScore = match.homeScore ?: return officialStandings
+            val aScore = match.awayScore ?: return officialStandings
+
+            fun parseGoalDiff(gd: String): Int =
+                gd.replace("+", "").trim().toIntOrNull() ?: 0
+
+            fun formatGoalDiff(gd: Int): String =
+                if (gd > 0) "+$gd" else gd.toString()
+
+            val adjusted = officialStandings.map { row ->
+                val matchesHome = row.isHomeTeam || FootballRepository.areSameClubNames(row.teamName, match.homeTeamName)
+                val matchesAway = row.isAwayTeam || FootballRepository.areSameClubNames(row.teamName, match.awayTeamName)
+                when {
+                    matchesHome -> {
+                        val winInc = if (hScore > aScore) 1 else 0
+                        val drawInc = if (hScore == aScore) 1 else 0
+                        val lossInc = if (hScore < aScore) 1 else 0
+                        val ptsInc = when {
+                            hScore > aScore -> 3
+                            hScore == aScore -> 1
+                            else -> 0
+                        }
+                        val newGd = parseGoalDiff(row.goalDiffFormatted) + (hScore - aScore)
+                        row.copy(
+                            played = row.played + 1,
+                            wins = row.wins + winInc,
+                            draws = row.draws + drawInc,
+                            losses = row.losses + lossInc,
+                            goalDiffFormatted = formatGoalDiff(newGd),
+                            points = row.points + ptsInc,
+                            isHomeTeam = true
+                        )
+                    }
+                    matchesAway -> {
+                        val winInc = if (aScore > hScore) 1 else 0
+                        val drawInc = if (aScore == hScore) 1 else 0
+                        val lossInc = if (aScore < hScore) 1 else 0
+                        val ptsInc = when {
+                            aScore > hScore -> 3
+                            aScore == hScore -> 1
+                            else -> 0
+                        }
+                        val newGd = parseGoalDiff(row.goalDiffFormatted) + (aScore - hScore)
+                        row.copy(
+                            played = row.played + 1,
+                            wins = row.wins + winInc,
+                            draws = row.draws + drawInc,
+                            losses = row.losses + lossInc,
+                            goalDiffFormatted = formatGoalDiff(newGd),
+                            points = row.points + ptsInc,
+                            isAwayTeam = true
+                        )
+                    }
+                    else -> row
+                }
+            }
+
+            val sorted = adjusted.sortedWith(
+                compareByDescending<LeagueStandingRow> { it.points }
+                    .thenByDescending { parseGoalDiff(it.goalDiffFormatted) }
+                    .thenByDescending { it.wins }
+                    .thenBy { it.rank }
+            )
+
+            return sorted.mapIndexed { index, row ->
+                val newRank = index + 1
+                val delta = row.rank - newRank
+                row.copy(
+                    rank = newRank,
+                    liveRankDelta = delta
+                )
+            }
+        }
+
         fun buildApiSportsPlayerPhotoUrl(playerId: Long): String =
             if (playerId > 0L) "https://media.api-sports.io/football/players/$playerId.png" else ""
 
-        fun buildSofascorePlayerPhotoUrl(playerId: Long): String =
-            if (playerId > 0L) "https://api.sofascore.com/api/v1/player/$playerId/image" else ""
+        /**
+         * Retired Sofascore portrait endpoint removed (T-059); portraits now come exclusively
+         * from API-Football, ESPN headshots, 365Scores, and team-scoped TheSportsDB rosters.
+         */
+        fun buildSofascorePlayerPhotoUrl(playerId: Long): String = ""
 
         fun build365ScoresAthletePhotoUrl(athleteId: Long): String =
             if (athleteId > 0L) "https://imagecache.365scores.com/image/upload/f_png,w_120,h_120,c_limit,q_auto:eco/v1/Athletes/$athleteId" else ""

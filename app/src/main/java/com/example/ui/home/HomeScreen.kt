@@ -86,7 +86,9 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import com.example.ui.components.TvRightSideDrawer
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -97,19 +99,27 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import android.view.KeyEvent
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -170,10 +180,12 @@ import com.example.ui.theme.MenaBeinLavender
 import com.example.ui.theme.MenaBeinPurple
 import com.example.ui.theme.MenaSscDark
 import com.example.ui.theme.MenaSscTeal
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.TV_MIN_BADGE_SP
 import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TabularNumeralTextStyle
 import com.example.ui.theme.luxuryFocusableCard
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.viewmodel.AppScreen
 import com.example.ui.viewmodel.BeinChannelMatcherState
@@ -231,6 +243,7 @@ fun HomeScreen(
     val isSearchingTeams by mainViewModel.isSearchingTeams.collectAsStateWithLifecycle()
     val beinMatcherState by mainViewModel.beinChannelMatcherState.collectAsStateWithLifecycle()
     val selectedMatchDossier by mainViewModel.selectedMatchDossier.collectAsStateWithLifecycle()
+    val isLoadingMatchDossier by mainViewModel.isLoadingMatchDossier.collectAsStateWithLifecycle()
     val liveScoreSyncState by mainViewModel.liveScoreSyncState.collectAsStateWithLifecycle()
     val pinnedMatchIds by mainViewModel.pinnedMatchIds.collectAsStateWithLifecycle()
     val activeGoalAlert by mainViewModel.activeGoalAlert.collectAsStateWithLifecycle()
@@ -242,6 +255,8 @@ fun HomeScreen(
     var showDateSelectorModal by remember { mutableStateOf(false) }
     var showCompetitionsSelectorModal by remember { mutableStateOf(false) }
     var sortByKickoffTime by remember { mutableStateOf(false) }
+    var isKickoffInlineSearchActive by remember { mutableStateOf(false) }
+    var kickoffInlineSearchQuery by remember { mutableStateOf("") }
     val unhealthySourcesCount = remember(kickoffSourceHealth) {
         kickoffSourceHealth.count { state ->
             state.status == com.example.data.repository.SourceHealthStatus.KEY_INVALID_OR_EXPIRED ||
@@ -267,14 +282,30 @@ fun HomeScreen(
         FootballRepository.ALL_TOURNAMENTS.associate { it.tournamentId to it.category }
     }
 
+    val hasActiveLiveMatches = remember(activeDayMatches, pinnedMatches, liveMatchesCount) {
+        liveMatchesCount > 0 ||
+            activeDayMatches.any { it.status == MatchStatus.LIVE } ||
+            pinnedMatches.any { it.status == MatchStatus.LIVE }
+    }
+    var liveClockTickMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(hasActiveLiveMatches) {
+        if (hasActiveLiveMatches) {
+            while (true) {
+                delay(1000L)
+                liveClockTickMs = System.currentTimeMillis()
+            }
+        }
+    }
+
     val visibleMatches = remember(
         activeDayMatches,
         enabledTournamentMap,
         selectedCompetitionCategory,
         selectedTournamentFilter,
-        favoriteTeams
+        favoriteTeams,
+        kickoffInlineSearchQuery
     ) {
-        activeDayMatches.filter { match ->
+        val baseFiltered = activeDayMatches.filter { match ->
             val pref = enabledTournamentMap[match.tournamentId]
             val isTournamentEnabled = pref?.isEnabled ?: true
             if (!isTournamentEnabled && selectedTournamentFilter == "ALL") {
@@ -296,6 +327,7 @@ fun HomeScreen(
                 else -> match.tournamentId == selectedTournamentFilter
             }
         }
+        filterKickoffMatchesByQuery(baseFiltered, kickoffInlineSearchQuery)
     }
 
     val favoriteTeamMatches = remember(activeDayMatches, favoriteTeams) {
@@ -337,6 +369,8 @@ fun HomeScreen(
             selectedMatchDay = selectedMatchDay,
             selectedCompetitionCategory = selectedCompetitionCategory,
             selectedTournamentFilter = selectedTournamentFilter,
+            sortByKickoffTime = sortByKickoffTime,
+            collapsedTournamentIds = collapsedTournamentIds,
             matchesByDay = matchesByDay,
             activeDayMatches = activeDayMatches,
             sortedVisibleMatches = sortedVisibleMatches,
@@ -347,9 +381,15 @@ fun HomeScreen(
             pinnedMatchIds = pinnedMatchIds,
             liveMatchesCount = liveMatchesCount,
             isLoadingMatches = isLoadingMatches,
+            liveScoreSyncState = liveScoreSyncState,
+            liveClockTickMs = liveClockTickMs,
+            isOverlayOpen = selectedMatchDossier != null || beinMatcherState != null,
             onSelectMatchDay = { mainViewModel.selectMatchDay(it) },
             onSelectCategory = { mainViewModel.selectCompetitionCategory(it) },
             onSelectFilter = { mainViewModel.selectTournamentFilter(it) },
+            onToggleSortMode = { sortByKickoffTime = !sortByKickoffTime },
+            onToggleTournamentCollapsed = { mainViewModel.toggleTournamentCollapsed(it) },
+            onToggleTournamentPinned = { mainViewModel.toggleTournamentPinned(it) },
             onOpenCountryZoneModal = { mainViewModel.openCountryZoneModal() },
             onOpenCustomizeModal = { tabIdx ->
                 mainViewModel.openKickoffSettingsCenter(tabIdx)
@@ -378,11 +418,26 @@ fun HomeScreen(
         // =========================================================================
         // MOBILE EDITORIAL EXPERIENCE (`SetPlayEdition.PHONE`)
         // =========================================================================
-        val density = LocalDensity.current
-        val swipeThresholdPx = with(density) { 95.dp.toPx() }
-        var totalHorizontalDragPx by remember(selectedMatchDay) { mutableFloatStateOf(0f) }
-        val activeLeaguesInSlate = remember(sortedVisibleMatches) {
-            sortedVisibleMatches.map { it.tournamentId }.distinct().size
+        val activeTournamentCatalogItem = remember(selectedTournamentFilter) {
+            FootballRepository.ALL_TOURNAMENTS.firstOrNull { it.tournamentId == selectedTournamentFilter }
+        }
+        val activeCompetitionButtonLabel = remember(
+            activeTournamentCatalogItem,
+            selectedTournamentFilter,
+            sortedVisibleMatches.size,
+            favoriteTeams.size
+        ) {
+            when {
+                activeTournamentCatalogItem != null ->
+                    "${activeTournamentCatalogItem.name} (${sortedVisibleMatches.size})"
+                selectedTournamentFilter == "MY_TEAMS" ->
+                    "★ My Teams (${favoriteTeams.size})"
+                else ->
+                    "All Competitions (${sortedVisibleMatches.size})"
+            }
+        }
+        val matchCountByDay = remember(matchesByDay) {
+            matchesByDay.mapValues { (_, list) -> list.size }
         }
 
         Column(
@@ -411,7 +466,7 @@ fun HomeScreen(
                 )
             }
 
-            // Pinned Two-Tier Command Header (`match_center_hero_card` + `InstantSevenDayDateStrip`)
+            // Pinned Two-Tier Command Header (TC-1 `KickoffMobileCommandBar` + MD-1 `KickoffAnchoredMatchDaysRail`)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -425,30 +480,17 @@ fun HomeScreen(
                     )
                     .padding(bottom = 2.dp)
             ) {
-                KickOffArenaHeaderCard(
-                    activeEdition = SetPlayEdition.PHONE,
-                    selectedCountryZone = selectedCountryZone,
-                    selectedSeasonTimeMode = selectedSeasonTimeMode,
-                    manualTimeOffsetMinutes = manualTimeOffsetMinutes,
-                    selectedMatchDay = selectedMatchDay,
-                    selectedTournamentFilter = selectedTournamentFilter,
-                    activeDayMatches = activeDayMatches,
-                    totalVisibleMatchesCount = sortedVisibleMatches.size,
-                    activeLeaguesInSlate = activeLeaguesInSlate,
-                    favoriteTeamsCount = favoriteTeams.size,
+                KickoffMobileCommandBar(
+                    activeCompetitionButtonLabel = activeCompetitionButtonLabel,
+                    activeCompetitionId = activeTournamentCatalogItem?.tournamentId,
+                    isCompetitionFiltered = selectedTournamentFilter != "ALL" && selectedTournamentFilter != "LIVE",
+                    isLiveFilterSelected = selectedTournamentFilter == "LIVE",
                     liveMatchesCount = liveMatchesCount,
-                    isLoadingMatches = isLoadingMatches,
-                    liveScoreSyncState = liveScoreSyncState,
-                    sourceAlertMessage = kickoffSourceAlert,
-                    unhealthySourcesCount = unhealthySourcesCount,
-                    onRefreshMatches = { mainViewModel.refreshKickOffMatches(selectedMatchDay) },
-                    onOpenCountryZoneModal = { mainViewModel.openKickoffSettingsCenter(1) },
-                    onOpenCustomizeModal = {
-                        mainViewModel.openKickoffSettingsCenter(0)
-                    },
-                    onOpenSourcesHub = {
-                        mainViewModel.openKickoffSettingsCenter(3)
-                    },
+                    selectedMatchDay = selectedMatchDay,
+                    sortByKickoffTime = sortByKickoffTime,
+                    isSearchActive = isKickoffInlineSearchActive,
+                    searchQuery = kickoffInlineSearchQuery,
+                    onOpenCompetitionsPicker = { showCompetitionsSelectorModal = true },
                     onToggleLiveFilter = {
                         if (selectedTournamentFilter == "LIVE") {
                             mainViewModel.selectTournamentFilter("ALL")
@@ -459,22 +501,21 @@ fun HomeScreen(
                             mainViewModel.selectTournamentFilter("LIVE")
                         }
                     },
-                    onSelectMatchDay = { mainViewModel.selectMatchDay(it) },
-                    onOpenDateSelectorModal = { showDateSelectorModal = true },
-                    onOpenCompetitionsSelectorModal = { showCompetitionsSelectorModal = true },
-                    sortByKickoffTime = sortByKickoffTime,
-                    onToggleSortMode = { sortByKickoffTime = !sortByKickoffTime }
+                    onToggleSearchActive = { active -> isKickoffInlineSearchActive = active },
+                    onSearchQueryChange = { q -> kickoffInlineSearchQuery = q },
+                    onToggleSortMode = { sortByKickoffTime = !sortByKickoffTime },
+                    modifier = Modifier
+                        .padding(horizontal = 14.dp, vertical = 3.dp)
+                        .testTag("match_center_hero_card")
                 )
 
-                InstantSevenDayDateStrip(
+                KickoffAnchoredMatchDaysRail(
                     selectedDay = selectedMatchDay,
-                    selectedCountryZone = selectedCountryZone,
-                    matchesByDay = matchesByDay,
+                    matchCountByDay = matchCountByDay,
                     liveCountToday = liveMatchesCount,
                     onSelectDay = { mainViewModel.selectMatchDay(it) },
-                    activeEdition = SetPlayEdition.PHONE,
-                    onOpenDateSelectorModal = { showDateSelectorModal = true },
-                    onResetToToday = { mainViewModel.selectMatchDay(MatchDayTab.TODAY) }
+                    timeZoneId = selectedCountryZone.timeZoneId,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 3.dp)
                 )
 
                 val hasStaleSnapshotPhone = activeDayMatches.isNotEmpty() &&
@@ -497,134 +538,122 @@ fun HomeScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(selectedMatchDay) {
-                                detectHorizontalDragGestures(
-                                    onDragStart = { totalHorizontalDragPx = 0f },
-                                    onHorizontalDrag = { _, dragAmount ->
-                                        totalHorizontalDragPx += dragAmount
-                                    },
-                                    onDragEnd = {
-                                        if (abs(totalHorizontalDragPx) > swipeThresholdPx) {
-                                            val tabs = MatchDayTab.ALL_NAVIGABLE_DAYS
-                                            val currentIdx = tabs.indexOf(selectedMatchDay).takeIf { it >= 0 } ?: 1
-                                            if (totalHorizontalDragPx < 0f && currentIdx < tabs.lastIndex) {
-                                                // Swipe Left -> Next Day
-                                                mainViewModel.selectMatchDay(tabs[currentIdx + 1])
-                                            } else if (totalHorizontalDragPx > 0f && currentIdx > 0) {
-                                                // Swipe Right -> Previous Day
-                                                mainViewModel.selectMatchDay(tabs[currentIdx - 1])
-                                            }
-                                        }
-                                        totalHorizontalDragPx = 0f
-                                    },
-                                    onDragCancel = { totalHorizontalDragPx = 0f }
+                        .testTag("match_center_list"),
+                    contentPadding = PaddingValues(bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp)
+                ) {
+                    // Pinned Matches ("My Games") Sticky Live Rail
+                    if (pinnedMatches.isNotEmpty()) {
+                        item(key = "pinned_matches_rail_item", contentType = "pinned") {
+                            PinnedMatchesStickyRail(
+                                pinnedMatches = pinnedMatches,
+                                onWatchMatch = { match ->
+                                    mainViewModel.onWatchMatchOnBeinClicked(
+                                        match = match,
+                                        clickedChannelName = match.beinChannel,
+                                        onAutoPlaySingleStream = onStreamClick
+                                    )
+                                },
+                                onOpenDossier = { match -> mainViewModel.openMatchCenterDossier(match) },
+                                onUnpinMatch = { matchId -> mainViewModel.togglePinMatch(matchId) }
+                            )
+                        }
+                    }
+
+                    if (selectedCompetitionCategory == CompetitionCategory.INTERNATIONAL ||
+                        selectedTournamentFilter == "CAT_INTERNATIONAL" ||
+                        selectedTournamentFilter == "intl_official" ||
+                        selectedTournamentFilter == "intl_friendly"
+                    ) {
+                        item(key = "international_fifa_ranking_banner_item", contentType = "header") {
+                            Surface(
+                                color = KickoffCanopyElevated,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(0.9.dp, KickoffTrophyGold.copy(alpha = 0.7f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 3.dp)
+                                    .testTag("international_fifa_ranking_banner")
+                            ) {
+                                Text(
+                                    text = "FIFA World Ranking Filter Active • Africa Top 5 • Asia Top 3 • Europe Top 7 • South America Top 4",
+                                    color = KickoffFloodlightWhite,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
                                 )
                             }
-                            .testTag("match_center_list"),
-                        contentPadding = PaddingValues(bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 16.dp)
-                    ) {
-                        // Pinned Matches ("My Games") Sticky Live Rail
-                        if (pinnedMatches.isNotEmpty()) {
-                            item(key = "pinned_matches_rail_item") {
-                                PinnedMatchesStickyRail(
-                                    pinnedMatches = pinnedMatches,
-                                    onWatchMatch = { match ->
+                        }
+                    }
+
+                    // Main Fixture Feed: Favorite Teams View vs Grouped Competition Containers
+                    if (selectedTournamentFilter == "MY_TEAMS") {
+                        if (favoriteTeams.isEmpty()) {
+                            item(key = "favorite_teams_empty_banner_item", contentType = "pinned") {
+                                FavoriteTeamsEmptyBanner(
+                                    onSelectFavoriteTeams = {
+                                        mainViewModel.openKickoffSettingsCenter(0)
+                                    }
+                                )
+                            }
+                        } else {
+                            item(key = "pinned_favorite_teams_section_item", contentType = "pinned") {
+                                PinnedFavoriteTeamsSection(
+                                    favoriteTeams = favoriteTeams,
+                                    favoriteMatches = favoriteTeamMatches,
+                                    selectedDay = selectedMatchDay,
+                                    selectedCountryZone = selectedCountryZone,
+                                    selectedSeasonTimeMode = selectedSeasonTimeMode,
+                                    manualTimeOffsetMinutes = manualTimeOffsetMinutes,
+                                    uiPreferences = kickoffUiPreferences,
+                                    onEditFavoriteTeams = {
+                                        mainViewModel.openKickoffSettingsCenter(0)
+                                    },
+                                    onToggleFavoriteTeam = { mainViewModel.toggleFavoriteTeam(it) },
+                                    onInspectMatchDossier = { mainViewModel.openMatchCenterDossier(it) },
+                                    onWatchMatch = { match, clickedChannel ->
                                         mainViewModel.onWatchMatchOnBeinClicked(
                                             match = match,
-                                            clickedChannelName = match.beinChannel,
+                                            clickedChannelName = clickedChannel,
                                             onAutoPlaySingleStream = onStreamClick
                                         )
                                     },
-                                    onOpenDossier = { match -> mainViewModel.openMatchCenterDossier(match) },
-                                    onUnpinMatch = { matchId -> mainViewModel.togglePinMatch(matchId) }
+                                    liveClockTickMs = liveClockTickMs
                                 )
                             }
                         }
-
-                        if (selectedCompetitionCategory == CompetitionCategory.INTERNATIONAL ||
-                            selectedTournamentFilter == "CAT_INTERNATIONAL" ||
-                            selectedTournamentFilter == "intl_official" ||
-                            selectedTournamentFilter == "intl_friendly"
-                        ) {
-                            item(key = "international_fifa_ranking_banner_item") {
-                                Surface(
-                                    color = KickoffCanopyElevated,
-                                    shape = RoundedCornerShape(10.dp),
-                                    border = BorderStroke(0.9.dp, KickoffTrophyGold.copy(alpha = 0.7f)),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(horizontal = 14.dp, vertical = 3.dp)
-                                        .testTag("international_fifa_ranking_banner")
-                                ) {
-                                    Text(
-                                        text = "FIFA World Ranking Filter Active • Africa Top 5 • Asia Top 3 • Europe Top 7 • South America Top 4",
-                                        color = KickoffFloodlightWhite,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                    } else {
+                        if (sortedVisibleMatches.isEmpty()) {
+                            if (isLoadingMatches) {
+                                item(key = "kickoff_loading_shimmer_item", contentType = "shimmer") {
+                                    KickoffMatchListLoadingShimmer()
+                                }
+                            } else {
+                                item(key = "empty_matches_card_item", contentType = "empty") {
+                                    EmptyMatchesCard(
+                                        selectedFilter = selectedTournamentFilter,
+                                        onResetFilter = {
+                                            mainViewModel.selectCompetitionCategory(null)
+                                            mainViewModel.selectTournamentFilter("ALL")
+                                            mainViewModel.enableAllTournaments()
+                                            kickoffInlineSearchQuery = ""
+                                            isKickoffInlineSearchActive = false
+                                        },
+                                        onOpenCustomize = {
+                                            mainViewModel.openKickoffSettingsCenter(0)
+                                        },
+                                        selectedDay = selectedMatchDay,
+                                        selectedCountryZone = selectedCountryZone,
+                                        matchesByDay = matchesByDay,
+                                        onSelectDay = { mainViewModel.selectMatchDay(it) }
                                     )
                                 }
                             }
-                        }
-
-            // Main Fixture Feed: Favorite Teams View vs Grouped Competition Containers
-            if (selectedTournamentFilter == "MY_TEAMS") {
-                if (favoriteTeams.isEmpty()) {
-                    item {
-                        FavoriteTeamsEmptyBanner(
-                            onSelectFavoriteTeams = {
-                                mainViewModel.openKickoffSettingsCenter(0)
-                            }
-                        )
-                    }
-                } else {
-                    item {
-                        PinnedFavoriteTeamsSection(
-                            favoriteTeams = favoriteTeams,
-                            favoriteMatches = favoriteTeamMatches,
-                            selectedDay = selectedMatchDay,
-                            selectedCountryZone = selectedCountryZone,
-                            selectedSeasonTimeMode = selectedSeasonTimeMode,
-                            manualTimeOffsetMinutes = manualTimeOffsetMinutes,
-                            uiPreferences = kickoffUiPreferences,
-                            onEditFavoriteTeams = {
-                                mainViewModel.openKickoffSettingsCenter(0)
-                            },
-                            onInspectMatchDossier = { mainViewModel.openMatchCenterDossier(it) },
-                            onWatchMatch = { match, clickedChannel ->
-                                mainViewModel.onWatchMatchOnBeinClicked(
-                                    match = match,
-                                    clickedChannelName = clickedChannel,
-                                    onAutoPlaySingleStream = onStreamClick
-                                )
-                            }
-                        )
-                    }
-                }
-            } else {
-                if (sortedVisibleMatches.isEmpty()) {
-                    item {
-                        EmptyMatchesCard(
-                            selectedFilter = selectedTournamentFilter,
-                            onResetFilter = {
-                                mainViewModel.selectCompetitionCategory(null)
-                                mainViewModel.selectTournamentFilter("ALL")
-                                mainViewModel.enableAllTournaments()
-                            },
-                            onOpenCustomize = {
-                                mainViewModel.openKickoffSettingsCenter(0)
-                            },
-                            selectedDay = selectedMatchDay,
-                            selectedCountryZone = selectedCountryZone,
-                            matchesByDay = matchesByDay,
-                            onSelectDay = { mainViewModel.selectMatchDay(it) }
-                        )
-                    }
-                } else if (sortByKickoffTime) {
-                    itemsIndexed(
-                        items = sortedVisibleMatches,
-                        key = { _, match -> "time_sorted_match_${match.matchId}" }
-                    ) { _, match ->
+                        } else if (sortByKickoffTime) {
+                            itemsIndexed(
+                                items = sortedVisibleMatches,
+                                key = { _, match -> "time_sorted_match_${match.matchId}" },
+                                contentType = { _, _ -> "match_card" }
+                            ) { _, match ->
                         val compAccent = resolveCompetitionAccentColor(match.tournamentId)
                         Column(modifier = Modifier.fillMaxWidth()) {
                             Surface(
@@ -728,6 +757,7 @@ fun HomeScreen(
                                 isMatchPinned = match.matchId in pinnedMatchIds,
                                 onTogglePinMatch = { mainViewModel.togglePinMatch(match.matchId) },
                                 isLastInSection = true,
+                                liveClockTickMs = liveClockTickMs,
                                 uiPreferences = kickoffUiPreferences
                             )
                         }
@@ -744,7 +774,7 @@ fun HomeScreen(
                             it.status == MatchStatus.LIVE || it.status == MatchStatus.HALFTIME
                         }
 
-                        item(key = "header_${section.sectionKey}") {
+                        item(key = "header_${section.sectionKey}", contentType = "header") {
                             FlashscoreTournamentHeader(
                                 tournamentId = tournamentId,
                                 tournamentName = firstMatch.tournamentName,
@@ -763,7 +793,8 @@ fun HomeScreen(
                         if (!isCollapsed) {
                             itemsIndexed(
                                 items = matchesInSection,
-                                key = { _, match -> "match_${section.sectionKey}_${match.matchId}" }
+                                key = { _, match -> "match_${section.sectionKey}_${match.matchId}" },
+                                contentType = { _, _ -> "match_card" }
                             ) { index, match ->
                                 val matchUtcBadge = remember(match.kickoffEpochMs, selectedCountryZone, manualTimeOffsetMinutes) {
                                     val refEpoch = if (match.kickoffEpochMs > 0L) match.kickoffEpochMs else System.currentTimeMillis()
@@ -821,6 +852,7 @@ fun HomeScreen(
                                     isMatchPinned = match.matchId in pinnedMatchIds,
                                     onTogglePinMatch = { mainViewModel.togglePinMatch(match.matchId) },
                                     isLastInSection = index == matchesInSection.lastIndex,
+                                    liveClockTickMs = liveClockTickMs,
                                     uiPreferences = kickoffUiPreferences
                                 )
                             }
@@ -830,7 +862,7 @@ fun HomeScreen(
             }
 
             // Subtle Kickoff Navigation & Settings Version Footer (emitted strictly once at bottom of feed)
-            item(key = "kickoff_version_footer") {
+            item(key = "kickoff_version_footer", contentType = "footer") {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
@@ -955,6 +987,7 @@ fun HomeScreen(
     selectedMatchDossier?.let { dossier ->
         MatchCenterFullDialog(
             dossier = dossier,
+            isLoadingDossier = isLoadingMatchDossier,
             onDismiss = { mainViewModel.closeMatchCenterDossier() },
             onWatchOnMenaChannel = { clickedChannel ->
                 mainViewModel.closeMatchCenterDossier()
@@ -963,17 +996,19 @@ fun HomeScreen(
                     clickedChannelName = clickedChannel,
                     onAutoPlaySingleStream = onStreamClick
                 )
-            }
+            },
+            onRefreshLineups = { mainViewModel.refreshActiveMatchDossier() }
         )
     }
 
     // =========================================================================
-    // 4. Favorites-Only Channel Lookup / Smart Catalog Matcher Sheet
+    // 4. Smart Live Hub Channel Lookup / Playlist Catalog Matcher Sheet/Drawer
     // =========================================================================
     beinMatcherState?.let { matcherState ->
         BeinChannelMatcherBottomSheet(
             state = matcherState,
             activePlaylist = activePlaylist,
+            activeEdition = activeEdition,
             onPlayMatchedFavoriteStream = { stream ->
                 mainViewModel.dismissBeinChannelMatcher()
                 onStreamClick(stream)
@@ -1213,7 +1248,7 @@ internal fun getMatchStatusPriority(status: MatchStatus): Int {
         MatchStatus.LIVE, MatchStatus.HALFTIME -> 0
         MatchStatus.UPCOMING -> 1
         MatchStatus.FINISHED -> 2
-        MatchStatus.POSTPONED, MatchStatus.CANCELLED -> 3
+        MatchStatus.POSTPONED, MatchStatus.CANCELLED, MatchStatus.SUSPENDED -> 3
     }
 }
 
@@ -2299,6 +2334,19 @@ private fun KickoffCompetitionsSelectorModal(
     onDismiss: () -> Unit
 ) {
     val isTvLayout = activeEdition == SetPlayEdition.TV
+    if (!isTvLayout) {
+        KickoffCompetitionsMobileBottomSheet(
+            selectedMatchDay = selectedMatchDay,
+            selectedFilter = selectedFilter,
+            activeDayMatches = activeDayMatches,
+            favoriteTeamsCount = favoriteTeamsCount,
+            tournamentPreferences = tournamentPreferences,
+            onSelectFilter = onSelectFilter,
+            onOpenManageLeagues = onOpenManageLeagues,
+            onDismiss = onDismiss
+        )
+        return
+    }
     val prefMap = remember(tournamentPreferences) {
         tournamentPreferences.associateBy { it.tournamentId }
     }
@@ -2806,568 +2854,7 @@ private fun KickoffCompetitionsSelectorModal(
     }
 }
 
-/**
- * Sticky 7-Day Forward Matchweek Timeline (`five_day_timeline_ribbon`):
- * - Iterates over `MatchDayTab.forwardTimelineTabs` (`TODAY` + 6 upcoming days).
- * - Mobile (`SetPlayEdition.PHONE`): Horizontally scrollable `LazyRow` of 7 interactive day cards.
- * - Android TV (`SetPlayEdition.TV`): Full-width 7-column `Row` with 10-foot typography & D-Pad focus scaling.
- */
-@Composable
-private fun FiveDayMatchTimelineRibbon(
-    selectedDay: MatchDayTab,
-    selectedCountryZone: UserCountryZone,
-    matchesByDay: Map<MatchDayTab, List<FootballMatch>>,
-    liveCountToday: Int,
-    onSelectDay: (MatchDayTab) -> Unit,
-    activeEdition: SetPlayEdition = SetPlayEdition.PHONE
-) {
-    val forwardTabs = remember { MatchDayTab.forwardTimelineTabs }
-    if (activeEdition == SetPlayEdition.TV) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 4.dp)
-                .testTag("five_day_timeline_ribbon"),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            forwardTabs.forEach { day ->
-                val isSelected = day == selectedDay
-                val dayMatches = matchesByDay[day].orEmpty()
-                val matchCount = dayMatches.size
-                val isToday = day == MatchDayTab.TODAY
-                val hasLive = isToday && liveCountToday > 0
-                val tag = "day_tab_${day.name.lowercase(Locale.ROOT)}"
-                val shortLabel = day.getShortDayCode(selectedCountryZone.timeZoneId)
-                val subDate = day.getDynamicDateSubtitle(selectedCountryZone.timeZoneId)
 
-                Surface(
-                    color = if (isSelected) KickoffCanopyElevated else KickoffTurfSurface.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(
-                        width = if (isSelected) 1.3.dp else 0.8.dp,
-                        color = when {
-                            isSelected -> KickoffPitchEmerald
-                            hasLive -> KickoffLiveCrimson.copy(alpha = 0.65f)
-                            else -> KickoffEmeraldBorder
-                        }
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .tvFocusableControl(
-                            accentColor = KickoffFloodlightVolt,
-                            shape = RoundedCornerShape(12.dp),
-                            onClick = { onSelectDay(day) }
-                        )
-                        .testTag(tag)
-                ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 6.dp, vertical = 4.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.Center
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                if (hasLive) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .clip(CircleShape)
-                                            .background(KickoffLiveCrimson)
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                }
-                                Text(
-                                    text = shortLabel,
-                                    color = if (isSelected) KickoffFloodlightWhite else KickoffMistSilver,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    maxLines = 1
-                                )
-                            }
-                            Text(
-                                text = if (matchCount > 0) "$subDate • $matchCount Games" else "$subDate • —",
-                                color = if (isSelected) KickoffFloodlightVolt else KickoffSlateMuted,
-                                fontSize = 11.sp,
-                                fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                maxLines = 1,
-                                style = TabularNumeralTextStyle
-                            )
-                        }
-
-                        if (isSelected) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth(0.72f)
-                                    .height(2.5.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(KickoffFloodlightVolt)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    } else {
-        LazyRow(
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("five_day_timeline_ribbon"),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            items(forwardTabs, key = { it.name }) { day ->
-                val isSelected = day == selectedDay
-                val dayMatches = matchesByDay[day].orEmpty()
-                val matchCount = dayMatches.size
-                val isToday = day == MatchDayTab.TODAY
-                val hasLive = isToday && liveCountToday > 0
-                val tag = "day_tab_${day.name.lowercase(Locale.ROOT)}"
-                val shortLabel = day.getShortDayCode(selectedCountryZone.timeZoneId)
-                val subDate = day.getDynamicDateSubtitle(selectedCountryZone.timeZoneId)
-
-                Surface(
-                    color = if (isSelected) KickoffCanopyElevated else KickoffTurfSurface.copy(alpha = 0.85f),
-                    shape = RoundedCornerShape(11.dp),
-                    border = BorderStroke(
-                        width = if (isSelected) 1.2.dp else 0.75.dp,
-                        color = when {
-                            isSelected -> KickoffPitchEmerald
-                            hasLive -> KickoffLiveCrimson.copy(alpha = 0.6f)
-                            else -> KickoffEmeraldBorder
-                        }
-                    ),
-                    modifier = Modifier
-                        .widthIn(min = 74.dp)
-                        .height(46.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .tvFocusableControl(
-                            accentColor = KickoffFloodlightVolt,
-                            shape = RoundedCornerShape(11.dp),
-                            onClick = { onSelectDay(day) }
-                        )
-                        .testTag(tag)
-                ) {
-                    Box(modifier = Modifier.fillMaxSize()) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Center
-                            ) {
-                                if (hasLive) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(5.dp)
-                                            .clip(CircleShape)
-                                            .background(KickoffLiveCrimson)
-                                    )
-                                    Spacer(modifier = Modifier.width(3.dp))
-                                }
-                                Text(
-                                    text = shortLabel,
-                                    color = if (isSelected) KickoffFloodlightWhite else KickoffMistSilver,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    maxLines = 1
-                                )
-                            }
-                            Text(
-                                text = subDate,
-                                color = if (isSelected) KickoffFloodlightWhite else KickoffMistSilver.copy(alpha = 0.85f),
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                style = TabularNumeralTextStyle
-                            )
-                            Text(
-                                text = if (matchCount > 0) "$matchCount Games" else "—",
-                                color = if (isSelected) KickoffFloodlightVolt else if (matchCount > 0) KickoffPitchEmerald else KickoffSlateMuted,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                maxLines = 1,
-                                style = TabularNumeralTextStyle
-                            )
-                        }
-
-                        if (isSelected) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomCenter)
-                                    .fillMaxWidth(0.70f)
-                                    .height(2.5.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(KickoffFloodlightVolt)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/**
- * Expressive Unified Competition Deck (`tournament_filter_row`):
- * - Card 1 (`filter_chip_all`): `"All Matches"` card with `KickoffChampionshipTrophyIcon` and total match count badge.
- * - Card 2 (`filter_chip_my_teams`): `"★ My Teams"` card with `favoriteTeamsCount` badge and `KickoffTrophyGold` accent.
- * - Competition Deck Cards (`filter_chip_${tournament.tournamentId}`): Sorted by pinned -> active matches (`count > 0`) -> canonical priority.
- * - Trailing Action Card (`modify_tournaments_chip`): `"+ Leagues"` shortcut opening Hub Tab 1 (`Competitions`).
- */
-@Composable
-private fun TournamentFilterRow(
-    selectedFilter: String,
-    selectedCategory: CompetitionCategory?,
-    tournamentCategoryMap: Map<String, CompetitionCategory>,
-    favoriteTeamsCount: Int,
-    liveCount: Int,
-    activeDayMatches: List<FootballMatch>,
-    tournamentPreferences: List<TournamentPreferenceEntity>,
-    onSelectFilter: (String) -> Unit,
-    onOpenCustomize: () -> Unit,
-    activeEdition: SetPlayEdition = SetPlayEdition.PHONE
-) {
-    val isTv = activeEdition == SetPlayEdition.TV
-    val cardHeight = if (isTv) 48.dp else 40.dp
-    val medallionSize = if (isTv) 26 else 22
-    val titleFontSize = if (isTv) 13.sp else 11.sp
-
-    val matchCountsByTournament = remember(activeDayMatches) {
-        activeDayMatches.groupingBy { it.tournamentId }.eachCount()
-    }
-
-    val enabledTournaments = remember(tournamentPreferences, selectedCategory, matchCountsByTournament) {
-        val prefs = tournamentPreferences.ifEmpty {
-            FootballRepository.ALL_TOURNAMENTS.mapIndexed { idx, t ->
-                TournamentPreferenceEntity(
-                    tournamentId = t.tournamentId,
-                    tournamentName = t.name,
-                    countryOrRegion = t.countryOrRegion,
-                    isEnabled = true,
-                    isPinned = idx < 4,
-                    sortOrder = idx
-                )
-            }
-        }
-        prefs.filter { it.isEnabled }.filter { pref ->
-            if (selectedCategory == null) true
-            else (tournamentCategoryMap[pref.tournamentId] ?: CompetitionCategory.EUROPEAN) == selectedCategory
-        }.sortedWith(
-            compareBy<TournamentPreferenceEntity> { !it.isPinned }
-                .thenBy { (matchCountsByTournament[it.tournamentId] ?: 0) == 0 }
-                .thenBy { getTournamentCanonicalPriority(it.tournamentId, it.sortOrder) }
-        )
-    }
-
-    LazyRow(
-        modifier = Modifier
-            .fillMaxWidth()
-            .testTag("tournament_filter_row"),
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        // Card 1: "All Matches"
-        item(key = "filter_all_chip") {
-            val isAllSelected = selectedFilter == "ALL" || selectedFilter.startsWith("CAT_")
-            val totalMatches = activeDayMatches.size
-            Surface(
-                color = if (isAllSelected) KickoffPitchEmerald.copy(alpha = 0.22f) else KickoffTurfSurface,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(
-                    width = if (isAllSelected) 1.3.dp else 0.85.dp,
-                    color = if (isAllSelected) KickoffFloodlightVolt else KickoffEmeraldBorder
-                ),
-                modifier = Modifier
-                    .height(cardHeight)
-                    .clip(RoundedCornerShape(12.dp))
-                    .tvFocusableControl(
-                        accentColor = KickoffFloodlightVolt,
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = { onSelectFilter("ALL") }
-                    )
-                    .testTag("filter_chip_all")
-            ) {
-                Box(modifier = Modifier.height(cardHeight)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .padding(horizontal = 11.dp)
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(medallionSize.dp)
-                                .clip(CircleShape)
-                                .background(KickoffPitchEmerald.copy(alpha = 0.18f))
-                                .border(0.8.dp, KickoffPitchEmerald.copy(alpha = 0.55f), CircleShape)
-                        ) {
-                            KickoffChampionshipTrophyIcon(
-                                modifier = Modifier.size((medallionSize - 8).dp),
-                                tint = if (isAllSelected) KickoffFloodlightVolt else KickoffPitchEmerald
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(7.dp))
-                        Text(
-                            text = "All Matches",
-                            color = KickoffFloodlightWhite,
-                            fontSize = titleFontSize,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Surface(
-                            color = if (isAllSelected) KickoffFloodlightVolt else KickoffGlassWell,
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(
-                                text = "$totalMatches",
-                                color = if (isAllSelected) KickoffPitchBlack else KickoffPitchEmerald,
-                                fontSize = if (isTv) 11.sp else 9.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                style = TabularNumeralTextStyle,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                    if (isAllSelected) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth(0.72f)
-                                .height(2.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(KickoffFloodlightVolt)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Card 2: "★ My Teams"
-        item(key = "filter_my_teams_chip") {
-            val isMyTeamsSelected = selectedFilter == "MY_TEAMS"
-            Surface(
-                color = if (isMyTeamsSelected) KickoffTrophyGold.copy(alpha = 0.22f) else KickoffTurfSurface,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(
-                    width = if (isMyTeamsSelected) 1.3.dp else 0.85.dp,
-                    color = if (isMyTeamsSelected) KickoffTrophyGold else KickoffTrophyGold.copy(alpha = 0.42f)
-                ),
-                modifier = Modifier
-                    .height(cardHeight)
-                    .clip(RoundedCornerShape(12.dp))
-                    .tvFocusableControl(
-                        accentColor = KickoffFloodlightVolt,
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = {
-                            if (isMyTeamsSelected) onSelectFilter("ALL") else onSelectFilter("MY_TEAMS")
-                        }
-                    )
-                    .testTag("filter_chip_my_teams")
-            ) {
-                Box(modifier = Modifier.height(cardHeight)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .padding(horizontal = 11.dp)
-                    ) {
-                        Box(
-                            contentAlignment = Alignment.Center,
-                            modifier = Modifier
-                                .size(medallionSize.dp)
-                                .clip(CircleShape)
-                                .background(KickoffTrophyGold.copy(alpha = 0.16f))
-                                .border(0.8.dp, KickoffTrophyGold.copy(alpha = 0.55f), CircleShape)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Star,
-                                contentDescription = null,
-                                tint = KickoffTrophyGold,
-                                modifier = Modifier.size((medallionSize - 8).dp)
-                            )
-                        }
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "★ My Teams",
-                            color = KickoffFloodlightWhite,
-                            fontSize = titleFontSize,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        if (favoriteTeamsCount > 0) {
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Surface(
-                                color = if (isMyTeamsSelected) KickoffTrophyGold else KickoffTrophyGold.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(50)
-                            ) {
-                                Text(
-                                    text = "$favoriteTeamsCount",
-                                    color = if (isMyTeamsSelected) KickoffPitchBlack else KickoffTrophyGold,
-                                    fontSize = if (isTv) 11.sp else 9.5.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    style = TabularNumeralTextStyle,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                        }
-                    }
-                    if (isMyTeamsSelected) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth(0.72f)
-                                .height(2.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(KickoffTrophyGold)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Competition Deck Cards
-        items(enabledTournaments, key = { it.tournamentId }) { tournament ->
-            val isSelected = selectedFilter == tournament.tournamentId
-            val compAccent = resolveCompetitionAccentColor(tournament.tournamentId)
-            val count = matchCountsByTournament[tournament.tournamentId] ?: 0
-
-            Surface(
-                color = if (isSelected) compAccent.copy(alpha = 0.22f) else KickoffTurfSurface,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(
-                    width = if (isSelected) 1.3.dp else 0.85.dp,
-                    color = when {
-                        isSelected -> compAccent
-                        count > 0 -> compAccent.copy(alpha = 0.48f)
-                        else -> KickoffEmeraldBorder
-                    }
-                ),
-                modifier = Modifier
-                    .height(cardHeight)
-                    .clip(RoundedCornerShape(12.dp))
-                    .tvFocusableControl(
-                        accentColor = KickoffFloodlightVolt,
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = {
-                            if (isSelected) onSelectFilter("ALL") else onSelectFilter(tournament.tournamentId)
-                        }
-                    )
-                    .testTag("filter_chip_${tournament.tournamentId}")
-            ) {
-                Box(modifier = Modifier.height(cardHeight)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .padding(horizontal = 10.dp)
-                    ) {
-                        TournamentLogoMedallion(
-                            tournamentId = tournament.tournamentId,
-                            tournamentName = tournament.tournamentName,
-                            isSelected = isSelected,
-                            accentColor = compAccent,
-                            sizeDp = medallionSize
-                        )
-                        Spacer(modifier = Modifier.width(7.dp))
-                        Text(
-                            text = tournament.tournamentName,
-                            color = if (isSelected || count > 0) KickoffFloodlightWhite else KickoffMistSilver,
-                            fontSize = titleFontSize,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Surface(
-                            color = when {
-                                isSelected -> compAccent
-                                count > 0 -> compAccent.copy(alpha = 0.18f)
-                                else -> KickoffGlassWell
-                            },
-                            shape = RoundedCornerShape(50)
-                        ) {
-                            Text(
-                                text = "$count",
-                                color = when {
-                                    isSelected -> KickoffPitchBlack
-                                    count > 0 -> compAccent
-                                    else -> KickoffSlateMuted
-                                },
-                                fontSize = if (isTv) 11.sp else 9.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                style = TabularNumeralTextStyle,
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-                    if (isSelected) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .fillMaxWidth(0.72f)
-                                .height(2.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(compAccent)
-                        )
-                    }
-                }
-            }
-        }
-
-        // Trailing Action Card: "+ Leagues"
-        item(key = "modify_tournaments_chip_item") {
-            Surface(
-                color = KickoffCanopyElevated,
-                shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(0.9.dp, KickoffPitchEmerald.copy(alpha = 0.65f)),
-                modifier = Modifier
-                    .height(cardHeight)
-                    .clip(RoundedCornerShape(12.dp))
-                    .tvFocusableControl(
-                        accentColor = KickoffFloodlightVolt,
-                        shape = RoundedCornerShape(12.dp),
-                        onClick = onOpenCustomize
-                    )
-                    .testTag("modify_tournaments_chip")
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .padding(horizontal = 11.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Add,
-                        contentDescription = "Manage Leagues",
-                        tint = KickoffPitchEmerald,
-                        modifier = Modifier.size(if (isTv) 16.dp else 14.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text(
-                        text = "+ Leagues",
-                        color = KickoffPitchEmerald,
-                        fontSize = titleFontSize,
-                        fontWeight = FontWeight.ExtraBold
-                    )
-                }
-            }
-        }
-    }
-}
 
 
 internal fun resolveTournamentLogoUrl(tournamentId: String): String {
@@ -3425,6 +2912,27 @@ internal fun resolveTournamentLogoContrastMode(tournamentId: String): Tournament
     }
 }
 
+internal val AdaptiveCrestIvoryPlaque = Color(0xFFF4F7F6)
+
+internal fun usesIvoryAdaptiveCrestPlaque(idOrTeamName: String): Boolean {
+    val key = idOrTeamName.lowercase(Locale.ROOT).trim()
+    if (key in setOf(
+            "bundesliga", "serie_a", "seriea", "saudi_pro", "saudi_pro_league", "spl",
+            "botola_pro", "botola", "caf_cl", "caf_champions_league",
+            "caf_confed", "caf_confederation_cup", "laliga", "la_liga", "uefa_el", "uel"
+        )
+    ) {
+        return true
+    }
+    val darkCrestClubKeywords = listOf(
+        "juventus", "tottenham", "spurs", "newcastle", "valencia",
+        "monchengladbach", "mönchengladbach", "gladbach", "sporting",
+        "al ittihad", "al-ittihad", "udinese", "fulham", "besiktas", "beşiktaş",
+        "paok", "partizan", "sturm graz", "santos", "botafogo", "vasco", "corinthians"
+    )
+    return darkCrestClubKeywords.any { key.contains(it) }
+}
+
 @Composable
 internal fun TournamentLogoMedallion(
     tournamentId: String,
@@ -3442,6 +2950,9 @@ internal fun TournamentLogoMedallion(
     }
     val contrastMode = remember(tournamentId) {
         resolveTournamentLogoContrastMode(tournamentId)
+    }
+    val usesIvoryPlaque = remember(tournamentId) {
+        usesIvoryAdaptiveCrestPlaque(tournamentId)
     }
     val badgeScale by animateFloatAsState(
         targetValue = if (isSelected) 1.08f else 1f,
@@ -3503,28 +3014,15 @@ internal fun TournamentLogoMedallion(
                 )
             }
         } else {
-            val radialBacklight = when (contrastMode) {
-                TournamentLogoContrastMode.MONOCHROME_WHITE_TINT -> Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.16f),
-                        accentColor.copy(alpha = 0.08f),
-                        Color.Transparent
-                    )
-                )
-                TournamentLogoContrastMode.ENHANCED_RADIAL_BACKLIGHT -> Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.28f),
-                        Color.White.copy(alpha = 0.10f),
-                        Color.Transparent
-                    )
-                )
-                TournamentLogoContrastMode.ROUNDED_OPAQUE_CLIP -> Brush.radialGradient(
-                    colors = listOf(
-                        Color.White.copy(alpha = 0.18f),
-                        accentColor.copy(alpha = 0.06f),
-                        Color.Transparent
-                    )
-                )
+            val plaqueBackgroundColor = if (usesIvoryPlaque && contrastMode != TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
+                AdaptiveCrestIvoryPlaque
+            } else {
+                KickoffCanopyElevated.copy(alpha = 0.72f)
+            }
+            val plaqueBorderColor = if (usesIvoryPlaque && contrastMode != TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
+                accentColor.copy(alpha = 0.45f)
+            } else {
+                Color.White.copy(alpha = 0.14f)
             }
             val logoColorFilter = if (contrastMode == TournamentLogoContrastMode.MONOCHROME_WHITE_TINT) {
                 ColorFilter.tint(Color.White.copy(alpha = 0.94f))
@@ -3533,21 +3031,16 @@ internal fun TournamentLogoMedallion(
             }
             val imageModifier = Modifier
                 .fillMaxSize()
-                .padding((sizeDp * 0.05f).coerceAtLeast(1f).dp)
-                .then(
-                    if (contrastMode == TournamentLogoContrastMode.ROUNDED_OPAQUE_CLIP) {
-                        Modifier.clip(RoundedCornerShape(8.dp))
-                    } else {
-                        Modifier
-                    }
-                )
+                .padding((sizeDp * 0.08f).coerceAtLeast(1.5f).dp)
 
-            // Unboxed tournament logo with smart dark-emblem contrast & borderless radial ambient glow
+            // Adaptive Crest Plaque backing with crisp contrast for both dark/multicolor and monochrome emblems
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(radialBacklight)
+                    .clip(emblemShape)
+                    .background(plaqueBackgroundColor)
+                    .border(0.75.dp, plaqueBorderColor, emblemShape)
             ) {
                 if (logoUrl.isNotBlank()) {
                     var showFallback by remember(logoUrl) { mutableStateOf(true) }
@@ -3682,8 +3175,10 @@ private fun PinnedFavoriteTeamsSection(
     manualTimeOffsetMinutes: Int = 0,
     uiPreferences: KickoffUiPreferences = KickoffUiPreferences(),
     onEditFavoriteTeams: () -> Unit,
+    onToggleFavoriteTeam: (FootballTeam) -> Unit = {},
     onInspectMatchDossier: (FootballMatch) -> Unit,
-    onWatchMatch: (FootballMatch, String) -> Unit
+    onWatchMatch: (FootballMatch, String) -> Unit,
+    liveClockTickMs: Long = System.currentTimeMillis()
 ) {
     Column(
         modifier = Modifier
@@ -3777,19 +3272,54 @@ private fun PinnedFavoriteTeamsSection(
                         manualOffsetMinutes = manualTimeOffsetMinutes
                     )
                 }
+                val isHomeFav = remember(favoriteTeams, match.homeTeamId, match.homeTeamName) {
+                    favoriteTeams.any {
+                        it.teamName.equals(match.homeTeamName, ignoreCase = true) ||
+                            it.teamId == match.homeTeamId
+                    }
+                }
+                val isAwayFav = remember(favoriteTeams, match.awayTeamId, match.awayTeamName) {
+                    favoriteTeams.any {
+                        it.teamName.equals(match.awayTeamName, ignoreCase = true) ||
+                            it.teamId == match.awayTeamId
+                    }
+                }
                 FlashscoreMatchCard(
                     match = match,
                     selectedCountryZone = selectedCountryZone,
                     selectedSeasonTimeMode = selectedSeasonTimeMode,
                     manualTimeOffsetMinutes = manualTimeOffsetMinutes,
                     utcOffsetBadge = matchUtcBadge,
-                    isHomeTeamFavorite = true,
-                    isAwayTeamFavorite = false,
-                    onToggleHomeFavorite = {},
-                    onToggleAwayFavorite = {},
+                    isHomeTeamFavorite = isHomeFav,
+                    isAwayTeamFavorite = isAwayFav,
+                    onToggleHomeFavorite = {
+                        onToggleFavoriteTeam(
+                            FootballTeam(
+                                teamId = match.homeTeamId,
+                                name = match.homeTeamName,
+                                shortName = match.homeTeamName.take(3).uppercase(),
+                                badgeUrl = match.homeTeamBadge,
+                                country = match.tournamentRegion,
+                                primaryLeague = match.tournamentName
+                            )
+                        )
+                    },
+                    onToggleAwayFavorite = {
+                        onToggleFavoriteTeam(
+                            FootballTeam(
+                                teamId = match.awayTeamId,
+                                name = match.awayTeamName,
+                                shortName = match.awayTeamName.take(3).uppercase(),
+                                badgeUrl = match.awayTeamBadge,
+                                country = match.tournamentRegion,
+                                primaryLeague = match.tournamentName
+                            )
+                        )
+                    },
                     onOpenDossier = { onInspectMatchDossier(match) },
                     onWatchBeinClicked = { ch -> onWatchMatch(match, ch) },
                     isLastInSection = index == favoriteMatches.lastIndex,
+                    liveClockTickMs = liveClockTickMs,
                     uiPreferences = uiPreferences
                 )
             }
@@ -3904,7 +3434,12 @@ internal fun FlashscoreTournamentHeader(
         animationSpec = tween(durationMillis = 200),
         label = "chevron_rotation_$tournamentId"
     )
-    val headerShape = RoundedCornerShape(12.dp)
+    val headerShape = RoundedCornerShape(
+        topStart = 12.dp,
+        topEnd = 12.dp,
+        bottomStart = if (isCollapsed) 12.dp else 4.dp,
+        bottomEnd = if (isCollapsed) 12.dp else 4.dp
+    )
     val regionSubtitle = remember(regionName) {
         regionName.trim().ifBlank { "INTERNATIONAL" }.uppercase(Locale.US)
     }
@@ -3922,8 +3457,9 @@ internal fun FlashscoreTournamentHeader(
                 start = 14.dp,
                 end = 14.dp,
                 top = if (isFirstSection) 8.dp else 20.dp,
-                bottom = 6.dp
+                bottom = if (isCollapsed) 6.dp else 2.dp
             )
+            .semantics { heading() }
             .clip(headerShape)
             .tvFocusableControl(
                 accentColor = KickoffFloodlightVolt,
@@ -4217,6 +3753,17 @@ internal fun parseLiveMatchClockTelemetry(
                 heroReadoutSeconds = "CANC"
             )
         }
+        MatchStatus.SUSPENDED -> {
+            LiveMatchClockTelemetry(
+                periodBadge = "SUSPENDED",
+                heroReadout = "SUSP",
+                bottomBadge = "SUSPENDED",
+                statusExplanation = "MATCH SUSPENDED",
+                remainingLabel = "SUSP",
+                progressFraction = 0f,
+                heroReadoutSeconds = "SUSP"
+            )
+        }
         MatchStatus.UPCOMING -> {
             val resolvedKickoff = dynamicKickoffTime?.takeIf { it.isNotBlank() }
                 ?: clean.ifBlank { match.kickoffTimeFormatted }
@@ -4282,13 +3829,13 @@ private fun LiveBroadcastEqualizerBars(tint: Color = KickoffFloodlightWhite) {
 }
 
 internal fun formatCleanBroadcastChannelSuffix(rawChannel: String, providerShortTag: String): String {
-    val trimmed = rawChannel.trim()
-    if (trimmed.isBlank()) return "Live Broadcast"
+    val sanitized = sanitizeBroadcastChannelLabel(rawChannel)
+    if (sanitized.isBlank()) return ""
     if (providerShortTag.equals("beIN", ignoreCase = true)) {
-        val withoutBein = trimmed.replaceFirst(Regex("^be\\s*in\\s+", RegexOption.IGNORE_CASE), "").trim()
+        val withoutBein = sanitized.replaceFirst(Regex("^be\\s*in\\s+", RegexOption.IGNORE_CASE), "").trim()
         if (withoutBein.isNotBlank()) return withoutBein
     }
-    return trimmed
+    return sanitized
 }
 
 /**
@@ -4297,7 +3844,7 @@ internal fun formatCleanBroadcastChannelSuffix(rawChannel: String, providerShort
  * - Uses hoisted `liveClockTickMs` from HomeScreen (zero per-card `LaunchedEffect` coroutines).
  * - Inset `3.dp` rounded status indicator shown ONLY for LIVE, FAVORITE TEAM, POSTPONED, or CANCELLED matches.
  * - Tier 1: `38.dp` (`34.dp` compact) framed crests, `13.5.sp` / `16.sp` 2-line team names, `66.dp` min-width state-driven center scorebug.
- * - Tier 2: Subtly recessed `32.dp` broadcast footer with bright emerald CTA only for LIVE matches and low-noise ghost pills otherwise.
+ * - Tier 2: Subtly recessed >=48dp accessible broadcast footer driven by [WatchActionResolver].
  */
 @Composable
 internal fun FlashscoreMatchCard(
@@ -4326,12 +3873,41 @@ internal fun FlashscoreMatchCard(
     val isCancelled = match.status == MatchStatus.CANCELLED
     val isUpcoming = match.status == MatchStatus.UPCOMING
     val hasFavTeam = isHomeTeamFavorite || isAwayTeamFavorite
-    val broadcasterIdentity = remember(match.beinChannel, match.menaProviderName) {
-        resolveBroadcasterVisualIdentity(match.beinChannel.ifBlank { match.menaProviderName })
+    val sanitizedPrimaryBroadcaster = remember(match.beinChannel, match.menaProviderName) {
+        sanitizeBroadcastChannelLabel(match.beinChannel.ifBlank { match.menaProviderName })
     }
-    val rawChannelLabel = match.beinChannel.ifBlank { match.menaProviderName.ifBlank { "Live Broadcast" } }
-    val cleanChannelSuffix = remember(rawChannelLabel, broadcasterIdentity.providerShortTag) {
-        formatCleanBroadcastChannelSuffix(rawChannelLabel, broadcasterIdentity.providerShortTag)
+    val sanitizedFallbackChannels = remember(match.fallbackMenaChannels) {
+        match.fallbackMenaChannels
+            .map { sanitizeBroadcastChannelLabel(it) }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+    }
+    val broadcasterIdentity = remember(sanitizedPrimaryBroadcaster) {
+        resolveBroadcasterVisualIdentity(sanitizedPrimaryBroadcaster)
+    }
+    val cleanChannelSuffix = remember(sanitizedPrimaryBroadcaster, broadcasterIdentity.providerShortTag) {
+        formatCleanBroadcastChannelSuffix(sanitizedPrimaryBroadcaster, broadcasterIdentity.providerShortTag)
+    }
+    val playableSourceCount = remember(sanitizedPrimaryBroadcaster, sanitizedFallbackChannels) {
+        (listOf(sanitizedPrimaryBroadcaster) + sanitizedFallbackChannels)
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .size
+    }
+    val resolvedWatchAction = remember(
+        match.status,
+        match.kickoffEpochMs,
+        liveClockTickMs,
+        sanitizedPrimaryBroadcaster,
+        playableSourceCount
+    ) {
+        WatchActionResolver.resolve(
+            status = match.status,
+            kickoffEpochMs = match.kickoffEpochMs,
+            nowEpochMs = liveClockTickMs,
+            sanitizedBroadcaster = sanitizedPrimaryBroadcaster,
+            playableSourceCount = playableSourceCount
+        )
     }
 
     val homeIsWinner = isFinished && !uiPreferences.hideLiveAndFinalScores &&
@@ -4402,6 +3978,14 @@ internal fun FlashscoreMatchCard(
         )
     }
 
+    val parsedLiveMinuteInt = remember(match.liveMinuteOrBadge, match.status) {
+        if (isHalftime) 45
+        else Regex("""\d+""").find(match.liveMinuteOrBadge)?.value?.toIntOrNull()
+    }
+    val liveProgressFraction = remember(parsedLiveMinuteInt) {
+        computeLiveProgressFraction(parsedLiveMinuteInt)
+    }
+
     Surface(
         color = if (isLive) KickoffStadiumForest.copy(alpha = 0.62f) else KickoffTurfSurface,
         shape = cardShape,
@@ -4434,183 +4018,389 @@ internal fun FlashscoreMatchCard(
                 .fillMaxWidth()
                 .background(cardSurfaceBrush)
         ) {
-            // TIER 1: Match Headline Row (Unboxed 46.dp/40.dp Crests + 14.sp 2-Line Names + Strict 78.dp Center Broadcast Stage)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = if (uiPreferences.compactCardDensity) 58.dp else 68.dp)
-                    .padding(vertical = if (uiPreferences.compactCardDensity) 6.dp else 8.dp)
-                    .testTag("open_match_center_${match.matchId}"),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (showStatusIndicator) {
-                    Spacer(modifier = Modifier.width(5.dp))
+            // MC-1 Crisp 2.dp Top Live Progress Rail
+            if (isLive) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(KickoffLiveCrimson.copy(alpha = 0.22f))
+                        .testTag("match_live_progress_rail_${match.matchId}")
+                ) {
                     Box(
                         modifier = Modifier
-                            .width(3.dp)
-                            .height(if (uiPreferences.compactCardDensity) 36.dp else 42.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(statusIndicatorColor)
+                            .fillMaxWidth(liveProgressFraction)
+                            .fillMaxHeight()
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(KickoffPitchEmerald, KickoffLiveCrimson)
+                                )
+                            )
                     )
                 }
+            }
 
-                // 1. HOME TEAM ZONE (Right-Aligned toward Center Broadcast Stage, weight 1f)
+            if (uiPreferences.compactCardDensity) {
+                // MC-2 Compact Vertical-Stack Match Row
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(
-                            start = if (showStatusIndicator) 7.dp else 12.dp,
-                            end = 6.dp
-                        ),
-                    horizontalArrangement = Arrangement.End,
+                        .fillMaxWidth()
+                        .heightIn(min = 54.dp)
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .testTag("open_match_center_${match.matchId}"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (showStatusIndicator) {
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(36.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(statusIndicatorColor)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                    }
+
+                    MatchCardBroadcastScoreStage(
+                        match = match,
+                        dynamicKickoffTime = dynamicKickoffTime,
+                        liveReadout = staticLiveReadout,
+                        compAccent = compAccent,
+                        stageWidthDp = 64,
+                        hideScores = uiPreferences.hideLiveAndFinalScores,
+                        isHalftime = isHalftime,
+                        homeIsWinner = homeIsWinner,
+                        awayIsWinner = awayIsWinner,
+                        isDecidedFinish = isDecidedFinish,
+                        utcOffsetBadge = utcOffsetBadge,
+                        liveClockTickMs = liveClockTickMs
+                    )
+
+                    Spacer(modifier = Modifier.width(8.dp))
+
                     Column(
-                        horizontalAlignment = Alignment.End,
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        // Home Row
                         Row(
+                            modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.End
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            if (isHomeTeamFavorite) {
-                                Icon(
-                                    imageVector = Icons.Default.Star,
-                                    contentDescription = null,
-                                    tint = KickoffTrophyGold,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                                Spacer(modifier = Modifier.width(3.dp))
-                            }
-                            Text(
-                                text = match.homeTeamName,
-                                color = when {
-                                    isDecidedFinish && !homeIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
-                                    isHomeTeamFavorite -> KickoffFloodlightVolt
-                                    else -> KickoffFloodlightWhite
-                                },
-                                fontSize = 14.sp,
-                                lineHeight = 16.5.sp,
-                                letterSpacing = (-0.12).sp,
-                                fontWeight = if (homeIsWinner || isLive || isHomeTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.End
-                            )
-                        }
-                        if (match.homeRedCards > 0) {
-                            Spacer(modifier = Modifier.height(2.dp))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.End,
-                                modifier = Modifier.testTag("home_red_card_badge_${match.matchId}")
+                                modifier = Modifier.weight(1f)
                             ) {
-                                KickoffBookingCardIcon(
-                                    isRedCard = true,
-                                    modifier = Modifier.size(10.dp)
+                                TeamCrestImage(
+                                    badgeUrl = match.homeTeamBadge,
+                                    teamName = match.homeTeamName,
+                                    sizeDp = 22
                                 )
-                                if (match.homeRedCards > 1) {
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text(
-                                        text = "${match.homeRedCards}",
-                                        color = KickoffLiveCrimson,
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        style = TabularNumeralTextStyle
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = match.homeTeamName,
+                                    color = when {
+                                        isDecidedFinish && !homeIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
+                                        isHomeTeamFavorite -> KickoffFloodlightVolt
+                                        else -> KickoffFloodlightWhite
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = if (homeIsWinner || isLive || isHomeTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (isHomeTeamFavorite) {
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = KickoffTrophyGold,
+                                        modifier = Modifier.size(11.dp)
                                     )
                                 }
+                                if (match.homeRedCards > 0) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.testTag("home_red_card_badge_${match.matchId}")
+                                    ) {
+                                        KickoffBookingCardIcon(isRedCard = true, modifier = Modifier.size(9.dp))
+                                        if (match.homeRedCards > 1) {
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            Text(
+                                                text = "${match.homeRedCards}",
+                                                color = KickoffLiveCrimson,
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                style = TabularNumeralTextStyle
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (!uiPreferences.hideLiveAndFinalScores && match.homeScore != null) {
+                                Text(
+                                    text = "${match.homeScore}",
+                                    color = if (homeIsWinner || isLive) KickoffFloodlightWhite else KickoffMistSilver,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Black,
+                                    style = TabularNumeralTextStyle
+                                )
+                            }
+                        }
+
+                        // Away Row
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                TeamCrestImage(
+                                    badgeUrl = match.awayTeamBadge,
+                                    teamName = match.awayTeamName,
+                                    sizeDp = 22
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = match.awayTeamName,
+                                    color = when {
+                                        isDecidedFinish && !awayIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
+                                        isAwayTeamFavorite -> KickoffFloodlightVolt
+                                        else -> KickoffFloodlightWhite
+                                    },
+                                    fontSize = 13.sp,
+                                    fontWeight = if (awayIsWinner || isLive || isAwayTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (isAwayTeamFavorite) {
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = KickoffTrophyGold,
+                                        modifier = Modifier.size(11.dp)
+                                    )
+                                }
+                                if (match.awayRedCards > 0) {
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.testTag("away_red_card_badge_${match.matchId}")
+                                    ) {
+                                        KickoffBookingCardIcon(isRedCard = true, modifier = Modifier.size(9.dp))
+                                        if (match.awayRedCards > 1) {
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            Text(
+                                                text = "${match.awayRedCards}",
+                                                color = KickoffLiveCrimson,
+                                                fontSize = 8.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                style = TabularNumeralTextStyle
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            if (!uiPreferences.hideLiveAndFinalScores && match.awayScore != null) {
+                                Text(
+                                    text = "${match.awayScore}",
+                                    color = if (awayIsWinner || isLive) KickoffFloodlightWhite else KickoffMistSilver,
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Black,
+                                    style = TabularNumeralTextStyle
+                                )
                             }
                         }
                     }
-                    Spacer(modifier = Modifier.width(7.dp))
-                    TeamCrestImage(
-                        badgeUrl = match.homeTeamBadge,
-                        teamName = match.homeTeamName,
-                        sizeDp = crestSizeDp
-                    )
                 }
-
-                // 2. STRICT FIXED-WIDTH 78.dp CENTER BROADCAST SCORE STAGE
-                MatchCardBroadcastScoreStage(
-                    match = match,
-                    dynamicKickoffTime = dynamicKickoffTime,
-                    liveReadout = staticLiveReadout,
-                    compAccent = compAccent,
-                    stageWidthDp = 78,
-                    hideScores = uiPreferences.hideLiveAndFinalScores,
-                    isHalftime = isHalftime,
-                    homeIsWinner = homeIsWinner,
-                    awayIsWinner = awayIsWinner,
-                    isDecidedFinish = isDecidedFinish,
-                    utcOffsetBadge = utcOffsetBadge
-                )
-
-                // 3. AWAY TEAM ZONE (Left-Aligned from Center Broadcast Stage, weight 1f)
+            } else {
+                // TIER 1 (MC-1): Match Headline Row (Unboxed 46.dp Crests + 14.sp 2-Line Names + Strict 78.dp Center Broadcast Stage)
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .padding(start = 6.dp, end = 12.dp),
-                    horizontalArrangement = Arrangement.Start,
+                        .fillMaxWidth()
+                        .heightIn(min = 68.dp)
+                        .padding(vertical = 8.dp)
+                        .testTag("open_match_center_${match.matchId}"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    TeamCrestImage(
-                        badgeUrl = match.awayTeamBadge,
-                        teamName = match.awayTeamName,
-                        sizeDp = crestSizeDp
-                    )
-                    Spacer(modifier = Modifier.width(7.dp))
-                    Column(
-                        horizontalAlignment = Alignment.Start,
-                        modifier = Modifier.weight(1f, fill = false)
+                    if (showStatusIndicator) {
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(3.dp)
+                                .height(42.dp)
+                                .clip(RoundedCornerShape(50))
+                                .background(statusIndicatorColor)
+                        )
+                    }
+
+                    // 1. HOME TEAM ZONE (Right-Aligned toward Center Broadcast Stage, weight 1f)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(
+                                start = if (showStatusIndicator) 7.dp else 12.dp,
+                                end = 6.dp
+                            ),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Start
+                        Column(
+                            horizontalAlignment = Alignment.End,
+                            modifier = Modifier.weight(1f, fill = false)
                         ) {
-                            Text(
-                                text = match.awayTeamName,
-                                color = when {
-                                    isDecidedFinish && !awayIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
-                                    isAwayTeamFavorite -> KickoffFloodlightVolt
-                                    else -> KickoffFloodlightWhite
-                                },
-                                fontSize = 14.sp,
-                                lineHeight = 16.5.sp,
-                                letterSpacing = (-0.12).sp,
-                                fontWeight = if (awayIsWinner || isLive || isAwayTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (isAwayTeamFavorite) {
-                                Spacer(modifier = Modifier.width(3.dp))
-                                Icon(
-                                    imageVector = Icons.Default.Star,
-                                    contentDescription = null,
-                                    tint = KickoffTrophyGold,
-                                    modifier = Modifier.size(12.dp)
-                                )
-                            }
-                        }
-                        if (match.awayRedCards > 0) {
-                            Spacer(modifier = Modifier.height(2.dp))
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.Start,
-                                modifier = Modifier.testTag("away_red_card_badge_${match.matchId}")
+                                horizontalArrangement = Arrangement.End
                             ) {
-                                KickoffBookingCardIcon(
-                                    isRedCard = true,
-                                    modifier = Modifier.size(10.dp)
-                                )
-                                if (match.awayRedCards > 1) {
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text(
-                                        text = "${match.awayRedCards}",
-                                        color = KickoffLiveCrimson,
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        style = TabularNumeralTextStyle
+                                if (isHomeTeamFavorite) {
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = KickoffTrophyGold,
+                                        modifier = Modifier.size(12.dp)
                                     )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                }
+                                Text(
+                                    text = match.homeTeamName,
+                                    color = when {
+                                        isDecidedFinish && !homeIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
+                                        isHomeTeamFavorite -> KickoffFloodlightVolt
+                                        else -> KickoffFloodlightWhite
+                                    },
+                                    fontSize = 14.sp,
+                                    lineHeight = 16.5.sp,
+                                    letterSpacing = (-0.12).sp,
+                                    fontWeight = if (homeIsWinner || isLive || isHomeTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.End
+                                )
+                            }
+                            if (match.homeRedCards > 0) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.End,
+                                    modifier = Modifier.testTag("home_red_card_badge_${match.matchId}")
+                                ) {
+                                    KickoffBookingCardIcon(
+                                        isRedCard = true,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    if (match.homeRedCards > 1) {
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "${match.homeRedCards}",
+                                            color = KickoffLiveCrimson,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            style = TabularNumeralTextStyle
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(7.dp))
+                        TeamCrestImage(
+                            badgeUrl = match.homeTeamBadge,
+                            teamName = match.homeTeamName,
+                            sizeDp = crestSizeDp
+                        )
+                    }
+
+                    // 2. STRICT FIXED-WIDTH 78.dp CENTER BROADCAST SCORE STAGE
+                    MatchCardBroadcastScoreStage(
+                        match = match,
+                        dynamicKickoffTime = dynamicKickoffTime,
+                        liveReadout = staticLiveReadout,
+                        compAccent = compAccent,
+                        stageWidthDp = 78,
+                        hideScores = uiPreferences.hideLiveAndFinalScores,
+                        isHalftime = isHalftime,
+                        homeIsWinner = homeIsWinner,
+                        awayIsWinner = awayIsWinner,
+                        isDecidedFinish = isDecidedFinish,
+                        utcOffsetBadge = utcOffsetBadge,
+                        liveClockTickMs = liveClockTickMs
+                    )
+
+                    // 3. AWAY TEAM ZONE (Left-Aligned from Center Broadcast Stage, weight 1f)
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 6.dp, end = 12.dp),
+                        horizontalArrangement = Arrangement.Start,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TeamCrestImage(
+                            badgeUrl = match.awayTeamBadge,
+                            teamName = match.awayTeamName,
+                            sizeDp = crestSizeDp
+                        )
+                        Spacer(modifier = Modifier.width(7.dp))
+                        Column(
+                            horizontalAlignment = Alignment.Start,
+                            modifier = Modifier.weight(1f, fill = false)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.Start
+                            ) {
+                                Text(
+                                    text = match.awayTeamName,
+                                    color = when {
+                                        isDecidedFinish && !awayIsWinner -> KickoffFloodlightWhite.copy(alpha = 0.64f)
+                                        isAwayTeamFavorite -> KickoffFloodlightVolt
+                                        else -> KickoffFloodlightWhite
+                                    },
+                                    fontSize = 14.sp,
+                                    lineHeight = 16.5.sp,
+                                    letterSpacing = (-0.12).sp,
+                                    fontWeight = if (awayIsWinner || isLive || isAwayTeamFavorite) FontWeight.ExtraBold else FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (isAwayTeamFavorite) {
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.Star,
+                                        contentDescription = null,
+                                        tint = KickoffTrophyGold,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
+                            }
+                            if (match.awayRedCards > 0) {
+                                Spacer(modifier = Modifier.height(2.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Start,
+                                    modifier = Modifier.testTag("away_red_card_badge_${match.matchId}")
+                                ) {
+                                    KickoffBookingCardIcon(
+                                        isRedCard = true,
+                                        modifier = Modifier.size(10.dp)
+                                    )
+                                    if (match.awayRedCards > 1) {
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                        Text(
+                                            text = "${match.awayRedCards}",
+                                            color = KickoffLiveCrimson,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            style = TabularNumeralTextStyle
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -4624,74 +4414,84 @@ internal fun FlashscoreMatchCard(
                 color = compAccent.copy(alpha = 0.16f)
             )
 
-            // TIER 2: SUBTLY RECESSED BROADCAST & ACTION FOOTER (`height = 30.dp`)
+            // TIER 2: SUBTLY RECESSED BROADCAST & ACTION FOOTER (BW-1 >= 48dp touch targets)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(30.dp)
+                    .heightIn(min = 48.dp)
                     .background(KickoffPitchBlack.copy(alpha = 0.34f))
-                    .padding(horizontal = 12.dp, vertical = 2.dp),
+                    .padding(horizontal = 12.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // Left: Single Sleek Provider Micro-Pill + Clean Channel Suffix + `+N` Alternate Pill
+                // Left: Single Sleek Provider Micro-Pill + Sanitized Channel Suffix + `+N` Alternate Pill (or muted "TV TBA")
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    Surface(
-                        color = broadcasterIdentity.containerColor,
-                        shape = RoundedCornerShape(5.dp),
-                        border = BorderStroke(0.7.dp, broadcasterIdentity.borderColor)
-                    ) {
-                        Text(
-                            text = broadcasterIdentity.providerShortTag,
-                            color = broadcasterIdentity.textColor,
-                            fontSize = 8.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                    }
-                    Text(
-                        text = cleanChannelSuffix,
-                        color = KickoffMistSilver,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-
-                    if (match.fallbackMenaChannels.isNotEmpty()) {
+                    if (sanitizedPrimaryBroadcaster.isNotBlank()) {
                         Surface(
-                            color = KickoffCanopyElevated.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(0.6.dp, compAccent.copy(alpha = 0.28f))
+                            color = broadcasterIdentity.containerColor,
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(0.7.dp, broadcasterIdentity.borderColor)
                         ) {
                             Text(
-                                text = "+${match.fallbackMenaChannels.size}",
-                                color = KickoffMistSilver,
-                                fontSize = 8.5.sp,
+                                text = broadcasterIdentity.providerShortTag,
+                                color = broadcasterIdentity.textColor,
+                                fontSize = 8.sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                style = TabularNumeralTextStyle,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                             )
                         }
+                        Text(
+                            text = cleanChannelSuffix,
+                            color = KickoffMistSilver,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+
+                        if (sanitizedFallbackChannels.isNotEmpty()) {
+                            Surface(
+                                color = KickoffCanopyElevated.copy(alpha = 0.65f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(0.6.dp, compAccent.copy(alpha = 0.28f))
+                            ) {
+                                Text(
+                                    text = "+${sanitizedFallbackChannels.size}",
+                                    color = KickoffMistSilver,
+                                    fontSize = 8.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    style = TabularNumeralTextStyle,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "TV TBA",
+                            color = KickoffSlateMuted,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
                     }
                 }
 
-                Spacer(modifier = Modifier.width(8.dp))
+                Spacer(modifier = Modifier.width(6.dp))
 
-                // Right: Pin Star (`26.dp`) + Subtle Vertical Divider + Quiet Ghost Pill (Bright Emerald ONLY for LIVE)
-                val useMatchCenterAction = isFinished || isPostponed || isCancelled
+                // Right: >=48dp Pin Star hitbox + Subtle Vertical Divider + WatchActionResolver CTA (>=48dp hitbox)
                 Row(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
-                            .size(26.dp)
+                            .size(48.dp)
+                            .minimumInteractiveComponentSize()
                             .clip(CircleShape)
                             .clickable { onTogglePinMatch() }
                             .testTag("pin_match_btn_${match.matchId}")
@@ -4704,87 +4504,85 @@ internal fun FlashscoreMatchCard(
                                 hasFavTeam -> KickoffPitchEmerald
                                 else -> KickoffMistSilver.copy(alpha = 0.50f)
                             },
-                            modifier = Modifier.size(14.dp)
+                            modifier = Modifier.size(16.dp)
                         )
                     }
 
-                    Spacer(modifier = Modifier.width(5.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(1.dp)
-                            .height(12.dp)
-                            .background(KickoffRowDivider.copy(alpha = 0.48f))
-                    )
-                    Spacer(modifier = Modifier.width(5.dp))
+                    if (resolvedWatchAction.kind != WatchActionKind.NONE) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(KickoffRowDivider.copy(alpha = 0.48f))
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
 
-                    Surface(
-                        color = when {
-                            isLive -> KickoffPitchEmerald
-                            else -> Color.Transparent
-                        },
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(
-                            width = if (isLive) 0.9.dp else 0.7.dp,
-                            color = when {
-                                isLive -> KickoffFloodlightVolt
-                                isUpcoming -> compAccent.copy(alpha = 0.34f)
-                                else -> KickoffRowDivider.copy(alpha = 0.65f)
-                            }
-                        ),
-                        modifier = Modifier
-                            .height(22.dp)
-                            .clip(RoundedCornerShape(50))
-                            .clickable {
-                                if (useMatchCenterAction) {
-                                    onOpenDossier()
-                                } else {
-                                    onWatchBeinClicked(match.beinChannel)
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    when (resolvedWatchAction.kind) {
+                                        WatchActionKind.WATCH_LIVE,
+                                        WatchActionKind.WATCH_MULTI,
+                                        WatchActionKind.PRE_MATCH,
+                                        WatchActionKind.FIND_STREAM,
+                                        WatchActionKind.STREAM_OFFLINE -> onWatchBeinClicked(
+                                            sanitizedPrimaryBroadcaster.ifBlank { match.beinChannel }
+                                        )
+                                        WatchActionKind.REMIND -> onTogglePinMatch()
+                                        WatchActionKind.STATS,
+                                        WatchActionKind.DETAILS,
+                                        WatchActionKind.STATUS -> onOpenDossier()
+                                        WatchActionKind.NONE -> Unit
+                                    }
                                 }
-                            }
-                            .testTag("watch_bein_btn_${match.matchId}")
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp)
+                                .testTag("watch_bein_btn_${match.matchId}")
                         ) {
-                            when {
-                                isLive -> {
-                                    Icon(
-                                        imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = null,
-                                        tint = KickoffPitchBlack,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(2.dp))
+                            Surface(
+                                color = if (resolvedWatchAction.isPrimaryWatch) {
+                                    KickoffPitchEmerald
+                                } else {
+                                    Color.Transparent
+                                },
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(
+                                    width = if (resolvedWatchAction.isPrimaryWatch) 0.9.dp else 0.75.dp,
+                                    color = when {
+                                        resolvedWatchAction.isPrimaryWatch -> KickoffFloodlightVolt
+                                        resolvedWatchAction.kind == WatchActionKind.PRE_MATCH -> KickoffPitchEmerald.copy(alpha = 0.65f)
+                                        resolvedWatchAction.kind == WatchActionKind.REMIND -> compAccent.copy(alpha = 0.34f)
+                                        else -> KickoffRowDivider.copy(alpha = 0.65f)
+                                    }
+                                ),
+                                modifier = Modifier.height(26.dp)
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(horizontal = 9.dp)
+                                ) {
+                                    if (resolvedWatchAction.isPrimaryWatch || resolvedWatchAction.kind == WatchActionKind.PRE_MATCH) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            tint = if (resolvedWatchAction.isPrimaryWatch) KickoffPitchBlack else KickoffPitchEmerald,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(2.dp))
+                                    }
                                     Text(
-                                        text = "LIVE",
-                                        color = KickoffPitchBlack,
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
-                                isUpcoming -> {
-                                    Icon(
-                                        imageVector = Icons.Default.PlayArrow,
-                                        contentDescription = null,
-                                        tint = KickoffMistSilver,
-                                        modifier = Modifier.size(11.5.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(2.dp))
-                                    Text(
-                                        text = "Watch",
-                                        color = KickoffMistSilver,
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                                else -> {
-                                    Text(
-                                        text = "Stats ›",
-                                        color = KickoffMistSilver,
-                                        fontSize = 8.5.sp,
-                                        fontWeight = FontWeight.Bold
+                                        text = resolvedWatchAction.label,
+                                        color = when {
+                                            resolvedWatchAction.isPrimaryWatch -> KickoffPitchBlack
+                                            resolvedWatchAction.kind == WatchActionKind.PRE_MATCH -> KickoffFloodlightWhite
+                                            else -> KickoffMistSilver
+                                        },
+                                        fontSize = 9.sp,
+                                        fontWeight = if (resolvedWatchAction.isPrimaryWatch) FontWeight.ExtraBold else FontWeight.Bold,
+                                        maxLines = 1
                                     )
                                 }
                             }
@@ -4800,6 +4598,7 @@ internal fun FlashscoreMatchCard(
 // ANDROID TV 10-FOOT WIDESCREEN STADIUM SPLIT-BOARD (`SetPlayEdition.TV`)
 // =========================================================================
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 private fun TvKickoffStadiumScreen(
     syncProgress: SyncProgress,
@@ -4813,6 +4612,8 @@ private fun TvKickoffStadiumScreen(
     selectedMatchDay: MatchDayTab,
     selectedCompetitionCategory: CompetitionCategory?,
     selectedTournamentFilter: String,
+    sortByKickoffTime: Boolean = false,
+    collapsedTournamentIds: Set<String> = emptySet(),
     matchesByDay: Map<MatchDayTab, List<FootballMatch>>,
     activeDayMatches: List<FootballMatch>,
     sortedVisibleMatches: List<FootballMatch>,
@@ -4823,9 +4624,15 @@ private fun TvKickoffStadiumScreen(
     pinnedMatchIds: Set<String>,
     liveMatchesCount: Int,
     isLoadingMatches: Boolean,
+    liveScoreSyncState: LiveScoreSyncState = LiveScoreSyncState(),
+    liveClockTickMs: Long = System.currentTimeMillis(),
+    isOverlayOpen: Boolean = false,
     onSelectMatchDay: (MatchDayTab) -> Unit,
     onSelectCategory: (CompetitionCategory?) -> Unit,
     onSelectFilter: (String) -> Unit,
+    onToggleSortMode: () -> Unit = {},
+    onToggleTournamentCollapsed: (String) -> Unit = {},
+    onToggleTournamentPinned: (String) -> Unit = {},
     onOpenCountryZoneModal: () -> Unit,
     onOpenCustomizeModal: (Int) -> Unit,
     onRefreshMatches: () -> Unit,
@@ -4841,11 +4648,54 @@ private fun TvKickoffStadiumScreen(
     var focusedTvMatch by remember(sortedVisibleMatches) {
         mutableStateOf(sortedVisibleMatches.firstOrNull())
     }
+    val allNavigableDays = remember { MatchDayTab.ALL_NAVIGABLE_DAYS }
+    val matchFocusRequesters = remember { mutableMapOf<String, FocusRequester>() }
+    var lastFocusedMatchId by remember { mutableStateOf<String?>(null) }
+    var wasOverlayOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(isOverlayOpen) {
+        if (wasOverlayOpen && !isOverlayOpen) {
+            val restoreId = lastFocusedMatchId ?: focusedTvMatch?.matchId
+            if (restoreId != null) {
+                matchFocusRequesters[restoreId]?.let { requester ->
+                    runCatching { requester.requestFocus() }
+                }
+            }
+        }
+        wasOverlayOpen = isOverlayOpen
+    }
+
+    val pinnedTournamentIds = remember(tournamentPreferences) {
+        tournamentPreferences.filter { it.isPinned }.map { it.tournamentId }.toSet()
+    }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(KickoffPitchBlack)
+            .onPreviewKeyEvent { keyEvent ->
+                val native = keyEvent.nativeKeyEvent
+                if (native.action == KeyEvent.ACTION_DOWN) {
+                    val idx = allNavigableDays.indexOf(selectedMatchDay)
+                        .takeIf { it >= 0 }
+                        ?: allNavigableDays.indexOf(MatchDayTab.TODAY)
+                    when (native.keyCode) {
+                        KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                            if (idx > 0) {
+                                onSelectMatchDay(allNavigableDays[idx - 1])
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                        KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                            if (idx < allNavigableDays.lastIndex) {
+                                onSelectMatchDay(allNavigableDays[idx + 1])
+                                return@onPreviewKeyEvent true
+                            }
+                        }
+                    }
+                }
+                false
+            }
     ) {
         SyncBanner(syncProgress = syncProgress)
 
@@ -4860,7 +4710,7 @@ private fun TvKickoffStadiumScreen(
             )
         }
 
-        // Top 10-Foot Widescreen Command & Filter Deck
+        // TC-4: Top 10-Foot Widescreen Command Rail (wired Sort + dedicated Refresh)
         KickOffArenaHeaderCard(
             activeEdition = SetPlayEdition.TV,
             selectedCountryZone = selectedCountryZone,
@@ -4874,6 +4724,7 @@ private fun TvKickoffStadiumScreen(
             favoriteTeamsCount = favoriteTeams.size,
             liveMatchesCount = liveMatchesCount,
             isLoadingMatches = isLoadingMatches,
+            liveScoreSyncState = liveScoreSyncState,
             sourceAlertMessage = kickoffSourceAlert,
             unhealthySourcesCount = unhealthySourcesCount,
             onRefreshMatches = onRefreshMatches,
@@ -4892,18 +4743,18 @@ private fun TvKickoffStadiumScreen(
             },
             onSelectMatchDay = onSelectMatchDay,
             onOpenDateSelectorModal = onOpenDateSelectorModal,
-            onOpenCompetitionsSelectorModal = onOpenCompetitionsSelectorModal
+            onOpenCompetitionsSelectorModal = onOpenCompetitionsSelectorModal,
+            sortByKickoffTime = sortByKickoffTime,
+            onToggleSortMode = onToggleSortMode
         )
 
-        InstantSevenDayDateStrip(
+        // MD-4: Full-Width 8-Tile TV Day Ribbon (YEST, TODAY, TOM, +2..+6; zero horizontal scroll)
+        TvEightDayDateRibbon(
             selectedDay = selectedMatchDay,
             selectedCountryZone = selectedCountryZone,
             matchesByDay = matchesByDay,
             liveCountToday = liveMatchesCount,
-            onSelectDay = onSelectMatchDay,
-            activeEdition = SetPlayEdition.TV,
-            onOpenDateSelectorModal = onOpenDateSelectorModal,
-            onResetToToday = { onSelectMatchDay(MatchDayTab.TODAY) }
+            onSelectDay = onSelectMatchDay
         )
 
         val hasStaleSnapshotTv = activeDayMatches.isNotEmpty() &&
@@ -4915,24 +4766,25 @@ private fun TvKickoffStadiumScreen(
             )
         }
 
-        // 60% / 40% Widescreen Split-Board
+        // 60% / 40% Widescreen Split-Board (BW-4 Studio Deck + focusRestorer)
         Row(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Left Pane (60% width): D-Pad 2-Column Fixture Grid (no outer AnimatedContent to preserve TV D-pad focus)
+            // Left Pane (60% width): D-Pad 2-Column Fixture Grid with focusRestorer()
             LazyColumn(
                 modifier = Modifier
                     .weight(0.60f)
                     .fillMaxHeight()
+                    .focusRestorer()
                     .testTag("match_center_list"),
                 contentPadding = PaddingValues(bottom = 48.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 if (chronologicalSections.isEmpty()) {
-                    item {
+                    item(key = "tv_empty_matches", contentType = "empty") {
                         EmptyMatchesCard(
                             selectedFilter = selectedTournamentFilter,
                             onResetFilter = onResetFilter,
@@ -4943,34 +4795,101 @@ private fun TvKickoffStadiumScreen(
                             onSelectDay = onSelectMatchDay
                         )
                     }
+                } else if (sortByKickoffTime) {
+                    val flatTimePairs = sortedVisibleMatches.chunked(2)
+                    itemsIndexed(
+                        items = flatTimePairs,
+                        key = { pairIdx, pair -> "tv_time_pair_${pairIdx}_${pair.first().matchId}" },
+                        contentType = { _, _ -> "match_pair" }
+                    ) { _, pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            pair.forEach { match ->
+                                val itemRequester = remember(match.matchId) {
+                                    matchFocusRequesters.getOrPut(match.matchId) { FocusRequester() }
+                                }
+                                TvWidescreenMatchGridCard(
+                                    match = match,
+                                    selectedCountryZone = selectedCountryZone,
+                                    selectedSeasonTimeMode = selectedSeasonTimeMode,
+                                    manualTimeOffsetMinutes = manualTimeOffsetMinutes,
+                                    use24HourFormat = use24HourFormat,
+                                    liveClockTickMs = liveClockTickMs,
+                                    isSelectedInStudio = focusedTvMatch?.matchId == match.matchId,
+                                    onFocused = {
+                                        focusedTvMatch = match
+                                        lastFocusedMatchId = match.matchId
+                                    },
+                                    onClick = {
+                                        lastFocusedMatchId = match.matchId
+                                        onOpenDossier(match)
+                                    },
+                                    onWatchClick = {
+                                        lastFocusedMatchId = match.matchId
+                                        onWatchChannel(match, match.beinChannel)
+                                    },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .focusRequester(itemRequester)
+                                )
+                            }
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
                 } else {
                     chronologicalSections.forEachIndexed { sectionIndex, section ->
                         val firstMatch = section.matches.first()
                         val compAccent = resolveCompetitionAccentColor(section.tournamentId)
                         val sectionLiveCount = section.matches.count { it.status == MatchStatus.LIVE || it.status == MatchStatus.HALFTIME }
                         val regionSubtitle = firstMatch.tournamentRegion.trim().ifBlank { "INTERNATIONAL" }.uppercase(Locale.US)
-                        item(key = "tv_header_${section.sectionKey}") {
+                        val isCollapsed = collapsedTournamentIds.contains(section.tournamentId)
+                        val isPinnedSection = pinnedTournamentIds.contains(section.tournamentId)
+
+                        // TI-4: Focusable Interactive TV Shelf Header (OK collapses/expands, Long-Press OK pins)
+                        item(
+                            key = "tv_header_${section.sectionKey}",
+                            contentType = "competition_header"
+                        ) {
+                            var isHeaderFocused by remember(section.sectionKey) { mutableStateOf(false) }
                             Surface(
-                                color = KickoffCanopyElevated,
+                                color = if (isHeaderFocused) KickoffStadiumForest else KickoffCanopyElevated,
                                 shape = RoundedCornerShape(12.dp),
                                 border = BorderStroke(
-                                    width = 0.9.dp,
-                                    color = if (sectionLiveCount > 0) KickoffLiveCrimson else compAccent.copy(alpha = 0.40f)
+                                    width = if (isHeaderFocused) 1.8.dp else 0.9.dp,
+                                    color = when {
+                                        isHeaderFocused -> KickoffFloodlightVolt
+                                        sectionLiveCount > 0 -> KickoffLiveCrimson
+                                        else -> compAccent.copy(alpha = 0.40f)
+                                    }
                                 ),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(top = if (sectionIndex == 0) 6.dp else 18.dp, bottom = 2.dp)
+                                    .padding(top = if (sectionIndex == 0) 6.dp else 16.dp, bottom = 2.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .onFocusChanged { isHeaderFocused = it.isFocused }
+                                    .tvFocusableAction(
+                                        accentColor = KickoffFloodlightVolt,
+                                        shape = RoundedCornerShape(12.dp),
+                                        focusedScale = 1.02f,
+                                        onClick = { onToggleTournamentCollapsed(section.tournamentId) },
+                                        onLongPress = { onToggleTournamentPinned(section.tournamentId) }
+                                    )
+                                    .semantics { heading() }
                                     .testTag("tournament_header_${section.tournamentId}")
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .height(52.dp)
+                                        .height(54.dp)
                                         .background(
                                             Brush.horizontalGradient(
                                                 listOf(
-                                                    compAccent.copy(alpha = 0.22f),
+                                                    compAccent.copy(alpha = 0.24f),
                                                     KickoffCanopyElevated,
                                                     KickoffTurfSurface
                                                 )
@@ -4993,73 +4912,122 @@ private fun TvKickoffStadiumScreen(
                                     )
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Column(modifier = Modifier.weight(1f)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = firstMatch.tournamentName,
+                                                color = KickoffFloodlightWhite,
+                                                fontSize = 15.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isPinnedSection) {
+                                                Icon(
+                                                    imageVector = Icons.Default.PushPin,
+                                                    contentDescription = "Pinned competition",
+                                                    tint = KickoffTrophyGold,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = firstMatch.tournamentName,
-                                            color = KickoffFloodlightWhite,
-                                            fontSize = resolveKickoffTextSp(true, 15f).sp,
-                                            fontWeight = FontWeight.ExtraBold,
+                                            text = if (isHeaderFocused) {
+                                                "$regionSubtitle • OK ${if (isCollapsed) "Expand" else "Fold"} • Hold Pin"
+                                            } else {
+                                                regionSubtitle
+                                            },
+                                            color = if (isHeaderFocused) KickoffFloodlightVolt else compAccent,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            letterSpacing = 0.5.sp,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Text(
-                                            text = regionSubtitle,
-                                            color = compAccent,
-                                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
-                                            fontWeight = FontWeight.Bold,
-                                            letterSpacing = 0.8.sp,
-                                            maxLines = 1
-                                        )
                                     }
                                     Surface(
-                                        color = KickoffGlassWell,
+                                        color = if (sectionLiveCount > 0) KickoffLiveCrimson else KickoffGlassWell,
                                         shape = RoundedCornerShape(50),
-                                        border = BorderStroke(0.7.dp, compAccent.copy(alpha = 0.32f))
+                                        border = BorderStroke(
+                                            0.7.dp,
+                                            if (sectionLiveCount > 0) KickoffFloodlightWhite.copy(alpha = 0.5f) else compAccent.copy(alpha = 0.32f)
+                                        )
                                     ) {
                                         Text(
-                                            text = "${section.matches.size}",
-                                            color = KickoffMistSilver,
-                                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
+                                            text = if (sectionLiveCount > 0) "$sectionLiveCount LIVE / ${section.matches.size}" else "${section.matches.size}",
+                                            color = if (sectionLiveCount > 0) KickoffFloodlightWhite else KickoffMistSilver,
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             style = TabularNumeralTextStyle,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 2.dp)
                                         )
                                     }
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Icon(
+                                        imageVector = Icons.Default.ExpandMore,
+                                        contentDescription = if (isCollapsed) "Expand competition" else "Collapse competition",
+                                        tint = if (isHeaderFocused) KickoffFloodlightVolt else KickoffMistSilver,
+                                        modifier = Modifier
+                                            .size(20.dp)
+                                            .graphicsLayer { rotationZ = if (isCollapsed) -90f else 0f }
+                                    )
                                 }
                             }
                         }
 
-                        val chunkedPairs = section.matches.chunked(2)
-                        itemsIndexed(
-                            items = chunkedPairs,
-                            key = { pairIdx, pair -> "tv_pair_${section.sectionKey}_${pairIdx}_${pair.first().matchId}" }
-                        ) { _, pair ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                pair.forEach { match ->
-                                    TvWidescreenMatchGridCard(
-                                        match = match,
-                                        selectedCountryZone = selectedCountryZone,
-                                        selectedSeasonTimeMode = selectedSeasonTimeMode,
-                                        manualTimeOffsetMinutes = manualTimeOffsetMinutes,
-                                        use24HourFormat = use24HourFormat,
-                                        isSelectedInStudio = focusedTvMatch?.matchId == match.matchId,
-                                        onFocused = { focusedTvMatch = match },
-                                        onClick = { onOpenDossier(match) },
-                                        onWatchClick = { onWatchChannel(match, match.beinChannel) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                                if (pair.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                        if (!isCollapsed) {
+                            val chunkedPairs = section.matches.chunked(2)
+                            itemsIndexed(
+                                items = chunkedPairs,
+                                key = { pairIdx, pair -> "tv_pair_${section.sectionKey}_${pairIdx}_${pair.first().matchId}" },
+                                contentType = { _, _ -> "match_pair" }
+                            ) { _, pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    pair.forEach { match ->
+                                        val itemRequester = remember(match.matchId) {
+                                            matchFocusRequesters.getOrPut(match.matchId) { FocusRequester() }
+                                        }
+                                        TvWidescreenMatchGridCard(
+                                            match = match,
+                                            selectedCountryZone = selectedCountryZone,
+                                            selectedSeasonTimeMode = selectedSeasonTimeMode,
+                                            manualTimeOffsetMinutes = manualTimeOffsetMinutes,
+                                            use24HourFormat = use24HourFormat,
+                                            liveClockTickMs = liveClockTickMs,
+                                            isSelectedInStudio = focusedTvMatch?.matchId == match.matchId,
+                                            onFocused = {
+                                                focusedTvMatch = match
+                                                lastFocusedMatchId = match.matchId
+                                            },
+                                            onClick = {
+                                                lastFocusedMatchId = match.matchId
+                                                onOpenDossier(match)
+                                            },
+                                            onWatchClick = {
+                                                lastFocusedMatchId = match.matchId
+                                                onWatchChannel(match, match.beinChannel)
+                                            },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .focusRequester(itemRequester)
+                                        )
+                                    }
+                                    if (pair.size == 1) {
+                                        Spacer(modifier = Modifier.weight(1f))
+                                    }
                                 }
                             }
                         }
                     }
 
                     // Subtle Android TV Kickoff Version Footer
-                    item(key = "tv_kickoff_version_footer") {
+                    item(key = "tv_kickoff_version_footer", contentType = "footer") {
                         Box(
                             contentAlignment = Alignment.CenterStart,
                             modifier = Modifier
@@ -5069,7 +5037,7 @@ private fun TvKickoffStadiumScreen(
                             Text(
                                 text = "SetPlay ${BuildConfig.VERSION_NAME} • TV Edition",
                                 color = KickoffMistSilver.copy(alpha = 0.56f),
-                                fontSize = resolveKickoffTextSp(true, 11f, isBadge = true).sp,
+                                fontSize = resolveKickoffTextSp(true, 12f, isBadge = true).sp,
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = 0.4.sp,
                                 modifier = Modifier.testTag("tv_kickoff_version_footer")
@@ -5079,7 +5047,7 @@ private fun TvKickoffStadiumScreen(
                 }
             }
 
-            // Right Pane (40% width): Live Interactive Match Studio Dock
+            // Right Pane (40% width): BW-4 Live Interactive Match Studio Deck
             TvLiveMatchStudioDock(
                 match = focusedTvMatch ?: sortedVisibleMatches.firstOrNull(),
                 selectedCountryZone = selectedCountryZone,
@@ -5108,7 +5076,112 @@ private fun TvKickoffStadiumScreen(
                 modifier = Modifier
                     .weight(0.40f)
                     .fillMaxHeight()
+                    .focusRestorer()
             )
+        }
+    }
+}
+
+/**
+ * MD-4: Full-width non-scrolling 8-Tile Android TV Day Ribbon (`YEST`, `TODAY`, `TOM`, `+2..+6`).
+ * Enforces >=14.sp day labels and >=12.sp match/live counts for 10-foot living-room legibility.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun TvEightDayDateRibbon(
+    selectedDay: MatchDayTab,
+    selectedCountryZone: UserCountryZone,
+    matchesByDay: Map<MatchDayTab, List<FootballMatch>>,
+    liveCountToday: Int,
+    onSelectDay: (MatchDayTab) -> Unit
+) {
+    val allDays = remember { MatchDayTab.ALL_NAVIGABLE_DAYS }
+    val tzId = selectedCountryZone.timeZoneId
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp, vertical = 4.dp)
+            .focusRestorer()
+            .testTag("five_day_timeline_ribbon"),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        allDays.forEach { day ->
+            val isSelected = day == selectedDay
+            val dayMatches = matchesByDay[day].orEmpty()
+            val dayCount = dayMatches.size
+            val isTodayWithLive = day == MatchDayTab.TODAY && liveCountToday > 0
+            val shortLabel = remember(day, tzId) {
+                when (day) {
+                    MatchDayTab.YESTERDAY -> "YEST"
+                    MatchDayTab.TODAY -> "TODAY"
+                    MatchDayTab.TOMORROW -> "TOM"
+                    else -> day.getDynamicTitle(tzId).uppercase(Locale.US)
+                }
+            }
+            val subLabel = when {
+                isTodayWithLive -> "● $liveCountToday LIVE"
+                dayCount > 0 -> "$dayCount"
+                else -> "—"
+            }
+
+            Surface(
+                color = when {
+                    isSelected -> KickoffPitchEmerald
+                    isTodayWithLive -> KickoffStadiumForest
+                    else -> KickoffTurfSurface
+                },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(
+                    width = if (isSelected) 1.4.dp else 0.85.dp,
+                    color = when {
+                        isSelected -> KickoffFloodlightVolt
+                        isTodayWithLive -> KickoffLiveCrimson.copy(alpha = 0.72f)
+                        else -> KickoffEmeraldBorder
+                    }
+                ),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .tvFocusableControl(
+                        accentColor = KickoffFloodlightVolt,
+                        shape = RoundedCornerShape(10.dp),
+                        focusedScale = 1.03f,
+                        onClick = { onSelectDay(day) }
+                    )
+                    .testTag("day_tab_${day.name}")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    Text(
+                        text = shortLabel,
+                        color = if (isSelected) KickoffPitchBlack else KickoffFloodlightWhite,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = subLabel,
+                        color = when {
+                            isSelected -> KickoffPitchBlack.copy(alpha = 0.85f)
+                            isTodayWithLive -> KickoffLiveCrimson
+                            else -> KickoffMistSilver
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        style = TabularNumeralTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -5124,7 +5197,8 @@ internal fun TvWidescreenMatchGridCard(
     onFocused: () -> Unit,
     onClick: () -> Unit,
     onWatchClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    liveClockTickMs: Long = System.currentTimeMillis()
 ) {
     var isFocused by remember { mutableStateOf(false) }
     val isLive = match.status == MatchStatus.LIVE || match.status == MatchStatus.HALFTIME
@@ -5133,13 +5207,43 @@ internal fun TvWidescreenMatchGridCard(
     val isPostponed = match.status == MatchStatus.POSTPONED
     val isCancelled = match.status == MatchStatus.CANCELLED
     val compAccent = resolveCompetitionAccentColor(match.tournamentId)
-    val broadcasterIdentity = remember(match.beinChannel, match.menaProviderName) {
-        resolveBroadcasterVisualIdentity(match.beinChannel.ifBlank { match.menaProviderName })
+    val sanitizedPrimaryBroadcaster = remember(match.beinChannel, match.menaProviderName) {
+        sanitizeBroadcastChannelLabel(match.beinChannel.ifBlank { match.menaProviderName })
     }
-    val rawChannelLabel = match.beinChannel.ifBlank { match.menaProviderName.ifBlank { "Live TV" } }
-    val cleanChannelSuffix = remember(rawChannelLabel, broadcasterIdentity.providerShortTag) {
-        formatCleanBroadcastChannelSuffix(rawChannelLabel, broadcasterIdentity.providerShortTag)
+    val sanitizedFallbackChannels = remember(match.fallbackMenaChannels) {
+        match.fallbackMenaChannels
+            .map { sanitizeBroadcastChannelLabel(it) }
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
     }
+    val broadcasterIdentity = remember(sanitizedPrimaryBroadcaster) {
+        resolveBroadcasterVisualIdentity(sanitizedPrimaryBroadcaster)
+    }
+    val cleanChannelSuffix = remember(sanitizedPrimaryBroadcaster, broadcasterIdentity.providerShortTag) {
+        formatCleanBroadcastChannelSuffix(sanitizedPrimaryBroadcaster, broadcasterIdentity.providerShortTag)
+    }
+    val tvPlayableSourceCount = remember(sanitizedPrimaryBroadcaster, sanitizedFallbackChannels) {
+        (listOf(sanitizedPrimaryBroadcaster) + sanitizedFallbackChannels)
+            .filter { it.isNotBlank() }
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .size
+    }
+    val tvWatchAction = remember(
+        match.status,
+        match.kickoffEpochMs,
+        sanitizedPrimaryBroadcaster,
+        tvPlayableSourceCount,
+        liveClockTickMs
+    ) {
+        WatchActionResolver.resolve(
+            status = match.status,
+            kickoffEpochMs = match.kickoffEpochMs,
+            nowEpochMs = liveClockTickMs,
+            sanitizedBroadcaster = sanitizedPrimaryBroadcaster,
+            playableSourceCount = tvPlayableSourceCount
+        )
+    }
+    val canQuickTune = tvWatchAction.isPlayableAction || tvWatchAction.kind == WatchActionKind.FIND_STREAM
     val homeIsWinner = isFinished && match.homeScore != null && match.awayScore != null && match.homeScore > match.awayScore
     val awayIsWinner = isFinished && match.homeScore != null && match.awayScore != null && match.awayScore > match.homeScore
     val kickoffFormatted = remember(
@@ -5207,10 +5311,11 @@ internal fun TvWidescreenMatchGridCard(
                     onFocused()
                 }
             }
-            .tvFocusableControl(
+            .tvFocusableAction(
                 accentColor = KickoffFloodlightVolt,
                 shape = RoundedCornerShape(14.dp),
-                onClick = onClick
+                onClick = onClick,
+                onLongPress = if (canQuickTune) onWatchClick else null
             )
             .testTag("match_card_${match.matchId}")
     ) {
@@ -5304,71 +5409,98 @@ internal fun TvWidescreenMatchGridCard(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     modifier = Modifier.weight(1f, fill = false)
                 ) {
-                    Surface(
-                        color = broadcasterIdentity.containerColor,
-                        shape = RoundedCornerShape(5.dp),
-                        border = BorderStroke(0.6.dp, broadcasterIdentity.borderColor)
-                    ) {
-                        Text(
-                            text = broadcasterIdentity.providerShortTag,
-                            color = broadcasterIdentity.textColor,
-                            fontSize = resolveKickoffTextSp(true, 8f, isBadge = true).sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
-                        )
-                    }
-                    Text(
-                        text = cleanChannelSuffix,
-                        color = KickoffMistSilver,
-                        fontSize = resolveKickoffTextSp(true, 10.5f).sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    if (match.fallbackMenaChannels.isNotEmpty()) {
+                    if (sanitizedPrimaryBroadcaster.isNotBlank()) {
                         Surface(
-                            color = KickoffCanopyElevated.copy(alpha = 0.6f),
-                            shape = RoundedCornerShape(50),
-                            border = BorderStroke(0.5.dp, compAccent.copy(alpha = 0.30f))
+                            color = broadcasterIdentity.containerColor,
+                            shape = RoundedCornerShape(5.dp),
+                            border = BorderStroke(0.6.dp, broadcasterIdentity.borderColor)
                         ) {
                             Text(
-                                text = "+${match.fallbackMenaChannels.size}",
-                                color = KickoffMistSilver,
-                                fontSize = resolveKickoffTextSp(true, 8.5f, isBadge = true).sp,
+                                text = broadcasterIdentity.providerShortTag,
+                                color = broadcasterIdentity.textColor,
+                                fontSize = resolveKickoffTextSp(true, 8f, isBadge = true).sp,
                                 fontWeight = FontWeight.ExtraBold,
-                                style = TabularNumeralTextStyle,
                                 modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
                             )
                         }
+                        Text(
+                            text = cleanChannelSuffix,
+                            color = KickoffMistSilver,
+                            fontSize = resolveKickoffTextSp(true, 10.5f).sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (sanitizedFallbackChannels.isNotEmpty()) {
+                            Surface(
+                                color = KickoffCanopyElevated.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(50),
+                                border = BorderStroke(0.5.dp, compAccent.copy(alpha = 0.30f))
+                            ) {
+                                Text(
+                                    text = "+${sanitizedFallbackChannels.size}",
+                                    color = KickoffMistSilver,
+                                    fontSize = resolveKickoffTextSp(true, 8.5f, isBadge = true).sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    style = TabularNumeralTextStyle,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        Text(
+                            text = "TV TBA",
+                            color = KickoffSlateMuted,
+                            fontSize = resolveKickoffTextSp(true, 10f).sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1
+                        )
                     }
                 }
 
                 Spacer(modifier = Modifier.width(8.dp))
 
-                Surface(
-                    color = if (isLive) KickoffPitchEmerald else Color.Transparent,
-                    shape = RoundedCornerShape(50),
-                    border = BorderStroke(
-                        width = if (isLive) 0.9.dp else 0.7.dp,
-                        color = if (isLive) KickoffFloodlightVolt else compAccent.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onWatchClick() }
-                        .testTag("watch_bein_btn_${match.matchId}")
-                ) {
+                // MC-4: Passive broadcast badge (ZERO nested .clickable focus trap; Long-Press OK quick-tunes)
+                if (tvWatchAction.kind != WatchActionKind.NONE) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
-                        Text(
-                            text = if (isLive) "● LIVE TV" else "▶ Watch",
-                            color = if (isLive) KickoffPitchBlack else KickoffMistSilver,
-                            fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
-                            fontWeight = if (isLive) FontWeight.ExtraBold else FontWeight.Bold,
-                            maxLines = 1
-                        )
+                        if (isFocused && canQuickTune) {
+                            Text(
+                                text = "Hold OK Watch",
+                                color = KickoffFloodlightVolt,
+                                fontSize = resolveKickoffTextSp(true, 11f, isBadge = true).sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                        Surface(
+                            color = if (tvWatchAction.isPrimaryWatch) KickoffPitchEmerald else Color.Transparent,
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(
+                                width = if (tvWatchAction.isPrimaryWatch) 0.9.dp else 0.7.dp,
+                                color = if (tvWatchAction.isPrimaryWatch) KickoffFloodlightVolt else compAccent.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .semantics(mergeDescendants = true) {}
+                                .testTag("watch_bein_btn_${match.matchId}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                            ) {
+                                Text(
+                                    text = tvWatchAction.label,
+                                    color = if (tvWatchAction.isPrimaryWatch) KickoffPitchBlack else KickoffMistSilver,
+                                    fontSize = resolveKickoffTextSp(true, 10f, isBadge = true).sp,
+                                    fontWeight = if (tvWatchAction.isPrimaryWatch) FontWeight.ExtraBold else FontWeight.Bold,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -5445,9 +5577,18 @@ private fun TvLiveMatchStudioDock(
         }
         val allChannels = remember(match) {
             (listOf(match.beinChannel) + match.fallbackMenaChannels)
-                .map { it.trim() }
+                .map { sanitizeBroadcastChannelLabel(it) }
                 .filter { it.isNotBlank() }
-                .distinct()
+                .distinctBy { it.lowercase(Locale.ROOT) }
+        }
+        val studioWatchAction = remember(match.status, match.kickoffEpochMs, allChannels) {
+            WatchActionResolver.resolve(
+                status = match.status,
+                kickoffEpochMs = match.kickoffEpochMs,
+                nowEpochMs = System.currentTimeMillis(),
+                sanitizedBroadcaster = allChannels.firstOrNull().orEmpty(),
+                playableSourceCount = allChannels.size
+            )
         }
 
         Column(
@@ -5552,11 +5693,12 @@ private fun TvLiveMatchStudioDock(
                                 text = when {
                                     match.status == MatchStatus.POSTPONED -> "PST"
                                     match.status == MatchStatus.CANCELLED -> "CANC"
+                                    match.status == MatchStatus.SUSPENDED -> "SUSP"
                                     match.homeScore != null && match.awayScore != null -> "${match.homeScore} - ${match.awayScore}"
                                     else -> kickoffFormatted
                                 },
                                 color = when {
-                                    match.status == MatchStatus.POSTPONED -> KickoffTrophyGold
+                                    match.status == MatchStatus.POSTPONED || match.status == MatchStatus.SUSPENDED -> KickoffTrophyGold
                                     match.status == MatchStatus.CANCELLED -> KickoffLiveCrimson
                                     isLive -> KickoffFloodlightVolt
                                     else -> KickoffFloodlightWhite
@@ -5572,6 +5714,7 @@ private fun TvLiveMatchStudioDock(
                                     MatchStatus.FINISHED -> if (!match.halfTimeScore.isNullOrBlank()) "FT • HT ${match.halfTimeScore}" else "FULL TIME"
                                     MatchStatus.POSTPONED -> "POSTPONED ($kickoffFormatted)"
                                     MatchStatus.CANCELLED -> "CANCELLED ($kickoffFormatted)"
+                                    MatchStatus.SUSPENDED -> "SUSPENDED ($kickoffFormatted)"
                                     MatchStatus.UPCOMING -> studioUtcBadge
                                 },
                                 color = if (isLive) KickoffLiveCrimson else KickoffPitchEmerald,
@@ -5674,40 +5817,52 @@ private fun TvLiveMatchStudioDock(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Primary 10-Foot D-Pad Action Buttons
+            // Primary 10-Foot D-Pad Action Buttons (WatchActionResolver-driven)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Surface(
-                    color = KickoffPitchEmerald,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.2.dp, KickoffFloodlightVolt),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .tvFocusableControl(
-                            accentColor = KickoffFloodlightVolt,
-                            shape = RoundedCornerShape(10.dp),
-                            onClick = { onWatchChannel(match.beinChannel) }
-                        )
+                if (studioWatchAction.kind != WatchActionKind.NONE &&
+                    (studioWatchAction.isPlayableAction || studioWatchAction.kind == WatchActionKind.FIND_STREAM)
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                        modifier = Modifier.fillMaxSize()
+                    val primaryBroadcasterLabel = allChannels.firstOrNull().orEmpty()
+                    Surface(
+                        color = if (studioWatchAction.isPrimaryWatch) KickoffPitchEmerald else KickoffCanopyElevated,
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(
+                            1.2.dp,
+                            if (studioWatchAction.isPrimaryWatch) KickoffFloodlightVolt else KickoffPitchEmerald
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .tvFocusableControl(
+                                accentColor = KickoffFloodlightVolt,
+                                shape = RoundedCornerShape(10.dp),
+                                onClick = { onWatchChannel(primaryBroadcasterLabel.ifBlank { match.beinChannel }) }
+                            )
                     ) {
-                        Icon(
-                            imageVector = Icons.Default.PlayArrow,
-                            contentDescription = null,
-                            tint = KickoffPitchBlack,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Watch on ${StreamMetadataParser.compactBroadcastChannelLabel(match.beinChannel)}",
-                            color = KickoffPitchBlack,
-                            fontSize = resolveKickoffTextSp(true, 12f).sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.fillMaxSize()
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                tint = if (studioWatchAction.isPrimaryWatch) KickoffPitchBlack else KickoffPitchEmerald,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (primaryBroadcasterLabel.isNotBlank()) {
+                                    "${studioWatchAction.label} • ${StreamMetadataParser.compactBroadcastChannelLabel(primaryBroadcasterLabel)}"
+                                } else {
+                                    studioWatchAction.label
+                                },
+                                color = if (studioWatchAction.isPrimaryWatch) KickoffPitchBlack else KickoffFloodlightWhite,
+                                fontSize = resolveKickoffTextSp(true, 12f).sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
                     }
                 }
 
@@ -5788,7 +5943,8 @@ private fun PulsingLiveDot(
     isPulsing: Boolean,
     labelKey: String
 ) {
-    if (isPulsing) {
+    val isReducedMotion = LocalReducedMotion.current
+    if (isPulsing && !isReducedMotion) {
         val infiniteTransition = rememberInfiniteTransition(label = "stage_live_pulse_$labelKey")
         val pulseAlpha by infiniteTransition.animateFloat(
             initialValue = 1f,
@@ -5817,15 +5973,16 @@ private fun PulsingLiveDot(
 }
 
 /**
- * Leaf 1 Hz live minute readout mounted ONLY for LIVE matches so non-live cards,
- * tournament headers, and HomeScreen never recompose every second.
+ * Leaf 1 Hz live minute readout mounted ONLY for LIVE matches:
+ * Consumes the hoisted [liveClockTickMs] state without spawning per-card coroutine loops.
  */
 @Composable
 private fun LiveMinuteBadge(
     match: FootballMatch,
     utcOffsetBadge: String,
     dynamicKickoffTime: String,
-    fallbackReadout: String
+    fallbackReadout: String,
+    liveClockTickMs: Long
 ) {
     val matchClockAnchor = remember(match.matchId, match.liveMinuteOrBadge, match.status) {
         MatchClockEngine.registerOrUpdateAnchor(match)
@@ -5834,27 +5991,19 @@ private fun LiveMinuteBadge(
         val seedSec = (abs(match.matchId.hashCode()) % 52)
         matchClockAnchor.verifiedAtEpochMs - (seedSec * 1000L)
     }
-    var tickCount by remember(match.matchId, match.liveMinuteOrBadge) { mutableIntStateOf(0) }
-    var tickEpochMs by remember(match.matchId, match.liveMinuteOrBadge) { mutableLongStateOf(anchorSyncOriginMs) }
 
-    LaunchedEffect(match.matchId, match.liveMinuteOrBadge) {
-        while (true) {
-            delay(1000L)
-            tickEpochMs = System.currentTimeMillis()
-            tickCount++
+    val readout = remember(match.matchId, match.liveMinuteOrBadge, liveClockTickMs, fallbackReadout) {
+        val elapsedSec = ((liveClockTickMs - anchorSyncOriginMs) / 1000L).toInt().coerceAtLeast(0)
+        if (elapsedSec == 0 && fallbackReadout.isNotBlank()) {
+            fallbackReadout
+        } else {
+            parseLiveMatchClockTelemetry(
+                match = match,
+                utcOffsetBadge = utcOffsetBadge,
+                elapsedSecondOffset = elapsedSec,
+                dynamicKickoffTime = dynamicKickoffTime
+            ).heroReadout
         }
-    }
-
-    val readout = if (tickCount == 0 && fallbackReadout.isNotBlank()) {
-        fallbackReadout
-    } else {
-        val elapsedSec = ((tickEpochMs - anchorSyncOriginMs) / 1000L).toInt().coerceAtLeast(0)
-        parseLiveMatchClockTelemetry(
-            match = match,
-            utcOffsetBadge = utcOffsetBadge,
-            elapsedSecondOffset = elapsedSec,
-            dynamicKickoffTime = dynamicKickoffTime
-        ).heroReadout
     }
 
     Text(
@@ -5880,7 +6029,8 @@ internal fun MatchCardBroadcastScoreStage(
     homeIsWinner: Boolean = false,
     awayIsWinner: Boolean = false,
     isDecidedFinish: Boolean = false,
-    utcOffsetBadge: String = "GMT+1"
+    utcOffsetBadge: String = "GMT+1",
+    liveClockTickMs: Long = System.currentTimeMillis()
 ) {
     val isTvStage = stageWidthDp >= 88
     Box(
@@ -5999,7 +6149,8 @@ internal fun MatchCardBroadcastScoreStage(
                                         match = match,
                                         utcOffsetBadge = utcOffsetBadge,
                                         dynamicKickoffTime = dynamicKickoffTime,
-                                        fallbackReadout = liveReadout
+                                        fallbackReadout = liveReadout,
+                                        liveClockTickMs = liveClockTickMs
                                     )
                                 }
                             }
@@ -6121,8 +6272,9 @@ internal fun MatchCardBroadcastScoreStage(
                     }
                 }
             }
-            MatchStatus.POSTPONED, MatchStatus.CANCELLED -> {
+            MatchStatus.POSTPONED, MatchStatus.CANCELLED, MatchStatus.SUSPENDED -> {
                 val isCancelled = match.status == MatchStatus.CANCELLED
+                val isSuspended = match.status == MatchStatus.SUSPENDED
                 val badgeColor = if (isCancelled) KickoffLiveCrimson else KickoffTrophyGold
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -6144,7 +6296,11 @@ internal fun MatchCardBroadcastScoreStage(
                         shape = RoundedCornerShape(50)
                     ) {
                         Text(
-                            text = if (isCancelled) "CANC" else "PPD",
+                            text = when {
+                                isCancelled -> "CANC"
+                                isSuspended -> "SUSP"
+                                else -> "PPD"
+                            },
                             color = badgeColor,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.ExtraBold,
@@ -6169,34 +6325,38 @@ fun TeamCrestImage(
     val resolvedUrl = remember(teamName, badgeUrl) {
         FootballRepository.resolveFallbackClubCrestPngUrl(teamName, badgeUrl)
     }
-    val initials = remember(teamName) {
-        val tokens = teamName.trim().split(Regex("\\s+")).filter { it.isNotBlank() }
-        when {
-            tokens.size >= 2 -> "${tokens[0].first().uppercaseChar()}${tokens[1].first().uppercaseChar()}"
-            tokens.size == 1 -> tokens[0].take(2).uppercase()
-            else -> "FC"
-        }
+    val usesIvoryPlaque = remember(teamName) {
+        usesIvoryAdaptiveCrestPlaque(teamName)
     }
+    val crestPlaqueShape = RoundedCornerShape((sizeDp * 0.28f).coerceIn(6f, 10f).dp)
 
     if (resolvedUrl.isNotBlank()) {
         var showFallback by remember(resolvedUrl) { mutableStateOf(true) }
-        // Unboxed club crest with authentic silhouette and enhanced feather-soft radial ambient backlight
-        Box(
-            contentAlignment = Alignment.Center,
-            modifier = Modifier
+        val plaqueModifier = if (usesIvoryPlaque && !showFallback) {
+            Modifier
+                .size(sizeDp.dp)
+                .clip(crestPlaqueShape)
+                .background(AdaptiveCrestIvoryPlaque)
+                .border(0.75.dp, Color.White.copy(alpha = 0.28f), crestPlaqueShape)
+        } else {
+            Modifier
                 .size(sizeDp.dp)
                 .background(
                     Brush.radialGradient(
                         colors = listOf(
-                            Color.White.copy(alpha = 0.22f),
-                            Color.White.copy(alpha = 0.07f),
+                            Color.White.copy(alpha = 0.24f),
+                            Color.White.copy(alpha = 0.08f),
                             Color.Transparent
                         )
                     )
                 )
+        }
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = plaqueModifier
         ) {
             if (showFallback) {
-                TeamShieldMonogramFallback(initials = initials, sizeDp = sizeDp)
+                KickoffCrestShieldPlaceholder(teamName = teamName, size = sizeDp.dp)
             }
             AsyncImage(
                 model = resolvedUrl,
@@ -6206,11 +6366,11 @@ fun TeamCrestImage(
                 onError = { showFallback = true },
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding((sizeDp * 0.04f).coerceAtLeast(1f).dp)
+                    .padding((sizeDp * 0.06f).coerceAtLeast(1.2f).dp)
             )
         }
     } else {
-        TeamShieldMonogramFallback(initials = initials, sizeDp = sizeDp)
+        KickoffCrestShieldPlaceholder(teamName = teamName, size = sizeDp.dp)
     }
 }
 
@@ -6372,6 +6532,7 @@ private fun EmptyMatchesCard(
 private fun BeinChannelMatcherBottomSheet(
     state: BeinChannelMatcherState,
     activePlaylist: PlaylistEntity?,
+    activeEdition: SetPlayEdition = SetPlayEdition.PHONE,
     onPlayMatchedFavoriteStream: (StreamEntity) -> Unit,
     onWatchAndPinCatalogStream: (StreamEntity) -> Unit = {},
     onSelectMenaChannelOption: (String) -> Unit,
@@ -6379,61 +6540,63 @@ private fun BeinChannelMatcherBottomSheet(
     onOpenFavoritesScreen: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val (badgeBg, badgeBorder, badgeText) = resolveMenaBroadcasterColors(state.resolvedChannelLabel)
+    val isTv = activeEdition == SetPlayEdition.TV
+    val sanitizedChannelLabel = remember(state.resolvedChannelLabel) {
+        sanitizeBroadcastChannelLabel(state.resolvedChannelLabel).ifBlank { "TV TBA" }
+    }
+    val (badgeBg, badgeBorder, badgeText) = resolveMenaBroadcasterColors(sanitizedChannelLabel)
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        containerColor = KickoffPitchBlack
-    ) {
+    val renderSheetBody: @Composable () -> Unit = {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp, vertical = 10.dp)
+                .then(if (isTv) Modifier else Modifier.navigationBarsPadding().padding(horizontal = 20.dp, vertical = 10.dp))
                 .testTag("bein_channel_matcher_sheet")
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            if (!isTv) {
                 Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Surface(
-                        color = badgeBg,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(1.dp, badgeBorder)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            text = state.resolvedChannelLabel,
-                            color = badgeText,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                        )
+                        Surface(
+                            color = badgeBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, badgeBorder)
+                        ) {
+                            Text(
+                                text = sanitizedChannelLabel,
+                                color = badgeText,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(10.dp))
+                        Column {
+                            Text(
+                                text = "${state.match.homeTeamName} vs ${state.match.awayTeamName}",
+                                color = KickoffFloodlightWhite,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${state.resolvedProviderName} • ${state.match.tournamentName}",
+                                color = KickoffMistSilver,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column {
-                        Text(
-                            text = "${state.match.homeTeamName} vs ${state.match.awayTeamName}",
-                            color = KickoffFloodlightWhite,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Text(
-                            text = "${state.resolvedProviderName} • ${state.match.tournamentName}",
-                            color = KickoffMistSilver,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close", tint = KickoffFloodlightWhite)
                     }
-                }
-                IconButton(onClick = onDismiss) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", tint = KickoffFloodlightWhite)
                 }
             }
 
@@ -6442,50 +6605,90 @@ private fun BeinChannelMatcherBottomSheet(
                 Text(
                     text = "MATCH TV CHANNELS (★ = SAVED IN YOUR FAVORITES)",
                     color = KickoffMistSilver,
-                    fontSize = 10.sp,
+                    fontSize = if (isTv) 12.sp else 10.sp,
                     fontWeight = FontWeight.ExtraBold
                 )
                 Spacer(modifier = Modifier.height(6.dp))
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(state.availableMenaChannelOptions, key = { it }) { optionLabel ->
+                        val cleanOption = sanitizeBroadcastChannelLabel(optionLabel).ifBlank { optionLabel }
                         val isSelected = optionLabel.equals(state.resolvedChannelLabel, ignoreCase = true)
                         val isSavedInFavs = state.optionsAvailableInFavorites.any {
                             it.equals(optionLabel, ignoreCase = true)
                         }
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onSelectMenaChannelOption(optionLabel) },
-                            leadingIcon = if (isSavedInFavs) {
-                                {
-                                    Icon(
-                                        imageVector = Icons.Default.Star,
-                                        contentDescription = "In Favorites",
-                                        tint = if (isSelected) KickoffPitchBlack else KickoffTrophyGold,
-                                        modifier = Modifier.size(13.dp)
+                        if (isTv) {
+                            Surface(
+                                color = if (isSelected) KickoffPitchEmerald else if (isSavedInFavs) KickoffCanopyElevated else KickoffTurfSurface,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.4.dp else 1.dp,
+                                    color = if (isSelected) KickoffFloodlightVolt else if (isSavedInFavs) KickoffPitchEmerald else KickoffEmeraldBorder
+                                ),
+                                modifier = Modifier
+                                    .heightIn(min = 42.dp)
+                                    .tvFocusableControl(
+                                        accentColor = KickoffFloodlightVolt,
+                                        shape = RoundedCornerShape(8.dp),
+                                        onClick = { onSelectMenaChannelOption(optionLabel) }
+                                    )
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                ) {
+                                    if (isSavedInFavs) {
+                                        Icon(
+                                            imageVector = Icons.Default.Star,
+                                            contentDescription = "In Favorites",
+                                            tint = if (isSelected) KickoffPitchBlack else KickoffTrophyGold,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(5.dp))
+                                    }
+                                    Text(
+                                        text = cleanOption,
+                                        color = if (isSelected) KickoffPitchBlack else KickoffFloodlightWhite,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isSelected || isSavedInFavs) FontWeight.ExtraBold else FontWeight.Medium
                                     )
                                 }
-                            } else null,
-                            label = {
-                                Text(
-                                    text = optionLabel,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (isSelected || isSavedInFavs) FontWeight.ExtraBold else FontWeight.Medium
-                                )
-                            },
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
+                            }
+                        } else {
+                            FilterChip(
                                 selected = isSelected,
-                                borderColor = if (isSavedInFavs) KickoffPitchEmerald else KickoffEmeraldBorder,
-                                selectedBorderColor = KickoffFloodlightVolt,
-                                borderWidth = if (isSavedInFavs) 1.1.dp else 0.8.dp
-                            ),
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = KickoffPitchEmerald,
-                                selectedLabelColor = KickoffPitchBlack,
-                                containerColor = if (isSavedInFavs) KickoffCanopyElevated else KickoffTurfSurface,
-                                labelColor = if (isSavedInFavs) KickoffFloodlightWhite else KickoffMistSilver
+                                onClick = { onSelectMenaChannelOption(optionLabel) },
+                                leadingIcon = if (isSavedInFavs) {
+                                    {
+                                        Icon(
+                                            imageVector = Icons.Default.Star,
+                                            contentDescription = "In Favorites",
+                                            tint = if (isSelected) KickoffPitchBlack else KickoffTrophyGold,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                } else null,
+                                label = {
+                                    Text(
+                                        text = cleanOption,
+                                        fontSize = 11.sp,
+                                        fontWeight = if (isSelected || isSavedInFavs) FontWeight.ExtraBold else FontWeight.Medium
+                                    )
+                                },
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = isSelected,
+                                    borderColor = if (isSavedInFavs) KickoffPitchEmerald else KickoffEmeraldBorder,
+                                    selectedBorderColor = KickoffFloodlightVolt,
+                                    borderWidth = if (isSavedInFavs) 1.1.dp else 0.8.dp
+                                ),
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = KickoffPitchEmerald,
+                                    selectedLabelColor = KickoffPitchBlack,
+                                    containerColor = if (isSavedInFavs) KickoffCanopyElevated else KickoffTurfSurface,
+                                    labelColor = if (isSavedInFavs) KickoffFloodlightWhite else KickoffMistSilver
+                                )
                             )
-                        )
+                        }
                     }
                 }
             }
@@ -6504,250 +6707,16 @@ private fun BeinChannelMatcherBottomSheet(
                     }
                 }
 
-                state.requiresAddToFavoritesPrompt -> {
-                    Surface(
-                        color = KickoffTurfSurface,
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.2.dp, KickoffPitchEmerald),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("add_channel_to_favorites_prompt_card")
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(14.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.StarBorder,
-                                contentDescription = null,
-                                tint = KickoffTrophyGold,
-                                modifier = Modifier.size(24.dp)
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Text(
-                                text = state.missingFavoriteNotificationMessage,
-                                color = KickoffFloodlightWhite,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                textAlign = TextAlign.Center
-                            )
-                            val firstAvailableFavChannel = state.optionsAvailableInFavorites.firstOrNull {
-                                !it.equals(state.resolvedChannelLabel, ignoreCase = true)
-                            }
-                            if (firstAvailableFavChannel != null) {
-                                Spacer(modifier = Modifier.height(8.dp))
-                                OutlinedButton(
-                                    onClick = { onSelectMenaChannelOption(firstAvailableFavChannel) },
-                                    border = BorderStroke(1.dp, KickoffPitchEmerald),
-                                    colors = ButtonDefaults.outlinedButtonColors(
-                                        containerColor = KickoffCanopyElevated,
-                                        contentColor = KickoffFloodlightWhite
-                                    ),
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Star,
-                                        contentDescription = null,
-                                        tint = KickoffTrophyGold,
-                                        modifier = Modifier.size(15.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Watch on $firstAvailableFavChannel (In Your Favorites)",
-                                        fontWeight = FontWeight.ExtraBold,
-                                        fontSize = 12.sp
-                                    )
-                                }
-                            }
-                            Spacer(modifier = Modifier.height(10.dp))
-                            Row(
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                if (activePlaylist == null) {
-                                    Button(
-                                        onClick = onConnectPlaylist,
-                                        colors = ButtonDefaults.buttonColors(
-                                            containerColor = KickoffPitchEmerald,
-                                            contentColor = KickoffPitchBlack
-                                        ),
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .testTag("bein_sheet_connect_playlist_btn")
-                                    ) {
-                                        Text("Connect IPTV", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                    }
-                                } else {
-                                    OutlinedButton(
-                                        onClick = onOpenFavoritesScreen,
-                                        border = BorderStroke(1.dp, KickoffEmeraldBorder),
-                                        modifier = Modifier.weight(1f)
-                                    ) {
-                                        Text("Open Favorites", color = KickoffFloodlightWhite, fontWeight = FontWeight.Bold, fontSize = 12.sp)
-                                    }
-                                }
-                                Button(
-                                    onClick = onDismiss,
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = KickoffPitchEmerald,
-                                        contentColor = KickoffPitchBlack
-                                    ),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .testTag("missing_favorite_ok_btn")
-                                ) {
-                                    Text("OK", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
-                                }
-                            }
-                        }
+                // BW-2 Smart Live Hub: 1-tap playback from Favorites OR Playlist Catalog without Favorites-only gate
+                state.favoriteMatchedStreams.isNotEmpty() || state.livePlaylistCandidates.isNotEmpty() -> {
+                    val hasFavorites = state.favoriteMatchedStreams.isNotEmpty()
+                    val primaryStreams = if (hasFavorites) state.favoriteMatchedStreams else state.livePlaylistCandidates
+                    val primaryClick: (StreamEntity) -> Unit = if (hasFavorites) {
+                        onPlayMatchedFavoriteStream
+                    } else {
+                        onWatchAndPinCatalogStream
                     }
 
-                    if (state.livePlaylistCandidates.isNotEmpty()) {
-                        Spacer(modifier = Modifier.height(12.dp))
-                        Text(
-                            text = "FOUND IN YOUR PLAYLIST CATALOG (${state.livePlaylistCandidates.size}) — 1-TAP WATCH & PIN",
-                            color = KickoffMistSilver,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Spacer(modifier = Modifier.height(6.dp))
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 220.dp)
-                                .testTag("catalog_candidate_streams_list"),
-                            verticalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            items(state.livePlaylistCandidates, key = { it.id }) { stream ->
-                                val qualityBadge = remember(stream.name) {
-                                    buildHonestStreamQualityLabel(stream.name)
-                                }
-                                val regionTag = remember(stream.name) {
-                                    StreamMetadataParser.extractRegionOrLangBadge(stream.name)
-                                }
-                                val catalogMetaLabel = remember(qualityBadge, regionTag) {
-                                    if (!regionTag.isNullOrBlank()) "$regionTag • $qualityBadge" else qualityBadge
-                                }
-                                Surface(
-                                    color = KickoffTurfSurface,
-                                    shape = RoundedCornerShape(12.dp),
-                                    border = BorderStroke(1.dp, KickoffEmeraldBorder),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onWatchAndPinCatalogStream(stream) }
-                                        .testTag("catalog_candidate_stream_${stream.id}")
-                                ) {
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.SpaceBetween
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.weight(1f)
-                                        ) {
-                                            Surface(
-                                                color = badgeBg,
-                                                shape = RoundedCornerShape(8.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.LiveTv,
-                                                    contentDescription = null,
-                                                    tint = badgeText,
-                                                    modifier = Modifier
-                                                        .padding(6.dp)
-                                                        .size(15.dp)
-                                                )
-                                            }
-                                            Spacer(modifier = Modifier.width(9.dp))
-                                            Column {
-                                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                                    Text(
-                                                        text = stream.name,
-                                                        color = KickoffFloodlightWhite,
-                                                        fontSize = 12.5.sp,
-                                                        fontWeight = FontWeight.Bold,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis,
-                                                        modifier = Modifier.weight(1f, fill = false)
-                                                    )
-                                                    Spacer(modifier = Modifier.width(6.dp))
-                                                    Surface(
-                                                        color = KickoffCanopyElevated,
-                                                        shape = RoundedCornerShape(4.dp),
-                                                        border = BorderStroke(0.6.dp, KickoffPitchEmerald)
-                                                    ) {
-                                                        Text(
-                                                            text = qualityBadge,
-                                                            color = KickoffFloodlightVolt,
-                                                            fontSize = 8.5.sp,
-                                                            fontWeight = FontWeight.ExtraBold,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                                        )
-                                                    }
-                                                }
-                                                Spacer(modifier = Modifier.height(2.dp))
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                                ) {
-                                                    Surface(
-                                                        color = KickoffGlassWell,
-                                                        shape = RoundedCornerShape(4.dp),
-                                                        border = BorderStroke(0.5.dp, KickoffEmeraldBorder)
-                                                    ) {
-                                                        Text(
-                                                            text = catalogMetaLabel,
-                                                            color = KickoffPitchEmerald,
-                                                            fontSize = 9.sp,
-                                                            fontWeight = FontWeight.Bold,
-                                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                                                        )
-                                                    }
-                                                    Text(
-                                                        text = "Auto-saves to Favorites",
-                                                        color = KickoffMistSilver,
-                                                        fontSize = 9.5.sp,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
-                                                }
-                                            }
-                                        }
-
-                                        Spacer(modifier = Modifier.width(8.dp))
-
-                                        Surface(
-                                            color = KickoffPitchEmerald,
-                                            shape = RoundedCornerShape(8.dp),
-                                            modifier = Modifier
-                                                .clickable { onWatchAndPinCatalogStream(stream) }
-                                                .testTag("watch_and_pin_btn_${stream.id}")
-                                        ) {
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
-                                            ) {
-                                                Text(
-                                                    text = "▶ Watch & Pin to Favorites",
-                                                    color = KickoffPitchBlack,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.ExtraBold
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                else -> {
                     Surface(
                         color = KickoffCanopyElevated,
                         shape = RoundedCornerShape(10.dp),
@@ -6761,7 +6730,10 @@ private fun BeinChannelMatcherBottomSheet(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Icon(
                                     imageVector = Icons.Default.Verified,
                                     contentDescription = null,
@@ -6770,23 +6742,50 @@ private fun BeinChannelMatcherBottomSheet(
                                 )
                                 Spacer(modifier = Modifier.width(6.dp))
                                 Text(
-                                    text = "Matched in Your Favorites (${state.favoriteMatchedStreams.size})",
+                                    text = if (hasFavorites) {
+                                        "Matched in Favorites (${state.favoriteMatchedStreams.size})"
+                                    } else {
+                                        "Matched in Playlist Catalog (${state.livePlaylistCandidates.size})"
+                                    },
                                     color = KickoffFloodlightWhite,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.ExtraBold
+                                    fontSize = if (isTv) 14.sp else 12.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                            Button(
-                                onClick = { onPlayMatchedFavoriteStream(state.favoriteMatchedStreams.first()) },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = KickoffPitchEmerald,
-                                    contentColor = KickoffPitchBlack
-                                ),
-                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text("Play First", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                            if (isTv) {
+                                Surface(
+                                    color = KickoffPitchEmerald,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.tvFocusableControl(
+                                        accentColor = KickoffFloodlightVolt,
+                                        shape = RoundedCornerShape(8.dp),
+                                        onClick = { primaryClick(primaryStreams.first()) }
+                                    )
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, contentDescription = null, tint = KickoffPitchBlack, modifier = Modifier.size(16.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Play First", color = KickoffPitchBlack, fontSize = 13.sp, fontWeight = FontWeight.ExtraBold)
+                                    }
+                                }
+                            } else {
+                                Button(
+                                    onClick = { primaryClick(primaryStreams.first()) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = KickoffPitchEmerald,
+                                        contentColor = KickoffPitchBlack
+                                    ),
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Play First", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold)
+                                }
                             }
                         }
                     }
@@ -6796,24 +6795,50 @@ private fun BeinChannelMatcherBottomSheet(
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .heightIn(max = 260.dp),
+                            .heightIn(max = if (isTv) 420.dp else 280.dp)
+                            .testTag(if (hasFavorites) "favorite_matched_streams_list" else "catalog_candidate_streams_list"),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        items(state.favoriteMatchedStreams, key = { it.id }) { stream ->
-                            val qualityBadge = when {
-                                stream.name.contains("4K", true) || stream.name.contains("UHD", true) -> "4K UHD"
-                                stream.name.contains("FHD", true) || stream.name.contains("1080", true) -> "FHD"
-                                stream.name.contains("HD", true) -> "HD"
-                                else -> "FAV"
+                        items(primaryStreams, key = { it.id }) { stream ->
+                            val qualityBadge = remember(stream.name) {
+                                buildHonestStreamQualityLabel(stream.name)
+                            }
+                            val regionTag = remember(stream.name) {
+                                StreamMetadataParser.extractRegionOrLangBadge(stream.name)
+                            }
+                            val streamMetaLabel = remember(qualityBadge, regionTag, hasFavorites) {
+                                buildString {
+                                    if (!regionTag.isNullOrBlank()) {
+                                        append(regionTag)
+                                        append(" • ")
+                                    }
+                                    append(if (hasFavorites) "★ Favorite" else "1-Tap Watch & Pin")
+                                }
+                            }
+                            val rowShape = RoundedCornerShape(12.dp)
+                            val rowInteractiveModifier = if (isTv) {
+                                Modifier.tvFocusableControl(
+                                    accentColor = KickoffFloodlightVolt,
+                                    shape = rowShape,
+                                    onClick = { primaryClick(stream) }
+                                )
+                            } else {
+                                Modifier
+                                    .clip(rowShape)
+                                    .clickable { primaryClick(stream) }
                             }
                             Surface(
                                 color = KickoffTurfSurface,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = rowShape,
                                 border = BorderStroke(1.2.dp, KickoffPitchEmerald),
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clickable { onPlayMatchedFavoriteStream(stream) }
-                                    .testTag("bein_matched_stream_${stream.id}")
+                                    .heightIn(min = 52.dp)
+                                    .then(rowInteractiveModifier)
+                                    .testTag(
+                                        if (hasFavorites) "bein_matched_stream_${stream.id}"
+                                        else "catalog_candidate_stream_${stream.id}"
+                                    )
                             ) {
                                 Row(
                                     modifier = Modifier
@@ -6843,9 +6868,9 @@ private fun BeinChannelMatcherBottomSheet(
                                         Column {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 Text(
-                                                    text = stream.name,
+                                                    text = sanitizeBroadcastChannelLabel(stream.name).ifBlank { stream.name },
                                                     color = KickoffFloodlightWhite,
-                                                    fontSize = 13.sp,
+                                                    fontSize = if (isTv) 14.sp else 13.sp,
                                                     fontWeight = FontWeight.Bold,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
@@ -6860,26 +6885,29 @@ private fun BeinChannelMatcherBottomSheet(
                                                     Text(
                                                         text = qualityBadge,
                                                         color = KickoffFloodlightVolt,
-                                                        fontSize = 9.sp,
+                                                        fontSize = if (isTv) 10.sp else 9.sp,
                                                         fontWeight = FontWeight.ExtraBold,
                                                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                                     )
                                                 }
                                             }
                                             Text(
-                                                text = "★ Saved in Favorites • Tap to Watch Immediately",
+                                                text = streamMetaLabel,
                                                 color = KickoffMistSilver,
-                                                fontSize = 10.sp
+                                                fontSize = if (isTv) 12.sp else 10.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
                                     }
 
                                     Spacer(modifier = Modifier.width(8.dp))
 
+                                    // Visual badge only (no nested clickable so TV D-Pad stays 1 focus stop per row)
                                     Surface(
                                         color = KickoffPitchEmerald,
                                         shape = RoundedCornerShape(8.dp),
-                                        modifier = Modifier.clickable { onPlayMatchedFavoriteStream(stream) }
+                                        modifier = Modifier.testTag("watch_and_pin_btn_${stream.id}")
                                     ) {
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
@@ -6895,7 +6923,7 @@ private fun BeinChannelMatcherBottomSheet(
                                             Text(
                                                 text = "Watch",
                                                 color = KickoffPitchBlack,
-                                                fontSize = 11.sp,
+                                                fontSize = if (isTv) 12.sp else 11.sp,
                                                 fontWeight = FontWeight.ExtraBold
                                             )
                                         }
@@ -6905,9 +6933,220 @@ private fun BeinChannelMatcherBottomSheet(
                         }
                     }
                 }
+
+                else -> {
+                    Surface(
+                        color = KickoffTurfSurface,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.2.dp, KickoffPitchEmerald),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("add_channel_to_favorites_prompt_card")
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(14.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.StarBorder,
+                                contentDescription = null,
+                                tint = KickoffTrophyGold,
+                                modifier = Modifier.size(24.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = state.missingFavoriteNotificationMessage,
+                                color = KickoffFloodlightWhite,
+                                fontSize = if (isTv) 14.sp else 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                textAlign = TextAlign.Center
+                            )
+                            val firstAvailableFavChannel = state.optionsAvailableInFavorites.firstOrNull {
+                                !it.equals(state.resolvedChannelLabel, ignoreCase = true)
+                            }
+                            if (firstAvailableFavChannel != null) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                if (isTv) {
+                                    Surface(
+                                        color = KickoffCanopyElevated,
+                                        shape = RoundedCornerShape(10.dp),
+                                        border = BorderStroke(1.dp, KickoffPitchEmerald),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .tvFocusableControl(
+                                                accentColor = KickoffFloodlightVolt,
+                                                shape = RoundedCornerShape(10.dp),
+                                                onClick = { onSelectMenaChannelOption(firstAvailableFavChannel) }
+                                            )
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.Center,
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                        ) {
+                                            Icon(Icons.Default.Star, contentDescription = null, tint = KickoffTrophyGold, modifier = Modifier.size(16.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = "Watch on $firstAvailableFavChannel",
+                                                color = KickoffFloodlightWhite,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                fontSize = 14.sp
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    OutlinedButton(
+                                        onClick = { onSelectMenaChannelOption(firstAvailableFavChannel) },
+                                        border = BorderStroke(1.dp, KickoffPitchEmerald),
+                                        colors = ButtonDefaults.outlinedButtonColors(
+                                            containerColor = KickoffCanopyElevated,
+                                            contentColor = KickoffFloodlightWhite
+                                        ),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Star,
+                                            contentDescription = null,
+                                            tint = KickoffTrophyGold,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Watch on $firstAvailableFavChannel (In Your Favorites)",
+                                            fontWeight = FontWeight.ExtraBold,
+                                            fontSize = 12.sp
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (activePlaylist == null) {
+                                    if (isTv) {
+                                        Surface(
+                                            color = KickoffPitchEmerald,
+                                            shape = RoundedCornerShape(10.dp),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .tvFocusableControl(
+                                                    accentColor = KickoffFloodlightVolt,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    onClick = onConnectPlaylist
+                                                )
+                                                .testTag("bein_sheet_connect_playlist_btn")
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(10.dp)) {
+                                                Text("Connect IPTV", color = KickoffPitchBlack, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                                            }
+                                        }
+                                    } else {
+                                        Button(
+                                            onClick = onConnectPlaylist,
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = KickoffPitchEmerald,
+                                                contentColor = KickoffPitchBlack
+                                            ),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("bein_sheet_connect_playlist_btn")
+                                        ) {
+                                            Text("Connect IPTV", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                        }
+                                    }
+                                } else {
+                                    if (isTv) {
+                                        Surface(
+                                            color = KickoffCanopyElevated,
+                                            shape = RoundedCornerShape(10.dp),
+                                            border = BorderStroke(1.dp, KickoffEmeraldBorder),
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .heightIn(min = 48.dp)
+                                                .tvFocusableControl(
+                                                    accentColor = KickoffFloodlightVolt,
+                                                    shape = RoundedCornerShape(10.dp),
+                                                    onClick = onOpenFavoritesScreen
+                                                )
+                                        ) {
+                                            Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(10.dp)) {
+                                                Text("Open Favorites", color = KickoffFloodlightWhite, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                            }
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = onOpenFavoritesScreen,
+                                            border = BorderStroke(1.dp, KickoffEmeraldBorder),
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Text("Open Favorites", color = KickoffFloodlightWhite, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                                if (isTv) {
+                                    Surface(
+                                        color = KickoffPitchEmerald,
+                                        shape = RoundedCornerShape(10.dp),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .heightIn(min = 48.dp)
+                                            .tvFocusableControl(
+                                                accentColor = KickoffFloodlightVolt,
+                                                shape = RoundedCornerShape(10.dp),
+                                                onClick = onDismiss
+                                            )
+                                            .testTag("missing_favorite_ok_btn")
+                                    ) {
+                                        Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(10.dp)) {
+                                            Text("OK", color = KickoffPitchBlack, fontWeight = FontWeight.ExtraBold, fontSize = 14.sp)
+                                        }
+                                    }
+                                } else {
+                                    Button(
+                                        onClick = onDismiss,
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = KickoffPitchEmerald,
+                                            contentColor = KickoffPitchBlack
+                                        ),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("missing_favorite_ok_btn")
+                                    ) {
+                                        Text("OK", fontWeight = FontWeight.ExtraBold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+
+    if (isTv) {
+        TvRightSideDrawer(
+            visible = true,
+            title = "${state.match.homeTeamName} vs ${state.match.awayTeamName}",
+            subtitle = "$sanitizedChannelLabel • ${state.resolvedProviderName}",
+            widthDp = 460.dp,
+            onDismiss = onDismiss
+        ) {
+            renderSheetBody()
+        }
+    } else {
+        ModalBottomSheet(
+            onDismissRequest = onDismiss,
+            containerColor = KickoffPitchBlack
+        ) {
+            renderSheetBody()
         }
     }
 }

@@ -128,7 +128,40 @@ import com.example.ui.theme.tvFocusablePill
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
+import java.util.Locale
 import kotlinx.coroutines.delay
+
+/**
+ * Deduplicates Continue Watching items across multi-version language/quality rows of the same
+ * series or movie, preserving the most recently watched entry per canonical group or cleaned title.
+ */
+fun deduplicateContinueWatching(
+    items: List<StreamEntity>,
+    targetStreamType: String,
+    maxItems: Int = 20
+): List<StreamEntity> {
+    if (maxItems <= 0) return emptyList()
+    val seenKeys = LinkedHashSet<String>()
+    val result = ArrayList<StreamEntity>()
+    val sorted = items
+        .filter { it.streamType.equals(targetStreamType, ignoreCase = true) }
+        .sortedByDescending { it.watchHistoryTimestamp }
+    for (item in sorted) {
+        val dedupeKey = if (item.canonicalGroupKey.isNotBlank()) {
+            item.canonicalGroupKey.trim().lowercase(Locale.ROOT)
+        } else {
+            StreamMetadataParser.cleanDisplayTitle(item.name)
+                .trim()
+                .lowercase(Locale.ROOT)
+                .ifBlank { "id_${item.id}" }
+        }
+        if (seenKeys.add(dedupeKey)) {
+            result.add(item)
+            if (result.size >= maxItems) break
+        }
+    }
+    return result
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -325,7 +358,7 @@ fun VodScreen(
     val resolvedRecentlyWatched = recentlyWatched ?: fallbackRecentlyWatched
     val targetStreamType = if (isMovies) "movie" else "series"
     val continueWatchingItems = remember(resolvedRecentlyWatched, targetStreamType) {
-        resolvedRecentlyWatched.filter { it.streamType.equals(targetStreamType, ignoreCase = true) }
+        deduplicateContinueWatching(resolvedRecentlyWatched, targetStreamType)
     }
 
     val onSelectCategory: (String?) -> Unit = { catId ->
@@ -1319,7 +1352,12 @@ internal fun TvVodCinemaScreen(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 20.dp, vertical = 6.dp),
+                                .padding(
+                                    start = 20.dp,
+                                    end = 20.dp,
+                                    top = 6.dp,
+                                    bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 12.dp
+                                ),
                             contentAlignment = Alignment.CenterStart
                         ) {
                             Surface(

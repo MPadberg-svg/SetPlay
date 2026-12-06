@@ -639,24 +639,52 @@ async function fetchLiveFromApiFootball(
   }
 }
 
+function formatEstCompactDate(date: Date): string {
+  const formatter = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  return formatter.format(date).replace(/-/g, "");
+}
+
 async function fetchLiveFromEspnFallback(): Promise<{
   ok: boolean;
   matches: CanonicalLiveMatch[];
 }> {
-  const todayCompact = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const now = new Date();
+  const todayEst = formatEstCompactDate(now);
+  const yesterdayEst = formatEstCompactDate(new Date(now.getTime() - 86_400_000));
+  const estDates = Array.from(new Set([yesterdayEst, todayEst]));
+
   const settled = await Promise.allSettled(
     COMPETITIONS.map(async (comp): Promise<{ ok: boolean; matches: CanonicalLiveMatch[] }> => {
-      const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${comp.espnSlug}/scoreboard?dates=${todayCompact}`;
-      const resp = await fetch(url, {
-        headers: {
-          Accept: "application/json",
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-        },
-      });
-      if (!resp.ok) return { ok: false, matches: [] };
-      const payload = (await resp.json()) as { events?: Array<Record<string, any>> };
-      const events = Array.isArray(payload.events) ? payload.events : [];
+      const seenEventIds = new Set<string>();
+      const events: Array<Record<string, any>> = [];
+      let anyOk = false;
+
+      for (const compactDate of estDates) {
+        const url = `https://site.api.espn.com/apis/site/v2/sports/soccer/${comp.espnSlug}/scoreboard?dates=${compactDate}`;
+        const resp = await fetch(url, {
+          headers: {
+            Accept: "application/json",
+            "User-Agent":
+              "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+          },
+        });
+        if (!resp.ok) continue;
+        anyOk = true;
+        const payload = (await resp.json()) as { events?: Array<Record<string, any>> };
+        const dayEvents = Array.isArray(payload.events) ? payload.events : [];
+        for (const ev of dayEvents) {
+          const evId = String(ev?.id ?? "");
+          if (evId && seenEventIds.has(evId)) continue;
+          if (evId) seenEventIds.add(evId);
+          events.push(ev);
+        }
+      }
+      if (!anyOk) return { ok: false, matches: [] };
       const liveMatches: CanonicalLiveMatch[] = [];
 
       for (const ev of events) {

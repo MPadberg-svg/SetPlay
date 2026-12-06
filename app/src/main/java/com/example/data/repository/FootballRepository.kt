@@ -182,7 +182,8 @@ enum class MatchStatus {
     UPCOMING,
     FINISHED,
     POSTPONED,
-    CANCELLED
+    CANCELLED,
+    SUSPENDED
 }
 
 data class FootballTeam(
@@ -768,7 +769,13 @@ class FootballRepository(
         rawIsoOrDate: String,
         expectedIsoDate: String?,
         rawFallbackDate: String = ""
-    ): Boolean = Companion.doesEventMatchExpectedIsoDate(rawIsoOrDate, expectedIsoDate, rawFallbackDate)
+    ): Boolean = Companion.doesEventMatchExpectedIsoDate(
+        rawIsoOrDate = rawIsoOrDate,
+        expectedIsoDate = expectedIsoDate,
+        rawFallbackDate = rawFallbackDate,
+        timeZoneId = getSelectedCountryZone().timeZoneId,
+        manualOffsetMinutes = if (getSelectedSeasonTimeMode() == SeasonTimeMode.AUTO) getManualTimeOffsetMinutes() else 0
+    )
 
     internal fun areSameClubNames(nameA: String, nameB: String): Boolean =
         Companion.areSameClubNames(nameA, nameB)
@@ -1306,7 +1313,11 @@ class FootballRepository(
         }.format(targetDate)
 
         val zone = getSelectedCountryZone()
-        val cacheKey = "${isoDateStr}_${zone.countryCode}"
+        val seasonMode = getSelectedSeasonTimeMode()
+        val manualOffset = if (seasonMode == SeasonTimeMode.AUTO) getManualTimeOffsetMinutes() else 0
+        val use24Hour = getKickoffUiPreferences().use24HourFormat
+        val cacheKey = "${isoDateStr}_${zone.countryCode}_${seasonMode.name}_${manualOffset}_${use24Hour}"
+        val utcSnapshotDateKey = "utc_${KickoffTimeEngine.formatUtcIsoDate(targetDate.time)}"
         val cacheTtlMs = if (dayTab == MatchDayTab.TODAY) 60_000L else 10L * 60_000L
         val cachedEntry = dayMatchesTtlCache[cacheKey]
         if (!forceLiveRefresh && cachedEntry != null && (nowMs - cachedEntry.first) < cacheTtlMs && cachedEntry.second.isNotEmpty()) {
@@ -1317,8 +1328,6 @@ class FootballRepository(
 
         // Va2 Static-First Fast Path: hydrate ETag-cached 8-day GitHub Pages schedule window
         KickoffStaticIndexManager.ensureLoaded(appContext, IptvRepository.syncOkHttpClient)
-        val seasonMode = getSelectedSeasonTimeMode()
-        val manualOffset = if (seasonMode == SeasonTimeMode.AUTO) getManualTimeOffsetMinutes() else 0
         val staticMatches = KickoffStaticIndexManager.getMatchesForIsoDate(
             isoDate = isoDateStr,
             dayTab = dayTab,
@@ -1443,7 +1452,7 @@ class FootballRepository(
                 }
                 val isDegradedStaticRun = uncoveredTournamentIds.isNotEmpty() && supplementedMatches.isEmpty()
                 dayMatchesTtlCache[cacheKey] = nowMs to resolvedStatic
-                persistDaySnapshot(isoDateStr, resolvedStatic, nowMs, isDegradedRun = isDegradedStaticRun)
+                persistDaySnapshot(utcSnapshotDateKey, resolvedStatic, nowMs, isDegradedRun = isDegradedStaticRun)
                 return@withContext resolvedStatic
             }
         }
@@ -1513,7 +1522,7 @@ class FootballRepository(
                         val edgeCompletedMs = System.currentTimeMillis()
                         val isDegradedEdgeRun = staticMatches.isEmpty() && resolvedEdge.size < 3
                         dayMatchesTtlCache[cacheKey] = edgeCompletedMs to resolvedEdge
-                        persistDaySnapshot(isoDateStr, resolvedEdge, edgeCompletedMs, isDegradedRun = isDegradedEdgeRun)
+                        persistDaySnapshot(utcSnapshotDateKey, resolvedEdge, edgeCompletedMs, isDegradedRun = isDegradedEdgeRun)
                         return@withContext resolvedEdge
                     }
                 }
@@ -1706,14 +1715,19 @@ class FootballRepository(
             }
         }
 
-        // Step 2: Merge SportAPI.ai fixtures & real-time live scores (authoritative for live scores, minute clock & `1H`/`HT`/`2H`/`FT` status)
+        // Step 2: Merge SportAPI.ai fixtures & real-time live scores (guarded via ProviderAuthorityEngine)
         for (sportApiMatch in parallelResults.sportApiMatches) {
             val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted, mergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = sportApiMatch
             } else {
-                mergedMap[key] = mergeMatchRecords(primaryLive = sportApiMatch, badgeAndTvSource = existing)
+                val preferSportApi = ProviderAuthorityEngine.shouldPreferCandidateLiveState(existing = existing, candidate = sportApiMatch)
+                mergedMap[key] = if (preferSportApi) {
+                    mergeMatchRecords(primaryLive = sportApiMatch, badgeAndTvSource = existing)
+                } else {
+                    mergeMatchRecords(primaryLive = existing, badgeAndTvSource = sportApiMatch)
+                }
             }
         }
 
@@ -1788,7 +1802,7 @@ class FootballRepository(
             .size
         val isDegradedRun = anyProviderOpen || (staticMatches.isEmpty() && contributingProviders <= 1)
         dayMatchesTtlCache[cacheKey] = fetchCompletedMs to stampedMatches
-        persistDaySnapshot(isoDateStr, stampedMatches, fetchCompletedMs, isDegradedRun = isDegradedRun)
+        persistDaySnapshot(utcSnapshotDateKey, stampedMatches, fetchCompletedMs, isDegradedRun = isDegradedRun)
         stampedMatches
     }
 
@@ -1998,7 +2012,10 @@ class FootballRepository(
     ) = withContext(Dispatchers.IO) {
         if (matches.isEmpty()) return@withContext
         runCatching {
-            val existingSnapshot = kickoffDaySnapshotDao.getSnapshotOnce(isoDateStr)
+            val cleanIso = isoDateStr.removePrefix("utc_")
+            val utcDateKey = "utc_$cleanIso"
+            val existingSnapshot = kickoffDaySnapshotDao.getSnapshotOnce(utcDateKey)
+                ?: kickoffDaySnapshotDao.getSnapshotOnce(isoDateStr)
             if (!shouldPersistSnapshotUpdate(
                     existingMatchCount = existingSnapshot?.matchCount ?: 0,
                     existingFetchedAtMs = existingSnapshot?.fetchedAtEpochMs ?: 0L,
@@ -2017,13 +2034,24 @@ class FootballRepository(
                 .ifBlank { "kickoff_merged" }
             kickoffDaySnapshotDao.upsertSnapshot(
                 KickoffDaySnapshotEntity(
-                    dateKey = isoDateStr,
+                    dateKey = utcDateKey,
                     payloadJson = payloadJson,
                     sourceSummary = sourceSummary,
                     fetchedAtEpochMs = fetchedAtMs,
                     matchCount = matches.size
                 )
             )
+            if (isoDateStr != utcDateKey) {
+                kickoffDaySnapshotDao.upsertSnapshot(
+                    KickoffDaySnapshotEntity(
+                        dateKey = isoDateStr,
+                        payloadJson = payloadJson,
+                        sourceSummary = sourceSummary,
+                        fetchedAtEpochMs = fetchedAtMs,
+                        matchCount = matches.size
+                    )
+                )
+            }
             val pruneCutoffMs = fetchedAtMs - (14L * 24L * 60L * 60L * 1000L)
             kickoffDaySnapshotDao.pruneOlderThan(pruneCutoffMs)
         }
@@ -2039,8 +2067,15 @@ class FootballRepository(
         val isoDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).apply {
             timeZone = effectiveTz
         }.format(calendar.time)
+        val utcIsoDate = KickoffTimeEngine.formatUtcIsoDate(nowMs + dayTab.dayOffset * 86_400_000L)
+        val utcDateKey = "utc_$utcIsoDate"
+        val localUtcDateKey = "utc_$isoDateStr"
 
-        val snapshot = runCatching { kickoffDaySnapshotDao.getSnapshotOnce(isoDateStr) }.getOrNull()
+        val snapshot = runCatching {
+            kickoffDaySnapshotDao.getSnapshotOnce(localUtcDateKey)
+                ?: kickoffDaySnapshotDao.getSnapshotOnce(utcDateKey)
+                ?: kickoffDaySnapshotDao.getSnapshotOnce(isoDateStr)
+        }.getOrNull()
             ?: return@withContext emptyList()
         if (snapshot.payloadJson.isBlank()) return@withContext emptyList()
 
@@ -2775,17 +2810,10 @@ class FootballRepository(
         } else null
 
         val canonicalRefMoroccoTime = match.referenceMoroccoTime.ifBlank { match.kickoffTimeFormatted }
-        val refEpochFromMorocco = deriveDefaultKickoffEpochMs(match.dayTab, canonicalRefMoroccoTime)
-        val effectiveEpochMs = if (manualOffsetMinutes != null) {
-            if (match.kickoffEpochMs > 0L) match.kickoffEpochMs else refEpochFromMorocco
-        } else if (
-            match.kickoffEpochMs > 0L &&
-            (match.referenceMoroccoTime.isBlank() ||
-                formatDynamicKickoffTime(match.kickoffEpochMs, UserZoneRegistry.defaultCountryZone, isSummer = true) == canonicalRefMoroccoTime)
-        ) {
+        val effectiveEpochMs = if (match.kickoffEpochMs > 0L) {
             match.kickoffEpochMs
         } else {
-            refEpochFromMorocco
+            deriveDefaultKickoffEpochMs(match.dayTab, canonicalRefMoroccoTime)
         }
 
         val localizedKickoffTime: String
@@ -2815,9 +2843,31 @@ class FootballRepository(
                 manualOffsetMinutes = manualOffsetMinutes
             )
             zoneTzId = formatGmtZoneIdFromOffsetMinutes(effectiveOffsetMins)
+        } else if (seasonTimeMode == SeasonTimeMode.AUTO) {
+            val refEpochForBadge = if (effectiveEpochMs > 0L) effectiveEpochMs else System.currentTimeMillis()
+            localizedKickoffTime = if (effectiveEpochMs > 0L) {
+                zone.formatLocalTime(
+                    epochMs = effectiveEpochMs,
+                    manualOffsetMinutes = 0,
+                    use24Hour = use24Hour
+                )
+            } else {
+                zone.convertMoroccoTimeToZoneTime(
+                    moroccoTimeHHmm = canonicalRefMoroccoTime,
+                    mode = SeasonTimeMode.AUTO,
+                    epochMs = refEpochForBadge
+                )
+            }
+            utcOffsetBadge = zone.getUtcOffsetBadge(epochMs = refEpochForBadge, mode = SeasonTimeMode.AUTO)
+            val effectiveOffsetMins = zone.getEffectiveOffsetMinutes(mode = SeasonTimeMode.AUTO, epochMs = refEpochForBadge)
+            zoneTzId = formatGmtZoneIdFromOffsetMinutes(effectiveOffsetMins)
         } else {
             val isSummer = zone.isSummerTimeActive(mode = seasonTimeMode, epochMs = effectiveEpochMs)
-            localizedKickoffTime = if (effectiveEpochMs > 0L) {
+            val isSyntheticCopiedLegacyFixture = match.sourceProvider.isBlank() &&
+                canonicalRefMoroccoTime.isNotBlank() &&
+                canonicalRefMoroccoTime != "20:00" &&
+                match.kickoffEpochMs == deriveDefaultKickoffEpochMs(match.dayTab, "20:00")
+            localizedKickoffTime = if (effectiveEpochMs > 0L && !isSyntheticCopiedLegacyFixture) {
                 formatDynamicKickoffTime(effectiveEpochMs, zone, isSummer)
             } else {
                 zone.convertMoroccoTimeToZoneTime(
@@ -3488,14 +3538,19 @@ class FootballRepository(
             }
         }
 
-        // 2. Merge SportAPI.ai real-time live scores & match minutes (Primary live source of truth)
+        // 2. Merge SportAPI.ai real-time live scores & match minutes (guarded via ProviderAuthorityEngine)
         for (sportApiMatch in sportApiLiveMatches) {
             val key = findOrBuildMergeKey(mergedMap, sportApiMatch.homeTeamName, sportApiMatch.awayTeamName, sportApiMatch.tournamentId, sportApiMatch.kickoffTimeFormatted, pollMergeIndex)
             val existing = mergedMap[key]
             if (existing == null) {
                 mergedMap[key] = sportApiMatch
             } else {
-                mergedMap[key] = mergeMatchRecords(primaryLive = sportApiMatch, badgeAndTvSource = existing)
+                val preferSportApi = ProviderAuthorityEngine.shouldPreferCandidateLiveState(existing = existing, candidate = sportApiMatch)
+                mergedMap[key] = if (preferSportApi) {
+                    mergeMatchRecords(primaryLive = sportApiMatch, badgeAndTvSource = existing)
+                } else {
+                    mergeMatchRecords(primaryLive = existing, badgeAndTvSource = sportApiMatch)
+                }
             }
         }
 
@@ -4037,10 +4092,13 @@ class FootballRepository(
             upper == "FT" || upper == "AET" || upper == "AP" || upper.contains("FINISH") || upper.contains("ENDED") ->
                 MatchStatus.FINISHED to "FT"
 
-            upper == "PST" || upper == "SUSP" || upper.contains("POSTPON") || upper.contains("SUSPEND") ->
+            upper == "PST" || upper.contains("POSTPON") ->
                 MatchStatus.POSTPONED to "PST"
 
-            upper == "CANC" || upper == "ABD" || upper.contains("CANCEL") || upper.contains("ABANDON") ->
+            upper == "SUSP" || upper == "INT" || upper == "ABD" || upper.contains("SUSPEND") || upper.contains("INTERRUPT") ->
+                MatchStatus.SUSPENDED to "SUSP"
+
+            upper == "CANC" || upper.contains("CANCEL") || upper.contains("ABANDON") ->
                 MatchStatus.CANCELLED to "CANC"
 
             else -> MatchStatus.UPCOMING to kickoffTime
@@ -4431,8 +4489,7 @@ class FootballRepository(
                     val ev = events.optJSONObject(i) ?: continue
                     val eventId = ev.optString("id", "${tournament.tournamentId}_$i")
                     val dateIso = ev.optString("date", "")
-                    val eventMoroccoDate = formatIsoToMoroccoDate(dateIso)
-                    if (eventMoroccoDate.isBlank() || eventMoroccoDate != expectedMoroccoIsoDate) {
+                    if (!doesEventMatchExpectedIsoDate(dateIso, expectedMoroccoIsoDate)) {
                         continue
                     }
 
@@ -4488,9 +4545,13 @@ class FootballRepository(
 
                     val (matchStatus, badgeText) = when {
                         combinedEspnStatus.contains("Postponed", ignoreCase = true) ||
-                            combinedEspnStatus.contains("Suspended", ignoreCase = true) ||
                             shortDetail.equals("PST", ignoreCase = true) ->
                             MatchStatus.POSTPONED to "PST"
+                        combinedEspnStatus.contains("Suspended", ignoreCase = true) ||
+                            combinedEspnStatus.contains("Interrupted", ignoreCase = true) ||
+                            shortDetail.equals("SUSP", ignoreCase = true) ||
+                            shortDetail.equals("INT", ignoreCase = true) ->
+                            MatchStatus.SUSPENDED to "SUSP"
                         combinedEspnStatus.contains("Canceled", ignoreCase = true) ||
                             combinedEspnStatus.contains("Cancelled", ignoreCase = true) ||
                             combinedEspnStatus.contains("Abandoned", ignoreCase = true) ||
@@ -5287,8 +5348,9 @@ class FootballRepository(
                 "IN_PLAY" -> if (minuteVal > 45) "2H" else "1H"
                 "PAUSED" -> "HT"
                 "FINISHED", "AWARDED" -> "FT"
-                "POSTPONED", "SUSPENDED", "PST" -> "PST"
-                "CANCELLED", "CANCELED", "ABANDONED", "CANC", "ABD" -> "CANC"
+                "POSTPONED", "PST" -> "PST"
+                "SUSPENDED", "SUSP", "INT", "ABD" -> "SUSP"
+                "CANCELLED", "CANCELED", "ABANDONED", "CANC" -> "CANC"
                 else -> "NS"
             }
             val (status, badge) = parseLiveStatusAndMinuteBadge(mappedShortStatus, minuteVal, kickoffTime, injuryTimeVal)
@@ -6001,7 +6063,8 @@ class FootballRepository(
         private const val SPORTAPI_MAX_REQ_PER_DAY = 2000
 
         // API #2: TheSportsDB Free v1 API with shared public key 123 & 30 req/min ceiling
-        const val THESPORTSDB_BASE_URL = "https://www.thesportsdb.com/api/v1/json/123"
+        const val THESPORTSDB_API_KEY = "123"
+        const val THESPORTSDB_BASE_URL = "https://www.thesportsdb.com/api/v1/json/$THESPORTSDB_API_KEY"
         const val BOTOLA_PRO_SPORTSDB_LEAGUE_ID = "4520"
         internal const val THESPORTSDB_MAX_REQ_PER_MINUTE = 30
 
@@ -6430,7 +6493,9 @@ class FootballRepository(
             val parts = cleaned.split(":")
             val hour = parts.getOrNull(0)?.filter { it.isDigit() }?.toIntOrNull() ?: 20
             val minute = parts.getOrNull(1)?.take(2)?.filter { it.isDigit() }?.toIntOrNull() ?: 0
-            val refTz = TimeZone.getTimeZone("GMT+01:00")
+            val nowMs = System.currentTimeMillis()
+            val offsetMs = KickoffTimeEngine.resolveOffsetMillis("Africa/Casablanca", nowMs, 0)
+            val refTz = TimeZone.getTimeZone("UTC").apply { rawOffset = offsetMs }
             val cal = Calendar.getInstance(refTz).apply {
                 add(Calendar.DAY_OF_YEAR, dayTab.dayOffset)
                 set(Calendar.HOUR_OF_DAY, hour.coerceIn(0, 23))
@@ -6521,20 +6586,68 @@ class FootballRepository(
             return ""
         }
 
+        internal fun parseRawIsoToUtcEpochMs(rawIso: String): Long? {
+            val trimmed = rawIso.trim()
+            if (trimmed.isBlank() || Regex("""^\d{4}-\d{2}-\d{2}$""").matches(trimmed)) {
+                return null
+            }
+            var cleaned = trimmed.replace(Regex("""\.\d+(Z|[+-]\d{2}:?\d{2})"""), "$1")
+            if (cleaned.endsWith("+00:00") || cleaned.endsWith("-00:00")) {
+                cleaned = cleaned.dropLast(6) + "Z"
+            } else if (Regex(""".*[+-]\d{2}:\d{2}$""").matches(cleaned)) {
+                val tzPart = cleaned.takeLast(6).replace(":", "")
+                cleaned = cleaned.dropLast(6) + tzPart
+            }
+            val patterns = listOf(
+                "yyyy-MM-dd'T'HH:mm:ss'Z'",
+                "yyyy-MM-dd'T'HH:mm'Z'",
+                "yyyy-MM-dd'T'HH:mm:ssZ",
+                "yyyy-MM-dd'T'HH:mmZ",
+                "yyyy-MM-dd'T'HH:mm:ss",
+                "yyyy-MM-dd'T'HH:mm",
+                "yyyy-MM-dd HH:mm:ss",
+                "yyyy-MM-dd HH:mm"
+            )
+            for (pattern in patterns) {
+                try {
+                    val parser = SimpleDateFormat(pattern, Locale.US).apply {
+                        timeZone = TimeZone.getTimeZone("UTC")
+                    }
+                    val parsed: Date = parser.parse(cleaned) ?: continue
+                    return parsed.time
+                } catch (_: Exception) {
+                }
+            }
+            return null
+        }
+
         fun doesEventMatchExpectedIsoDate(
             rawIsoOrDate: String,
             expectedIsoDate: String?,
-            rawFallbackDate: String = ""
+            rawFallbackDate: String = "",
+            timeZoneId: String = java.time.ZoneId.systemDefault().id,
+            manualOffsetMinutes: Int = 0
         ): Boolean {
             val expected = expectedIsoDate?.trim().orEmpty()
             if (expected.isBlank()) return true
-            val moroccoDate = formatIsoToMoroccoDate(rawIsoOrDate)
-            val fallbackDate = rawFallbackDate.trim().take(10)
-            if (moroccoDate.isBlank() && fallbackDate.isBlank()) return false
-            if (moroccoDate.isNotBlank()) {
-                return moroccoDate == expected
+            val parsedEpochMs = parseRawIsoToUtcEpochMs(rawIsoOrDate)
+            if (parsedEpochMs != null && parsedEpochMs > 0L) {
+                return KickoffTimeEngine.isEpochInLocalDay(
+                    kickoffEpochMs = parsedEpochMs,
+                    localIsoDate = expected,
+                    timeZoneId = timeZoneId,
+                    manualOffsetMinutes = manualOffsetMinutes
+                )
             }
-            return fallbackDate == expected
+            val trimmed = rawIsoOrDate.trim()
+            if (Regex("""^\d{4}-\d{2}-\d{2}$""").matches(trimmed)) {
+                return trimmed == expected
+            }
+            val fallbackDate = rawFallbackDate.trim().take(10)
+            if (fallbackDate.isNotBlank()) {
+                return fallbackDate == expected
+            }
+            return false
         }
 
         /**

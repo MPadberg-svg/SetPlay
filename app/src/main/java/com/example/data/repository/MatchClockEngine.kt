@@ -74,13 +74,14 @@ object MatchClockEngine {
 
     private val anchorRegistry = ConcurrentHashMap<String, MatchClockAnchor>()
 
-    const val AUTHORITY_API_FOOTBALL = 100
-    const val AUTHORITY_365_SCORES = 92
-    const val AUTHORITY_SPORT_API_AI = 88
-    const val AUTHORITY_ESPN = 82
-    const val AUTHORITY_FOOTBALL_DATA_ORG = 74
-    const val AUTHORITY_THESPORTSDB = 50
-    const val AUTHORITY_FALLBACK = 10
+    const val AUTHORITY_API_FOOTBALL = ProviderAuthorityEngine.AUTHORITY_API_FOOTBALL
+    const val AUTHORITY_EDGE_WORKER = ProviderAuthorityEngine.AUTHORITY_EDGE_WORKER
+    const val AUTHORITY_ESPN = ProviderAuthorityEngine.AUTHORITY_ESPN
+    const val AUTHORITY_SPORT_API_AI = ProviderAuthorityEngine.AUTHORITY_SPORT_API_AI
+    const val AUTHORITY_FOOTBALL_DATA_ORG = ProviderAuthorityEngine.AUTHORITY_FOOTBALL_DATA_ORG
+    const val AUTHORITY_365_SCORES = ProviderAuthorityEngine.AUTHORITY_SCORES_365
+    const val AUTHORITY_THESPORTSDB = ProviderAuthorityEngine.AUTHORITY_THESPORTSDB
+    const val AUTHORITY_FALLBACK = ProviderAuthorityEngine.AUTHORITY_FALLBACK
 
     fun clearRegistryForTests() {
         anchorRegistry.clear()
@@ -89,36 +90,37 @@ object MatchClockEngine {
     fun getAnchor(matchId: String): MatchClockAnchor? = anchorRegistry[matchId]
 
     /**
-     * Determines the upstream provider name and authority rank for a [FootballMatch] record.
+     * Determines the upstream provider name and authority rank for a [FootballMatch] record,
+     * unified with [ProviderAuthorityEngine].
      */
     fun resolveProviderAuthority(
         match: FootballMatch,
         explicitProvider: String? = null
     ): Pair<String, Int> {
         if (!explicitProvider.isNullOrBlank()) {
-            val rank = when (explicitProvider.lowercase(Locale.ROOT)) {
-                "api-football", "apifootball" -> AUTHORITY_API_FOOTBALL
-                "365scores" -> AUTHORITY_365_SCORES
-                "sportapi.ai", "sportapi" -> AUTHORITY_SPORT_API_AI
-                "espn" -> AUTHORITY_ESPN
-                "football-data.org", "footballdata" -> AUTHORITY_FOOTBALL_DATA_ORG
-                "thesportsdb", "tsdb" -> AUTHORITY_THESPORTSDB
-                else -> AUTHORITY_THESPORTSDB
-            }
+            val rank = ProviderAuthorityEngine.authorityRankForProvider(explicitProvider)
             return explicitProvider to rank
+        }
+        if (match.sourceProvider.isNotBlank()) {
+            val rank = ProviderAuthorityEngine.authorityRankForProvider(match.sourceProvider)
+            if (rank > AUTHORITY_FALLBACK) {
+                return match.sourceProvider to rank
+            }
         }
         val id = match.matchId.lowercase(Locale.ROOT)
         return when {
             id.startsWith("apif_") || match.apiFootballFixtureId.isNotBlank() ->
                 "API-Football" to AUTHORITY_API_FOOTBALL
-            id.startsWith("365_") ->
-                "365Scores" to AUTHORITY_365_SCORES
-            id.startsWith("sportapi_") ->
-                "SportAPI.ai" to AUTHORITY_SPORT_API_AI
+            id.startsWith("edge_") ->
+                "EdgeWorker" to AUTHORITY_EDGE_WORKER
             id.startsWith("espn_") || match.espnEventId.isNotBlank() ->
                 "ESPN" to AUTHORITY_ESPN
-            id.startsWith("fdorg_") ->
+            id.startsWith("sportapi_") ->
+                "SportAPI.ai" to AUTHORITY_SPORT_API_AI
+            id.startsWith("fdo_") || id.startsWith("fd_") || id.startsWith("fdorg_") ->
                 "Football-Data.org" to AUTHORITY_FOOTBALL_DATA_ORG
+            id.startsWith("365_") || id.startsWith("scores365_") ->
+                "365Scores" to AUTHORITY_365_SCORES
             id.startsWith("tsdb_") || match.sportsDbEventId.isNotBlank() ->
                 "TheSportsDB" to AUTHORITY_THESPORTSDB
             else ->

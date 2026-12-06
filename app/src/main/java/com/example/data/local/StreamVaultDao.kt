@@ -312,7 +312,7 @@ interface StreamDao {
     suspend fun toggleFavorite(id: Long, isFav: Boolean)
 
     // Watch history / Recently watched
-    @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND watchHistoryTimestamp > 0 ORDER BY watchHistoryTimestamp DESC LIMIT 20")
+    @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND watchHistoryTimestamp > 0 ORDER BY watchHistoryTimestamp DESC LIMIT 120")
     fun getRecentlyWatched(playlistId: Long): Flow<List<StreamEntity>>
 
     @Query("UPDATE streams SET watchHistoryTimestamp = :timestamp WHERE id = :id")

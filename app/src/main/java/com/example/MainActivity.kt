@@ -23,6 +23,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -43,6 +44,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -52,6 +54,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
@@ -119,6 +122,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -159,6 +163,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
@@ -177,6 +182,7 @@ import com.example.ui.livetv.LiveTvScreen
 import com.example.ui.livetv.LiveTvViewModel
 import com.example.ui.player.phone.MiniPlayerCard
 import com.example.ui.parental.ParentalControlsScreen
+import com.example.ui.parental.TvNumericPinPad
 import com.example.ui.player.PlayerScreen
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.playlists.PlaylistsScreen
@@ -185,6 +191,11 @@ import com.example.ui.sync.TvSyncCompanionBar
 import com.example.ui.sync.TvSyncModalSheet
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.LocalBottomOverlayPadding
+import com.example.ui.theme.LocalReducedMotion
+import com.example.ui.theme.LocalSectionTheme
+import com.example.ui.theme.rememberReducedMotionState
+import com.example.ui.theme.rememberSectionThemeState
+import com.example.ui.theme.resolveSectionPalette
 import com.example.ui.theme.shouldShowPhoneBottomNav
 import com.example.ui.theme.ArenaFloodlightLime
 import com.example.ui.theme.Champagne
@@ -457,20 +468,6 @@ fun MainAppContent(
     var showPinDialog by remember { mutableStateOf(false) }
     var enteredPin by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf<String?>(null) }
-    var dismissedMiniStream by remember { mutableStateOf<Pair<StreamEntity, PlaylistEntity>?>(null) }
-    var dismissedMiniStreamTick by remember { mutableStateOf(0) }
-
-    LaunchedEffect(dismissedMiniStreamTick, dismissedMiniStream) {
-        if (dismissedMiniStream != null) {
-            kotlinx.coroutines.delay(4000L)
-            dismissedMiniStream = null
-        }
-    }
-    LaunchedEffect(playerUiState.currentStream?.id) {
-        if (playerUiState.currentStream != null) {
-            dismissedMiniStream = null
-        }
-    }
 
     val context = LocalContext.current
     val activity = context as? Activity
@@ -1007,20 +1004,20 @@ fun MainAppContent(
             }
         )
     } else {
-        val targetSectionBaseColor = when (currentScreen) {
-            AppScreen.HOME -> KickoffPitchBlack
-            AppScreen.LIVE_TV -> TvMidnightSlate
-            AppScreen.MOVIES -> MoviesSapphireNavy
-            AppScreen.SERIES -> SeriesPineBase
-            AppScreen.FAVORITES -> FavoritesObsidianBase
-            else -> DarkGraphite
-        }
-        val sectionBaseColor by animateColorAsState(
-            targetValue = targetSectionBaseColor,
-            animationSpec = tween(durationMillis = 380),
-            label = "section_base_bg"
+        val isTvShell = activeEdition == com.example.util.SetPlayEdition.TV
+        val reducedMotion = rememberReducedMotionState()
+        val sectionTheme = rememberSectionThemeState(
+            currentScreen = currentScreen,
+            isTv = isTvShell,
+            reducedMotion = reducedMotion
         )
+        val sectionBaseColor = sectionTheme.baseSurface
+        val saveableStateHolder = rememberSaveableStateHolder()
 
+        CompositionLocalProvider(
+            LocalReducedMotion provides reducedMotion,
+            LocalSectionTheme provides sectionTheme
+        ) {
         val renderMainScreenContent: @Composable (Modifier) -> Unit = { containerModifier ->
             BoxWithConstraints(
                 modifier = containerModifier.fillMaxSize()
@@ -1028,20 +1025,26 @@ fun MainAppContent(
                 AnimatedContent(
                     targetState = currentScreen,
                     transitionSpec = {
-                        val forward = targetState.ordinal >= initialState.ordinal
-                        val enterSlide = slideInHorizontally(
-                            animationSpec = tween(durationMillis = 260),
-                            initialOffsetX = { fullWidth -> if (forward) fullWidth / 14 else -fullWidth / 14 }
-                        ) + fadeIn(animationSpec = tween(durationMillis = 240))
-                        val exitSlide = slideOutHorizontally(
-                            animationSpec = tween(durationMillis = 190),
-                            targetOffsetX = { fullWidth -> if (forward) -fullWidth / 18 else fullWidth / 18 }
-                        ) + fadeOut(animationSpec = tween(durationMillis = 160))
-                        enterSlide togetherWith exitSlide
+                        if (reducedMotion) {
+                            fadeIn(animationSpec = tween(durationMillis = 0)) togetherWith
+                                fadeOut(animationSpec = tween(durationMillis = 0))
+                        } else {
+                            val forward = targetState.ordinal >= initialState.ordinal
+                            val enterSlide = slideInHorizontally(
+                                animationSpec = tween(durationMillis = 240),
+                                initialOffsetX = { fullWidth -> if (forward) fullWidth / 14 else -fullWidth / 14 }
+                            ) + fadeIn(animationSpec = tween(durationMillis = 220))
+                            val exitSlide = slideOutHorizontally(
+                                animationSpec = tween(durationMillis = 180),
+                                targetOffsetX = { fullWidth -> if (forward) -fullWidth / 18 else fullWidth / 18 }
+                            ) + fadeOut(animationSpec = tween(durationMillis = 150))
+                            enterSlide togetherWith exitSlide
+                        }
                     },
                     label = "luxury_section_transition",
                     modifier = Modifier.fillMaxSize()
                 ) { targetScreen ->
+                    saveableStateHolder.SaveableStateProvider(key = targetScreen) {
                     when (targetScreen) {
                         AppScreen.HOME -> HomeScreen(
                             mainViewModel = mainViewModel,
@@ -1091,12 +1094,18 @@ fun MainAppContent(
                             }
                         )
                         AppScreen.PLAYLISTS -> PlaylistsScreen(
-                            viewModel = mainViewModel
+                            viewModel = mainViewModel,
+                            onOpenPhoneSync = {
+                                mainViewModel.startTvHostMode()
+                                openTvSyncSheetOnHostTab = true
+                                showTvSyncSheet = true
+                            }
                         )
                         AppScreen.PARENTAL_SETTINGS -> ParentalControlsScreen(
                             viewModel = mainViewModel,
                             activePlaylist = activePlaylist
                         )
+                    }
                     }
                 }
 
@@ -1121,100 +1130,80 @@ fun MainAppContent(
                         onExpandFullScreen = { isFullScreenPlayer = true },
                         onTogglePlayPause = { playerViewModel.togglePlayPause() },
                         onDismiss = {
-                            val streamToSave = playerUiState.currentStream
-                            val playlistToSave = activePlaylist
-                            if (streamToSave != null && playlistToSave != null) {
-                                dismissedMiniStream = streamToSave to playlistToSave
-                                dismissedMiniStreamTick += 1
-                            }
                             playerViewModel.stopAndClosePlayer()
                             isFullScreenPlayer = false
                         }
                     )
                 }
-
-                if (editionPolicy.allowInAppPip && dismissedMiniStream != null) {
-                    val savedPair = dismissedMiniStream!!
-                    Surface(
-                        color = Color(0xF0141820),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.55f)),
-                        shadowElevation = 10.dp,
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(start = 16.dp, end = 16.dp, bottom = 92.dp)
-                            .testTag("mini_player_undo_snackbar")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Text(
-                                text = "Mini-player closed",
-                                color = Color.White,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            TextButton(
-                                onClick = {
-                                    dismissedMiniStream = null
-                                    playerViewModel.playStream(savedPair.first, savedPair.second)
-                                }
-                            ) {
-                                Text(
-                                    text = "Undo",
-                                    color = AmberGold,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.ExtraBold
-                                )
-                            }
-                        }
-                    }
-                }
             }
         }
 
-        if (activeEdition == com.example.util.SetPlayEdition.TV) {
+        if (isTvShell) {
             // =========================================================================
             // 10-FOOT WIDESCREEN ANDROID TV SHELL (`SetPlayEdition.TV`)
+            // - 5% Overscan Safe Container (`48.dp` H / `27.dp` V)
+            // - `LocalBottomOverlayPadding` = `0.dp` (reclaims 112dp mobile void)
+            // - Zero-reflow Box overlay rail expanding `76.dp` -> `248.dp` over scrim
             // =========================================================================
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(sectionBaseColor)
-                    .testTag("main_scaffold")
-            ) {
-                TvLeftNavigationRail(
-                    currentScreen = currentScreen,
-                    liveMatchesCount = liveMatchesCount,
-                    favoritesCount = favorites.size,
-                    tvSyncState = tvSyncState,
-                    onScreenSelected = { screen ->
-                        mainViewModel.setScreen(screen)
-                    },
-                    onOpenTvSyncQr = {
-                        mainViewModel.startTvHostMode()
-                        openTvSyncSheetOnHostTab = true
-                        showTvSyncSheet = true
-                    },
-                    hasKickoffSourceIssue = hasKickoffSourceIssue,
-                    onOpenKickoffSettings = {
-                        mainViewModel.openKickoffSettingsCenter(if (hasKickoffSourceIssue) 3 else 0)
-                    },
-                    activeRailItemFocusRequester = tvRailFocusRequester,
-                    onRailFocusChanged = { hasFocus ->
-                        isFocusInTvLeftRail = hasFocus
-                    }
-                )
-
-                Column(
+            CompositionLocalProvider(LocalBottomOverlayPadding provides 0.dp) {
+                Box(
                     modifier = Modifier
-                        .weight(1f)
                         .fillMaxSize()
+                        .background(sectionBaseColor)
+                        .testTag("main_scaffold")
                 ) {
-                    renderMainScreenContent(Modifier.weight(1f))
+                    TvOverscanContainer(modifier = Modifier.fillMaxSize()) {
+                        // Fixed start clearance (`76.dp`) — main TV content NEVER reflows on rail focus
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(start = 76.dp)
+                        ) {
+                            renderMainScreenContent(Modifier.fillMaxSize())
+                        }
+
+                        // Subtle dim scrim over content when the TV Prism Rail expands
+                        AnimatedVisibility(
+                            visible = isFocusInTvLeftRail,
+                            enter = fadeIn(tween(durationMillis = if (reducedMotion) 0 else 180)),
+                            exit = fadeOut(tween(durationMillis = if (reducedMotion) 0 else 140)),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .zIndex(1f)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.45f))
+                            )
+                        }
+
+                        TvLeftNavigationRail(
+                            currentScreen = currentScreen,
+                            liveMatchesCount = liveMatchesCount,
+                            favoritesCount = favorites.size,
+                            tvSyncState = tvSyncState,
+                            onScreenSelected = { screen ->
+                                mainViewModel.setScreen(screen)
+                            },
+                            onOpenTvSyncQr = {
+                                mainViewModel.startTvHostMode()
+                                openTvSyncSheetOnHostTab = true
+                                showTvSyncSheet = true
+                            },
+                            hasKickoffSourceIssue = hasKickoffSourceIssue,
+                            onOpenKickoffSettings = {
+                                mainViewModel.openKickoffSettingsCenter(if (hasKickoffSourceIssue) 3 else 0)
+                            },
+                            activeRailItemFocusRequester = tvRailFocusRequester,
+                            onRailFocusChanged = { hasFocus ->
+                                isFocusInTvLeftRail = hasFocus
+                            },
+                            modifier = Modifier
+                                .align(Alignment.CenterStart)
+                                .zIndex(2f)
+                        )
+                    }
                 }
             }
         } else {
@@ -1348,6 +1337,7 @@ fun MainAppContent(
                     }
                 }
             }
+        }
         }
     }
 
@@ -1516,6 +1506,47 @@ fun MainAppContent(
 
     // Salted SHA-256 Parental PIN Challenge Modal with Brute-Force Rate Limiting
     if (showPinDialog) {
+        val submitParentalPin: (String) -> Unit = { candidatePin ->
+            scope.launch {
+                val lockoutSec = SecurityManager.getPinLockoutRemainingSeconds()
+                if (lockoutSec > 0) {
+                    pinError = "Too many failed attempts. Try again in ${lockoutSec}s."
+                    return@launch
+                }
+                if (mainViewModel.repository.verifyParentalPin(candidatePin)) {
+                    mainViewModel.unlockParentalSession()
+                    showPinDialog = false
+                    pendingStreamToPlay?.let { stream ->
+                        if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive) {
+                            playerViewModel.stopAndClosePlayer()
+                            isFullScreenPlayer = false
+                            mainViewModel.playStreamOnSyncedTv(stream, activePlaylist)
+                        } else {
+                            isFullScreenPlayer = true
+                            activePlaylist?.let { playlist ->
+                                playerViewModel.playStream(stream, playlist)
+                            }
+                        }
+                    }
+                    pendingUnlockCallback?.invoke()
+                    pendingStreamToPlay = null
+                    pendingUnlockCallback = null
+                    enteredPin = ""
+                    pinError = null
+                } else {
+                    val newLockout = SecurityManager.getPinLockoutRemainingSeconds()
+                    pinError = if (newLockout > 0) {
+                        "PIN locked for ${newLockout}s due to repeated failures."
+                    } else {
+                        "Incorrect PIN. Try again."
+                    }
+                    if (activeEdition == com.example.util.SetPlayEdition.TV) {
+                        enteredPin = ""
+                    }
+                }
+            }
+        }
+
         AlertDialog(
             onDismissRequest = {
                 showPinDialog = false
@@ -1540,69 +1571,48 @@ fun MainAppContent(
                             "This category is protected by Parental Lock. Enter your 4-digit PIN to browse (Default: 0000):"
                         },
                         color = Champagne,
-                        fontSize = 13.sp
+                        fontSize = if (activeEdition == com.example.util.SetPlayEdition.TV) 14.sp else 13.sp
                     )
                     Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = enteredPin,
-                        onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) enteredPin = it },
-                        placeholder = { Text("4 Digits", color = Champagne.copy(alpha = 0.6f)) },
-                        singleLine = true,
-                        isError = pinError != null,
-                        supportingText = pinError?.let { { Text(it, color = LiveRed) } },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = AmberGold,
-                            unfocusedBorderColor = Champagne.copy(alpha = 0.4f),
-                            focusedContainerColor = DarkGraphite,
-                            unfocusedContainerColor = DarkGraphite,
-                            focusedTextColor = PaleGold,
-                            unfocusedTextColor = PaleGold
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("pin_input_field")
-                    )
+                    if (activeEdition == com.example.util.SetPlayEdition.TV) {
+                        TvNumericPinPad(
+                            pin = enteredPin,
+                            onPinChange = {
+                                enteredPin = it
+                                pinError = null
+                            },
+                            errorMessage = pinError,
+                            accentColor = AmberGold,
+                            onPinComplete = { completedPin ->
+                                submitParentalPin(completedPin)
+                            }
+                        )
+                    } else {
+                        OutlinedTextField(
+                            value = enteredPin,
+                            onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) enteredPin = it },
+                            placeholder = { Text("4 Digits", color = Champagne.copy(alpha = 0.6f)) },
+                            singleLine = true,
+                            isError = pinError != null,
+                            supportingText = pinError?.let { { Text(it, color = LiveRed) } },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = AmberGold,
+                                unfocusedBorderColor = Champagne.copy(alpha = 0.4f),
+                                focusedContainerColor = DarkGraphite,
+                                unfocusedContainerColor = DarkGraphite,
+                                focusedTextColor = PaleGold,
+                                unfocusedTextColor = PaleGold
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("pin_input_field")
+                        )
+                    }
                 }
             },
             confirmButton = {
                 Button(
-                    onClick = {
-                        scope.launch {
-                            val lockoutSec = SecurityManager.getPinLockoutRemainingSeconds()
-                            if (lockoutSec > 0) {
-                                pinError = "Too many failed attempts. Try again in ${lockoutSec}s."
-                                return@launch
-                            }
-                            if (mainViewModel.repository.verifyParentalPin(enteredPin)) {
-                                mainViewModel.unlockParentalSession()
-                                showPinDialog = false
-                                pendingStreamToPlay?.let { stream ->
-                                    if (tvSyncState.role == SyncRole.PHONE_CONTROLLER && tvSyncState.isSyncActive) {
-                                        playerViewModel.stopAndClosePlayer()
-                                        isFullScreenPlayer = false
-                                        mainViewModel.playStreamOnSyncedTv(stream, activePlaylist)
-                                    } else {
-                                        isFullScreenPlayer = true
-                                        activePlaylist?.let { playlist ->
-                                            playerViewModel.playStream(stream, playlist)
-                                        }
-                                    }
-                                }
-                                pendingUnlockCallback?.invoke()
-                                pendingStreamToPlay = null
-                                pendingUnlockCallback = null
-                                enteredPin = ""
-                                pinError = null
-                            } else {
-                                val newLockout = SecurityManager.getPinLockoutRemainingSeconds()
-                                pinError = if (newLockout > 0) {
-                                    "PIN locked for ${newLockout}s due to repeated failures."
-                                } else {
-                                    "Incorrect PIN. Try again."
-                                }
-                            }
-                        }
-                    },
+                    onClick = { submitParentalPin(enteredPin) },
                     colors = ButtonDefaults.buttonColors(containerColor = AmberGold, contentColor = DarkGraphite),
                     modifier = Modifier.testTag("pin_submit_button")
                 ) {
@@ -1795,19 +1805,19 @@ fun TopStreamingBar(
     onKickoffSettingsClick: () -> Unit = {}
 ) {
     val logoSpec = remember(currentScreen) { resolveSetPlayLogoSpec(currentScreen) }
-    val targetSurface = when (currentScreen) {
-        AppScreen.HOME -> KickoffPitchBlack
-        AppScreen.LIVE_TV -> TvMidnightSlate
-        AppScreen.MOVIES -> MoviesSapphireNavy
-        AppScreen.SERIES -> SeriesPineBase
-        AppScreen.FAVORITES -> FavoritesObsidianBase
-        AppScreen.PLAYLISTS -> DarkGraphite
-        AppScreen.PARENTAL_SETTINGS -> DarkGraphite
+    val sectionTheme = LocalSectionTheme.current
+    val fallbackPalette = remember(currentScreen) { resolveSectionPalette(currentScreen) }
+    val barSurfaceColor = if (sectionTheme.screen == currentScreen) {
+        sectionTheme.baseSurface
+    } else {
+        fallbackPalette.baseSurface
+    }
+    val sectionPrimaryAccent = if (sectionTheme.screen == currentScreen) {
+        sectionTheme.primaryAccent
+    } else {
+        fallbackPalette.primaryAccent
     }
     val sectionBadgeTitle = logoSpec.sectionLabel
-
-    val barSurfaceColor by animateColorAsState(targetSurface, tween(300), label = "top_bar_surface")
-    val sectionPrimaryAccent by animateColorAsState(logoSpec.primaryAccent, tween(300), label = "top_bar_primary")
     val isPrimaryTab = shouldShowPhoneBottomNav(currentScreen)
 
     Surface(
@@ -1856,32 +1866,34 @@ fun TopStreamingBar(
                         }
                     )
 
-                    Spacer(modifier = Modifier.width(10.dp))
+                    if (currentScreen != AppScreen.HOME) {
+                        Spacer(modifier = Modifier.width(10.dp))
 
-                    Surface(
-                        color = sectionPrimaryAccent.copy(alpha = 0.14f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(0.8.dp, sectionPrimaryAccent.copy(alpha = 0.55f))
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        Surface(
+                            color = sectionPrimaryAccent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.8.dp, sectionPrimaryAccent.copy(alpha = 0.55f))
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(5.5.dp)
-                                    .clip(CircleShape)
-                                    .background(sectionPrimaryAccent)
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text(
-                                text = sectionBadgeTitle,
-                                color = Color.White,
-                                fontSize = 9.5.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.5.sp,
-                                maxLines = 1
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(5.5.dp)
+                                        .clip(CircleShape)
+                                        .background(sectionPrimaryAccent)
+                                )
+                                Spacer(modifier = Modifier.width(5.dp))
+                                Text(
+                                    text = sectionBadgeTitle,
+                                    color = Color.White,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    letterSpacing = 0.5.sp,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 } else {
@@ -2078,75 +2090,54 @@ fun BottomStreamingNav(
 ) {
     val haptic = LocalHapticFeedback.current
     val density = LocalDensity.current
+    val reducedMotion = LocalReducedMotion.current
+    val sectionTheme = LocalSectionTheme.current
 
     val navItems = remember {
         listOf(
+            AppScreen.HOME to "KickOff",
+            AppScreen.LIVE_TV to "Live TV",
+            AppScreen.MOVIES to "Movies",
+            AppScreen.SERIES to "Series",
+            AppScreen.FAVORITES to "Favorites"
+        ).map { (screen, label) ->
+            val palette = resolveSectionPalette(screen)
             LiquidPrismNavSpec(
-                screen = AppScreen.HOME,
-                label = "KickOff",
-                dockGlassTint = Color(0xFF0A1612),
-                accentPrimary = KickoffPitchEmerald,
-                accentHighlight = KickoffFloodlightVolt,
-                labelColor = KickoffFloodlightWhite
-            ),
-            LiquidPrismNavSpec(
-                screen = AppScreen.LIVE_TV,
-                label = "Live TV",
-                dockGlassTint = Color(0xFF1A111A),
-                accentPrimary = Color(0xFFFF4D5E),
-                accentHighlight = AmberGold,
-                labelColor = Color.White
-            ),
-            LiquidPrismNavSpec(
-                screen = AppScreen.MOVIES,
-                label = "Movies",
-                dockGlassTint = Color(0xFF071D2E),
-                accentPrimary = MoviesCyanTeal,
-                accentHighlight = Color(0xFF38E4AE),
-                labelColor = Color.White
-            ),
-            LiquidPrismNavSpec(
-                screen = AppScreen.SERIES,
-                label = "Series",
-                dockGlassTint = Color(0xFF09201F),
-                accentPrimary = SeriesSeaJade,
-                accentHighlight = SeriesIceAqua,
-                labelColor = Color.White
-            ),
-            LiquidPrismNavSpec(
-                screen = AppScreen.FAVORITES,
-                label = "Favorites",
-                dockGlassTint = Color(0xFF0A1E19),
-                accentPrimary = FavoritesSagePrimary,
-                accentHighlight = PaleGold,
-                labelColor = FavoritesPaleMint
+                screen = screen,
+                label = label,
+                dockGlassTint = palette.dockGlassSurface,
+                accentPrimary = palette.primaryAccent,
+                accentHighlight = palette.highlightAccent,
+                labelColor = if (screen == AppScreen.FAVORITES) FavoritesPaleMint else Color.White
             )
-        )
+        }
     }
 
     val selectedIndex = remember(currentScreen, navItems) {
         navItems.indexOfFirst { it.screen == currentScreen }.coerceAtLeast(0)
     }
     val activeSpec = navItems[selectedIndex]
+    val useUnifiedTheme = sectionTheme.screen == currentScreen
+    val colorDurationMs = if (reducedMotion) 0 else 240
 
     val dockGlassTint by animateColorAsState(
-        targetValue = activeSpec.dockGlassTint,
-        animationSpec = tween(durationMillis = 280),
+        targetValue = if (useUnifiedTheme) sectionTheme.dockGlassSurface else activeSpec.dockGlassTint,
+        animationSpec = tween(durationMillis = colorDurationMs),
         label = "prism_dock_glass_tint"
     )
     val accentPrimary by animateColorAsState(
-        targetValue = activeSpec.accentPrimary,
-        animationSpec = tween(durationMillis = 280),
+        targetValue = if (useUnifiedTheme) sectionTheme.primaryAccent else activeSpec.accentPrimary,
+        animationSpec = tween(durationMillis = colorDurationMs),
         label = "prism_accent_primary"
     )
     val accentHighlight by animateColorAsState(
-        targetValue = activeSpec.accentHighlight,
-        animationSpec = tween(durationMillis = 280),
+        targetValue = if (useUnifiedTheme) sectionTheme.highlightAccent else activeSpec.accentHighlight,
+        animationSpec = tween(durationMillis = colorDurationMs),
         label = "prism_accent_highlight"
     )
     val activeLabelColor by animateColorAsState(
         targetValue = activeSpec.labelColor,
-        animationSpec = tween(durationMillis = 280),
+        animationSpec = tween(durationMillis = colorDurationMs),
         label = "prism_active_label_color"
     )
 
@@ -2154,10 +2145,14 @@ fun BottomStreamingNav(
     val targetCenterFraction = (selectedIndex + 0.975f) / 5.95f
     val activeCenterFraction by animateFloatAsState(
         targetValue = targetCenterFraction,
-        animationSpec = spring(
-            dampingRatio = 0.76f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = 0.76f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
         label = "prism_beam_center_fraction"
     )
 
@@ -2180,7 +2175,7 @@ fun BottomStreamingNav(
             .fillMaxWidth()
             .windowInsetsPadding(WindowInsets.navigationBars)
             .padding(horizontal = 16.dp, vertical = 10.dp)
-            .height(60.dp)
+            .height(62.dp)
             .testTag("bottom_nav")
     ) {
         Box(
@@ -2214,7 +2209,7 @@ fun BottomStreamingNav(
                     )
                 }
         ) {
-            // 1. Gliding Top Prismatic Light-Beam & Inner Radial Ambient Spotlight
+            // 1. Symmetric Gliding Top Prismatic Light-Beam & Inner Radial Ambient Spotlight
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val insetPx = 6.dp.toPx()
                 val usableW = (size.width - insetPx * 2f).coerceAtLeast(1f)
@@ -2236,28 +2231,32 @@ fun BottomStreamingNav(
                     center = Offset(activeCenterX, size.height * 0.5f)
                 )
 
-                // Gliding 2.5.dp-tall Top Prismatic Light-Beam (36.dp wide) along y = 1.dp
+                // Symmetric 5-stop Top Prismatic Light-Beam inset cleanly from 30.dp outer capsule corners
                 val beamHalfW = 18.dp.toPx()
+                val cornerSafeInsetPx = 30.dp.toPx() + beamHalfW
+                val maxSafeCenterX = (size.width - cornerSafeInsetPx).coerceAtLeast(cornerSafeInsetPx)
+                val beamCenterX = activeCenterX.coerceIn(cornerSafeInsetPx, maxSafeCenterX)
                 val beamY = 1.25.dp.toPx()
                 drawLine(
                     brush = Brush.horizontalGradient(
                         colors = listOf(
                             Color.Transparent,
+                            accentPrimary.copy(alpha = 0.55f),
                             accentHighlight,
-                            accentPrimary,
+                            accentPrimary.copy(alpha = 0.55f),
                             Color.Transparent
                         ),
-                        startX = activeCenterX - beamHalfW,
-                        endX = activeCenterX + beamHalfW
+                        startX = beamCenterX - beamHalfW,
+                        endX = beamCenterX + beamHalfW
                     ),
-                    start = Offset(activeCenterX - beamHalfW, beamY),
-                    end = Offset(activeCenterX + beamHalfW, beamY),
+                    start = Offset(beamCenterX - beamHalfW, beamY),
+                    end = Offset(beamCenterX + beamHalfW, beamY),
                     strokeWidth = 2.5.dp.toPx(),
                     cap = StrokeCap.Round
                 )
             }
 
-            // 2. Morphing Expanding Horizontal Active Pill + Icon-Only Inactive Slots
+            // 2. Morphing Expanding Horizontal Active Pill + Icon-Only Inactive Slots (>=48dp touch height)
             Row(
                 modifier = Modifier
                     .fillMaxSize()
@@ -2268,10 +2267,14 @@ fun BottomStreamingNav(
                     val isSelected = currentScreen == item.screen
                     val slotWeight by animateFloatAsState(
                         targetValue = if (isSelected) 1.95f else 1.0f,
-                        animationSpec = spring(
-                            dampingRatio = 0.78f,
-                            stiffness = Spring.StiffnessMediumLow
-                        ),
+                        animationSpec = if (reducedMotion) {
+                            snap()
+                        } else {
+                            spring(
+                                dampingRatio = 0.78f,
+                                stiffness = Spring.StiffnessMediumLow
+                            )
+                        },
                         label = "prism_slot_weight_${item.screen.name}"
                     )
 
@@ -2316,12 +2319,14 @@ private fun LiquidPrismNavTabSlot(
     onSelect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val reducedMotion = LocalReducedMotion.current
     var isTvFocused by remember { mutableStateOf(false) }
 
-    val pillShape = RoundedCornerShape(23.dp)
+    val pillShape = RoundedCornerShape(24.dp)
+    val pillDurationMs = if (reducedMotion) 0 else 220
     val pillBackground by animateColorAsState(
         targetValue = if (isSelected) accentPrimary.copy(alpha = 0.20f) else Color.Transparent,
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(durationMillis = pillDurationMs),
         label = "prism_pill_bg_${item.screen.name}"
     )
     val pillBorderColor by animateColorAsState(
@@ -2330,14 +2335,14 @@ private fun LiquidPrismNavTabSlot(
             isSelected -> accentPrimary.copy(alpha = 0.62f)
             else -> Color.Transparent
         },
-        animationSpec = tween(durationMillis = 220),
+        animationSpec = tween(durationMillis = pillDurationMs),
         label = "prism_pill_border_${item.screen.name}"
     )
 
     Box(
         contentAlignment = Alignment.Center,
         modifier = modifier
-            .height(46.dp)
+            .heightIn(min = 48.dp)
             .clip(pillShape)
             .background(pillBackground, pillShape)
             .then(
@@ -2432,8 +2437,8 @@ private fun LiquidPrismNavTabSlot(
                         Text(
                             text = favoritesBadgeCount.toString(),
                             color = item.accentHighlight,
-                            fontSize = 7.sp,
-                            lineHeight = 8.sp,
+                            fontSize = 10.sp,
+                            lineHeight = 11.sp,
                             fontWeight = FontWeight.ExtraBold,
                             maxLines = 1
                         )
@@ -2457,14 +2462,26 @@ private data class TvRailNavEntry(
 )
 
 /**
- * Dedicated 10-Foot Widescreen Android TV "Collapsible Prism Glass Rail" (`testTag("tv_left_navigation_rail")`):
- * - Expand-on-focus collapsible geometry (`74.dp` collapsed ↔ `236.dp` expanded via spring animation).
- * - Adaptive 280ms section color palette matching `currentScreen` (KickOff, Live TV, Movies, Series, Favorites).
- * - Clean 2-zone hierarchy with zero leading emojis:
- *     1) Top Zone: 5 Primary Media Destinations powered by bespoke `SetPlaySectionNavIcon` (`23.dp`).
- *     2) Bottom Zone: 4 Quieter System Utilities (`19.dp` muted silver icons) + Live Sync Telemetry Pod.
- * - Unmistakable 10-foot Selected (left `3.dp × 24.dp` glowing vertical prism beam + adaptive tint)
- *   vs. D-Pad Focused (`1.04f` spring scale + `2.dp` luminous focus border + crisp white bold label) states.
+ * 5% Overscan-safe container for Android TV (`48.dp` horizontal / `27.dp` vertical on 1080p).
+ */
+@Composable
+fun TvOverscanContainer(
+    modifier: Modifier = Modifier,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .padding(horizontal = 48.dp, vertical = 27.dp)
+            .testTag("tv_overscan_container"),
+        content = content
+    )
+}
+
+/**
+ * Dedicated 10-Foot Widescreen Android TV "Zero-Reflow Overlay Prism Glass Rail" (`testTag("tv_left_navigation_rail")`):
+ * - Expand-on-focus overlay geometry (`76.dp` collapsed <-> `248.dp` expanded in 180ms / 0ms reducedMotion).
+ * - Driven by unified `LocalSectionTheme` WCAG-verified tokens.
+ * - Clean 2-zone hierarchy with >= 14.sp labels and >= 12.sp badges and zero double-focus chaining.
  */
 @Composable
 fun TvLeftNavigationRail(
@@ -2480,42 +2497,22 @@ fun TvLeftNavigationRail(
     activeRailItemFocusRequester: FocusRequester = remember { FocusRequester() },
     onRailFocusChanged: (Boolean) -> Unit = {}
 ) {
+    val reducedMotion = LocalReducedMotion.current
+    val sectionTheme = LocalSectionTheme.current
+    val fallbackPalette = remember(currentScreen) { resolveSectionPalette(currentScreen) }
     var isRailFocused by remember { mutableStateOf(false) }
 
+    val railAnimDurationMs = if (reducedMotion) 0 else 180
     val railWidth by animateDpAsState(
-        targetValue = if (isRailFocused) 236.dp else 74.dp,
-        animationSpec = spring(
-            dampingRatio = 0.82f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        targetValue = if (isRailFocused) 248.dp else 76.dp,
+        animationSpec = tween(durationMillis = railAnimDurationMs),
         label = "tv_prism_rail_width"
     )
 
-    // Adaptive Section Color Palette (280ms smooth cross-fade)
-    val (targetGlassTint, targetAccentPrimary, targetAccentHighlight) = when (currentScreen) {
-        AppScreen.HOME -> Triple(Color(0xFF0A1612), KickoffPitchEmerald, KickoffFloodlightVolt)
-        AppScreen.LIVE_TV -> Triple(Color(0xFF1A111A), Color(0xFFFF4D5E), AmberGold)
-        AppScreen.MOVIES -> Triple(Color(0xFF071D2E), MoviesCyanTeal, Color(0xFF38E4AE))
-        AppScreen.SERIES -> Triple(Color(0xFF09201F), SeriesSeaJade, SeriesIceAqua)
-        AppScreen.FAVORITES -> Triple(Color(0xFF0A1E19), FavoritesSagePrimary, PaleGold)
-        else -> Triple(Color(0xFF0A1612), KickoffPitchEmerald, KickoffFloodlightVolt)
-    }
-
-    val railGlassTint by animateColorAsState(
-        targetValue = targetGlassTint,
-        animationSpec = tween(durationMillis = 280),
-        label = "tv_rail_glass_tint"
-    )
-    val railAccentPrimary by animateColorAsState(
-        targetValue = targetAccentPrimary,
-        animationSpec = tween(durationMillis = 280),
-        label = "tv_rail_accent_primary"
-    )
-    val railAccentHighlight by animateColorAsState(
-        targetValue = targetAccentHighlight,
-        animationSpec = tween(durationMillis = 280),
-        label = "tv_rail_accent_highlight"
-    )
+    val useUnifiedTheme = sectionTheme.screen == currentScreen
+    val railGlassTint = if (useUnifiedTheme) sectionTheme.dockGlassSurface else fallbackPalette.dockGlassSurface
+    val railAccentPrimary = if (useUnifiedTheme) sectionTheme.primaryAccent else fallbackPalette.primaryAccent
+    val railAccentHighlight = if (useUnifiedTheme) sectionTheme.highlightAccent else fallbackPalette.highlightAccent
 
     val primaryEntries = remember(liveMatchesCount, favoritesCount) {
         listOf(
@@ -2650,8 +2647,8 @@ fun TvLeftNavigationRail(
 
                 AnimatedVisibility(
                     visible = isRailFocused,
-                    enter = fadeIn(tween(180)) + expandHorizontally(expandFrom = Alignment.Start),
-                    exit = fadeOut(tween(140)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
+                    enter = fadeIn(tween(railAnimDurationMs)) + expandHorizontally(expandFrom = Alignment.Start),
+                    exit = fadeOut(tween(if (reducedMotion) 0 else 140)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
@@ -2667,7 +2664,7 @@ fun TvLeftNavigationRail(
                             Text(
                                 text = "TV EDITION",
                                 color = railAccentHighlight,
-                                fontSize = 8.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
                                 letterSpacing = 0.8.sp,
                                 maxLines = 1,
@@ -2744,7 +2741,7 @@ fun TvLeftNavigationRail(
             var isSyncPodFocused by remember { mutableStateOf(false) }
             val syncPodScale by animateFloatAsState(
                 targetValue = if (isSyncPodFocused) 1.04f else 1.0f,
-                animationSpec = spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
+                animationSpec = if (reducedMotion) snap() else spring(dampingRatio = 0.72f, stiffness = Spring.StiffnessMediumLow),
                 label = "tv_sync_pod_scale"
             )
             Surface(
@@ -2767,7 +2764,6 @@ fun TvLeftNavigationRail(
                     .clip(RoundedCornerShape(14.dp))
                     .onFocusChanged { isSyncPodFocused = it.isFocused }
                     .clickable(onClick = onOpenTvSyncQr)
-                    .focusable()
                     .testTag("tv_rail_sync_status_pod")
             ) {
                 Row(
@@ -2796,14 +2792,14 @@ fun TvLeftNavigationRail(
 
                     AnimatedVisibility(
                         visible = isRailFocused,
-                        enter = fadeIn(tween(180)) + expandHorizontally(expandFrom = Alignment.Start),
-                        exit = fadeOut(tween(130)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
+                        enter = fadeIn(tween(railAnimDurationMs)) + expandHorizontally(expandFrom = Alignment.Start),
+                        exit = fadeOut(tween(if (reducedMotion) 0 else 130)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
                     ) {
                         Column(modifier = Modifier.padding(start = 10.dp)) {
                             Text(
                                 text = if (isPhonePaired) "Phone Connected" else "Sync PIN: $pinDisplay",
                                 color = if (isPhonePaired) ArenaFloodlightLime else Color.White,
-                                fontSize = 11.sp,
+                                fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold,
                                 maxLines = 1,
                                 softWrap = false,
@@ -2815,8 +2811,8 @@ fun TvLeftNavigationRail(
                                 } else {
                                     "$ipDisplay:${tvSyncState.serverPort}"
                                 },
-                                color = Color.White.copy(alpha = 0.64f),
-                                fontSize = 9.5.sp,
+                                color = Color.White.copy(alpha = 0.70f),
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.Medium,
                                 maxLines = 1,
                                 softWrap = false,
@@ -2848,14 +2844,19 @@ private fun TvPrismRailRow(
     focusRequester: FocusRequester?,
     onClick: () -> Unit
 ) {
+    val reducedMotion = LocalReducedMotion.current
     var isItemFocused by remember { mutableStateOf(false) }
 
     val focusScale by animateFloatAsState(
         targetValue = if (isItemFocused) 1.04f else 1.0f,
-        animationSpec = spring(
-            dampingRatio = 0.72f,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        animationSpec = if (reducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = 0.72f,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
         label = "tv_rail_item_scale_${entry.testTag}"
     )
 
@@ -2865,7 +2866,7 @@ private fun TvPrismRailRow(
             isItemFocused -> Color.White.copy(alpha = 0.10f)
             else -> Color.Transparent
         },
-        animationSpec = tween(durationMillis = 200),
+        animationSpec = tween(durationMillis = if (reducedMotion) 0 else 180),
         label = "tv_rail_item_bg_${entry.testTag}"
     )
 
@@ -2874,7 +2875,7 @@ private fun TvPrismRailRow(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(44.dp)
+            .height(48.dp)
             .graphicsLayer {
                 scaleX = focusScale
                 scaleY = focusScale
@@ -2902,7 +2903,6 @@ private fun TvPrismRailRow(
             .onFocusChanged { isItemFocused = it.isFocused }
             .semantics { contentDescription = entry.label }
             .clickable(onClick = onClick)
-            .focusable()
             .testTag(entry.testTag)
     ) {
         // Active Section Indicator: 3.dp × 24.dp glowing vertical left prismatic light-beam
@@ -2973,8 +2973,8 @@ private fun TvPrismRailRow(
             // Expanded Label + Optional Live / Favorites / Alert Badge Pill
             AnimatedVisibility(
                 visible = isRailExpanded,
-                enter = fadeIn(tween(180)) + expandHorizontally(expandFrom = Alignment.Start),
-                exit = fadeOut(tween(130)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
+                enter = fadeIn(tween(if (reducedMotion) 0 else 180)) + expandHorizontally(expandFrom = Alignment.Start),
+                exit = fadeOut(tween(if (reducedMotion) 0 else 130)) + shrinkHorizontally(shrinkTowards = Alignment.Start)
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -2988,10 +2988,10 @@ private fun TvPrismRailRow(
                         color = when {
                             isItemFocused -> Color.White
                             isSelected -> Color.White
-                            entry.isPrimaryMedia -> Color.White.copy(alpha = 0.80f)
-                            else -> Color.White.copy(alpha = 0.70f)
+                            entry.isPrimaryMedia -> Color.White.copy(alpha = 0.84f)
+                            else -> Color.White.copy(alpha = 0.74f)
                         },
-                        fontSize = if (entry.isPrimaryMedia) 13.sp else 12.sp,
+                        fontSize = if (entry.isPrimaryMedia) 15.sp else 14.sp,
                         fontWeight = when {
                             isItemFocused -> FontWeight.ExtraBold
                             isSelected -> FontWeight.Bold
@@ -3020,7 +3020,7 @@ private fun TvPrismRailRow(
                             Text(
                                 text = entry.badgeText,
                                 color = Color.White,
-                                fontSize = 8.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 maxLines = 1,
                                 softWrap = false,

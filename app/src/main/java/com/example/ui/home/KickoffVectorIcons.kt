@@ -122,26 +122,82 @@ fun resolveBroadcastProviderBadgeStyle(channelOrProviderName: String): Broadcast
                 textColor = ProviderAdSportsText,
                 providerTag = "AD SPORTS"
             )
-        lower.contains("canal") || lower.contains("dazn") || lower.contains("rmc") || lower.contains("movistar") || lower.contains("sport tv") || lower.contains("ziggo") ->
+        lower.contains("paramount") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF0A2A66),
+                borderColor = Color(0xFF3B82F6),
+                textColor = Color(0xFFDBEAFE),
+                providerTag = "PARA+"
+            )
+        lower.contains("cbs") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF102A43),
+                borderColor = Color(0xFF38BDF8),
+                textColor = Color(0xFFE0F2FE),
+                providerTag = "CBS"
+            )
+        lower.contains("espn") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF450A0A),
+                borderColor = Color(0xFFEF4444),
+                textColor = Color(0xFFFEE2E2),
+                providerTag = "ESPN"
+            )
+        lower.contains("peacock") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF3B2806),
+                borderColor = Color(0xFFF59E0B),
+                textColor = Color(0xFFFEF3C7),
+                providerTag = "PEACOCK"
+            )
+        lower.contains("vix") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF431407),
+                borderColor = Color(0xFFF97316),
+                textColor = Color(0xFFFFEDD5),
+                providerTag = "VIX"
+            )
+        lower.contains("prime") || lower.contains("amazon") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF082F49),
+                borderColor = Color(0xFF0EA5E9),
+                textColor = Color(0xFFE0F2FE),
+                providerTag = "PRIME"
+            )
+        lower.contains("dazn") ->
             BroadcastProviderBadgeStyle(
                 surfaceColor = ProviderCanalDaznSurface,
                 borderColor = ProviderCanalDaznBorder,
                 textColor = ProviderCanalDaznText,
-                providerTag = if (lower.contains("dazn")) "DAZN" else "CANAL+"
+                providerTag = "DAZN"
             )
-        lower.contains("sky") || lower.contains("tnt") || lower.contains("bt sport") || lower.contains("premier sport") || lower.contains("cbs") || lower.contains("paramount") || lower.contains("espn") ->
+        lower.contains("canal") || lower.contains("rmc") || lower.contains("movistar") || lower.contains("sport tv") || lower.contains("ziggo") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = ProviderCanalDaznSurface,
+                borderColor = ProviderCanalDaznBorder,
+                textColor = ProviderCanalDaznText,
+                providerTag = "CANAL+"
+            )
+        lower.contains("tnt") || lower.contains("bt sport") ->
+            BroadcastProviderBadgeStyle(
+                surfaceColor = Color(0xFF3B0764),
+                borderColor = Color(0xFFD946EF),
+                textColor = Color(0xFFFAE8FF),
+                providerTag = "TNT"
+            )
+        lower.contains("sky") || lower.contains("premier sport") ->
             BroadcastProviderBadgeStyle(
                 surfaceColor = ProviderSkyTntSurface,
                 borderColor = ProviderSkyTntBorder,
                 textColor = ProviderSkyTntText,
-                providerTag = if (lower.contains("tnt")) "TNT SPORTS" else "SKY SPORTS"
+                providerTag = "SKY"
             )
         lower.contains("bein") || lower.contains("be in") || lower.contains("tod") ->
             BroadcastProviderBadgeStyle(
                 surfaceColor = ProviderBeinSurface,
                 borderColor = ProviderBeinBorder,
                 textColor = ProviderBeinText,
-                providerTag = "beIN SPORTS"
+                providerTag = "beIN"
             )
         else ->
             BroadcastProviderBadgeStyle(
@@ -159,14 +215,20 @@ fun resolveBroadcastProviderBadgeStyle(channelOrProviderName: String): Broadcast
 fun resolveBroadcasterVisualIdentity(channelOrProviderName: String): BroadcasterVisualIdentity {
     val style = resolveBroadcastProviderBadgeStyle(channelOrProviderName)
     val shortTag = when (style.providerTag) {
-        "beIN SPORTS" -> "beIN"
+        "beIN", "beIN SPORTS" -> "beIN"
         "ARRYADIA" -> "SNRT"
         "SSC" -> "SSC"
         "AD SPORTS" -> "AD"
         "DAZN" -> "DAZN"
         "CANAL+" -> "CANAL+"
-        "TNT SPORTS" -> "TNT"
-        "SKY SPORTS" -> "SKY"
+        "TNT", "TNT SPORTS" -> "TNT"
+        "SKY", "SKY SPORTS" -> "SKY"
+        "PARA+" -> "PARA+"
+        "CBS" -> "CBS"
+        "ESPN" -> "ESPN"
+        "PEACOCK" -> "PEACOCK"
+        "VIX" -> "VIX"
+        "PRIME" -> "PRIME"
         else -> "TV"
     }
     return BroadcasterVisualIdentity(
@@ -193,7 +255,8 @@ fun resolveCompetitionAccentColor(tournamentId: String): Color {
         "seriea", "serie_a", "coppa_italia" -> CompSerieACyan
         "bundesliga", "dfb_pokal" -> Color(0xFFD63B49)
         "ligue1", "ligue_1", "coupe_de_france" -> Color(0xFFD4A72C)
-        "caf_cl", "caf_cc", "caf_confed", "caf_champions_league", "caf_confederation_cup" -> CompCafEmerald
+        "caf_cl", "caf_champions_league" -> Color(0xFFF5C451)
+        "caf_cc", "caf_confed", "caf_confederation_cup" -> Color(0xFF14B8A6)
         "botola_pro", "botola", "throne_cup" -> CompBotolaCrimson
         "saudi_pro", "spl", "roshn_saudi_league", "egyptian_premier" -> CompSaudiJade
         "eredivisie", "dutch_eredivisie" -> Color(0xFFE07A2F)
@@ -959,10 +1022,11 @@ fun KickoffSettingsHexGearIcon(
 
 /**
  * Returns `true` when [tournamentId] uses a bespoke high-precision Compose Canvas vector emblem
- * instead of an upstream PNG badge (`intl_official`, `intl_friendly`, `caf_cl`, `caf_confed`).
+ * instead of an upstream PNG badge (`intl_official`, `intl_friendly`).
+ * Official CAF Champions League (`caf_cl`) and CAF Confederation Cup (`caf_confed`) emblems load via `AsyncImage`.
  */
 fun hasCustomCompetitionVectorEmblem(tournamentId: String): Boolean {
-    return tournamentId in setOf("intl_official", "intl_friendly", "caf_cl", "caf_confed")
+    return tournamentId in setOf("intl_official", "intl_friendly")
 }
 
 private fun DrawScopeDrawStar(

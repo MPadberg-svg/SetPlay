@@ -1147,7 +1147,7 @@ class KickoffSourceMonitor(
                 .header("Accept", "application/json")
                 .build()
             KickoffProviderId.THESPORTSDB -> Request.Builder()
-                .url("https://www.thesportsdb.com/api/v1/json/3/searchteams.php?t=Arsenal")
+                .url("${FootballRepository.THESPORTSDB_BASE_URL}/searchteams.php?t=Arsenal")
                 .header("User-Agent", FootballRepository.SOFASCORE_BROWSER_USER_AGENT)
                 .header("Accept", "application/json")
                 .build()

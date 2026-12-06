@@ -1,5 +1,6 @@
 package com.example.ui.home
 
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
@@ -8,12 +9,14 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -60,6 +63,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -78,6 +82,9 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -128,11 +135,13 @@ import com.example.ui.theme.KickoffStadiumTurfAlt
 import com.example.ui.theme.KickoffTrophyGold
 import com.example.ui.theme.KickoffTurfSurface
 import com.example.ui.theme.KickoffVoltGlow
+import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.TabularNumeralTextStyle
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
+import com.example.util.StreamMetadataParser
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.min
@@ -152,7 +161,8 @@ fun MatchCenterFullDialog(
     dossier: MatchFullDossier,
     onDismiss: () -> Unit,
     onWatchOnMenaChannel: (String) -> Unit,
-    onRefreshLineups: () -> Unit = {}
+    onRefreshLineups: () -> Unit = {},
+    isLoadingDossier: Boolean = false
 ) {
     val context = LocalContext.current
     val activeEdition = remember(context) { EditionResolver.resolveEdition(context) }
@@ -185,18 +195,54 @@ fun MatchCenterFullDialog(
                     onSelectTab = { selectedTab = it },
                     onDismiss = onDismiss,
                     onWatchOnMenaChannel = onWatchOnMenaChannel,
-                    onRefreshLineups = onRefreshLineups
+                    onRefreshLineups = onRefreshLineups,
+                    isLoadingDossier = isLoadingDossier
                 )
             } else {
-                // Mobile Portrait Editorial Stack
-                Column(modifier = Modifier.fillMaxSize()) {
-                    // 1. Hero Stadium Scoreboard Header
-                    MatchCenterScoreboardHeader(
-                        dossier = dossier,
-                        isLive = isLive,
-                        onDismiss = onDismiss,
-                        onWatchPrimaryChannel = { onWatchOnMenaChannel(match.beinChannel) }
-                    )
+                // Mobile Portrait Editorial Stack with Scroll-Aware Collapsible Header
+                val density = LocalDensity.current
+                val collapseThresholdPx = remember(density) { with(density) { 72.dp.toPx() } }
+                var headerCollapsePx by remember(match.matchId) { mutableFloatStateOf(0f) }
+                val isHeaderCollapsed = headerCollapsePx >= collapseThresholdPx * 0.65f
+                val nestedScrollConnection = remember(collapseThresholdPx) {
+                    object : NestedScrollConnection {
+                        override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                            if (available.y != 0f) {
+                                headerCollapsePx = (headerCollapsePx - available.y).coerceIn(0f, collapseThresholdPx)
+                            }
+                            return Offset.Zero
+                        }
+                    }
+                }
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(nestedScrollConnection)
+                ) {
+                    // 1. Scroll-Aware Collapsible Stadium Scoreboard Header (~68.dp mini-scoreboard when scrolled down)
+                    AnimatedContent(
+                        targetState = isHeaderCollapsed,
+                        transitionSpec = { fadeIn(tween(150)) togetherWith fadeOut(tween(120)) },
+                        label = "mobile_match_center_collapsible_header"
+                    ) { collapsed ->
+                        if (collapsed) {
+                            MatchCenterCollapsedMiniScoreboardHeader(
+                                dossier = dossier,
+                                isLive = isLive,
+                                onExpandHeader = { headerCollapsePx = 0f },
+                                onDismiss = onDismiss
+                            )
+                        } else {
+                            MatchCenterScoreboardHeader(
+                                dossier = dossier,
+                                isLive = isLive,
+                                onDismiss = onDismiss,
+                                onWatchPrimaryChannel = { onWatchOnMenaChannel(match.beinChannel) },
+                                onOpenTvGuideTab = { selectedTab = MatchCenterTab.TV_GUIDE }
+                            )
+                        }
+                    }
 
                     // 2. 5-Tab Capsule Navigation Bar
                     MatchCenterTabBar(
@@ -217,7 +263,8 @@ fun MatchCenterFullDialog(
                             selectedTab = selectedTab,
                             dossier = dossier,
                             onWatchOnMenaChannel = onWatchOnMenaChannel,
-                            onRefreshLineups = onRefreshLineups
+                            onRefreshLineups = onRefreshLineups,
+                            isLoadingDossier = isLoadingDossier
                         )
                     }
                 }
@@ -234,7 +281,8 @@ private fun TvWidescreenMatchCenterStudioLayout(
     onSelectTab: (MatchCenterTab) -> Unit,
     onDismiss: () -> Unit,
     onWatchOnMenaChannel: (String) -> Unit,
-    onRefreshLineups: () -> Unit = {}
+    onRefreshLineups: () -> Unit = {},
+    isLoadingDossier: Boolean = false
 ) {
     val match = dossier.match
     Row(
@@ -263,7 +311,8 @@ private fun TvWidescreenMatchCenterStudioLayout(
                 dossier = dossier,
                 isLive = isLive,
                 onDismiss = onDismiss,
-                onWatchPrimaryChannel = { onWatchOnMenaChannel(match.beinChannel) }
+                onWatchPrimaryChannel = { onWatchOnMenaChannel(match.beinChannel) },
+                onOpenTvGuideTab = { onSelectTab(MatchCenterTab.TV_GUIDE) }
             )
 
             HorizontalDivider(
@@ -295,7 +344,7 @@ private fun TvWidescreenMatchCenterStudioLayout(
                             Text(
                                 text = "STUDIO BROADCAST FEEDS",
                                 color = KickoffPitchEmerald,
-                                fontSize = 10.sp,
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.ExtraBold,
                                 letterSpacing = 0.7.sp
                             )
@@ -331,14 +380,16 @@ private fun TvWidescreenMatchCenterStudioLayout(
                                         Text(
                                             text = "[${identity.providerShortTag}]",
                                             color = identity.borderColor,
-                                            fontSize = 9.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.ExtraBold
                                         )
                                         Spacer(modifier = Modifier.width(5.dp))
+                                        val cleanFeedName = sanitizeBroadcastChannelLabel(item.channelName)
+                                            .ifBlank { item.channelName }
                                         Text(
-                                            text = item.channelName,
+                                            text = cleanFeedName,
                                             color = identity.textColor,
-                                            fontSize = 11.sp,
+                                            fontSize = 13.sp,
                                             fontWeight = FontWeight.ExtraBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
@@ -354,7 +405,7 @@ private fun TvWidescreenMatchCenterStudioLayout(
                                         Text(
                                             text = trailingTag,
                                             color = if (item.confidence == ChannelConfidence.INFERRED) KickoffMistSilver else KickoffFloodlightVolt,
-                                            fontSize = 9.sp,
+                                            fontSize = 12.sp,
                                             fontWeight = FontWeight.ExtraBold
                                         )
                                     }
@@ -390,8 +441,220 @@ private fun TvWidescreenMatchCenterStudioLayout(
                     selectedTab = selectedTab,
                     dossier = dossier,
                     onWatchOnMenaChannel = onWatchOnMenaChannel,
-                    onRefreshLineups = onRefreshLineups
+                    onRefreshLineups = onRefreshLineups,
+                    isLoadingDossier = isLoadingDossier
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchCenterCollapsedMiniScoreboardHeader(
+    dossier: MatchFullDossier,
+    isLive: Boolean,
+    onExpandHeader: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val match = dossier.match
+    val competitionAccent = remember(match.tournamentId) {
+        resolveCompetitionAccentColor(match.tournamentId)
+    }
+    val scoreOrTimeLabel = remember(match.homeScore, match.awayScore, match.kickoffTimeFormatted) {
+        if (match.homeScore != null && match.awayScore != null) {
+            "${match.homeScore} : ${match.awayScore}"
+        } else {
+            match.kickoffTimeFormatted
+        }
+    }
+    val statusBadge = remember(match.status, match.liveMinuteOrBadge) {
+        when (match.status) {
+            MatchStatus.LIVE -> match.liveMinuteOrBadge.ifBlank { "LIVE" }
+            MatchStatus.HALFTIME -> "HT"
+            MatchStatus.FINISHED -> "FT"
+            MatchStatus.POSTPONED -> "PPD"
+            MatchStatus.SUSPENDED -> "SUSP"
+            MatchStatus.CANCELLED -> "CANC"
+            MatchStatus.UPCOMING -> match.kickoffDateFormatted
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(68.dp)
+            .background(
+                Brush.horizontalGradient(
+                    listOf(
+                        competitionAccent.copy(alpha = 0.20f),
+                        KickoffPitchBlack,
+                        competitionAccent.copy(alpha = 0.20f)
+                    )
+                )
+            )
+            .clickable { onExpandHeader() }
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+            .testTag("match_center_collapsed_mini_header"),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Home Team (Crest + Name)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.End,
+            modifier = Modifier.weight(1f)
+        ) {
+            Text(
+                text = match.homeTeamName,
+                color = KickoffFloodlightWhite,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            TeamCrestImage(
+                badgeUrl = match.homeTeamBadge,
+                teamName = match.homeTeamName,
+                sizeDp = 30
+            )
+        }
+
+        // Center Compact Score + Live/Status Pill
+        Surface(
+            color = KickoffCanopyElevated,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+                width = 0.9.dp,
+                color = if (isLive) KickoffLiveCrimson else KickoffEmeraldBorder
+            ),
+            modifier = Modifier.padding(horizontal = 8.dp)
+        ) {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    text = scoreOrTimeLabel,
+                    color = KickoffFloodlightWhite,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Black,
+                    style = TabularNumeralTextStyle,
+                    maxLines = 1
+                )
+                Text(
+                    text = statusBadge,
+                    color = when (match.status) {
+                        MatchStatus.LIVE -> KickoffLiveCrimson
+                        MatchStatus.HALFTIME -> KickoffTrophyGold
+                        else -> KickoffMistSilver
+                    },
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    style = TabularNumeralTextStyle,
+                    maxLines = 1
+                )
+            }
+        }
+
+        // Away Team (Crest + Name) + Close Button
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+            modifier = Modifier.weight(1f)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.weight(1f)
+            ) {
+                TeamCrestImage(
+                    badgeUrl = match.awayTeamBadge,
+                    teamName = match.awayTeamName,
+                    sizeDp = 30
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text(
+                    text = match.awayTeamName,
+                    color = KickoffFloodlightWhite,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+            }
+
+            Spacer(modifier = Modifier.width(6.dp))
+
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clip(CircleShape)
+                    .background(KickoffCanopyElevated)
+                    .testTag("match_center_close_btn")
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Close,
+                    contentDescription = "Close Match Center",
+                    tint = KickoffFloodlightWhite,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MatchCenterDossierLoadingSkeleton() {
+    val isReducedMotion = LocalReducedMotion.current
+    val transition = rememberInfiniteTransition(label = "dossier_skeleton_shimmer")
+    val shimmerAlpha by transition.animateFloat(
+        initialValue = 0.30f,
+        targetValue = if (isReducedMotion) 0.45f else 0.72f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "dossier_skeleton_alpha"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(16.dp)
+            .testTag("match_center_dossier_loading_skeleton"),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        repeat(3) { idx ->
+            Surface(
+                color = KickoffTurfSurface.copy(alpha = 0.85f),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(0.8.dp, KickoffEmeraldBorder.copy(alpha = 0.48f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .width(if (idx == 0) 130.dp else 160.dp)
+                            .height(12.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .background(KickoffCanopyElevated.copy(alpha = shimmerAlpha))
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                    repeat(2) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 4.dp)
+                                .height(16.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(KickoffGlassWell.copy(alpha = shimmerAlpha))
+                        )
+                    }
+                }
             }
         }
     }
@@ -402,8 +665,21 @@ private fun MatchCenterTabBodyDispatcher(
     selectedTab: MatchCenterTab,
     dossier: MatchFullDossier,
     onWatchOnMenaChannel: (String) -> Unit,
-    onRefreshLineups: () -> Unit = {}
+    onRefreshLineups: () -> Unit = {},
+    isLoadingDossier: Boolean = false
 ) {
+    val isSkeletonOnly = isLoadingDossier &&
+        dossier.timelineEvents.isEmpty() &&
+        dossier.lineups.homeStartingXI.isEmpty() &&
+        dossier.lineups.awayStartingXI.isEmpty() &&
+        dossier.stats.isEmpty() &&
+        dossier.standingsTable.isEmpty()
+
+    if (isSkeletonOnly) {
+        MatchCenterDossierLoadingSkeleton()
+        return
+    }
+
     when (selectedTab) {
         MatchCenterTab.SUMMARY -> MatchSummaryTabContent(
             dossier = dossier,
@@ -456,20 +732,75 @@ internal fun buildDistinctStageLabel(tournamentName: String, stageOrRound: Strin
     return cleanStage
 }
 
+/**
+ * Pure scoreboard guard that returns `true` ONLY when [status] is [MatchStatus.HALFTIME],
+ * [MatchStatus.FINISHED], or [MatchStatus.LIVE] in the 2nd half ([liveMinute] >= 46),
+ * AND the half-time score never exceeds the current total score (`(htHome + htAway) <= (curHome + curAway)`).
+ * Prevents impossible states like `"0 : 0 (HT 1 - 0)"` at `10'`.
+ */
+internal fun shouldDisplayHalfTimeScore(
+    status: MatchStatus,
+    liveMinute: Int,
+    htHome: Int,
+    htAway: Int,
+    curHome: Int,
+    curAway: Int
+): Boolean {
+    if (htHome < 0 || htAway < 0 || curHome < 0 || curAway < 0) return false
+    val isEligiblePhase = when (status) {
+        MatchStatus.HALFTIME, MatchStatus.FINISHED -> true
+        MatchStatus.LIVE -> liveMinute >= 46
+        else -> false
+    }
+    if (!isEligiblePhase) return false
+    return (htHome + htAway) <= (curHome + curAway) && htHome <= curHome && htAway <= curAway
+}
+
+internal fun parseHalfTimePairFromLabel(label: String): Pair<Int, Int>? {
+    if (label.isBlank() || label == "HT - : -") return null
+    val match = Regex("""(\d+)\s*[-:]\s*(\d+)""").find(label) ?: return null
+    val h = match.groupValues[1].toIntOrNull() ?: return null
+    val a = match.groupValues[2].toIntOrNull() ?: return null
+    return h to a
+}
+
 @Composable
 private fun MatchCenterScoreboardHeader(
     dossier: MatchFullDossier,
     isLive: Boolean,
     onDismiss: () -> Unit,
-    onWatchPrimaryChannel: () -> Unit
+    onWatchPrimaryChannel: () -> Unit,
+    onOpenTvGuideTab: () -> Unit = {}
 ) {
     val match = dossier.match
     val competitionAccent = remember(match.tournamentId) {
         resolveCompetitionAccentColor(match.tournamentId)
     }
-    val isUltraHdChannel = remember(match.beinChannel) {
-        val upper = match.beinChannel.uppercase()
-        upper.contains("4K") || upper.contains("UHD")
+    val sanitizedChannel = remember(match.beinChannel) {
+        sanitizeBroadcastChannelLabel(match.beinChannel)
+    }
+    val parsedQualityBadge = remember(match.beinChannel, sanitizedChannel) {
+        StreamMetadataParser.extractQualityBadge(sanitizedChannel.ifBlank { match.beinChannel })
+    }
+    val playableSourceCount = remember(dossier.menaBroadcastGuide, sanitizedChannel) {
+        val verifiedSources = dossier.menaBroadcastGuide.count {
+            it.confidence == ChannelConfidence.USER_PLAYLIST || it.confidence == ChannelConfidence.CONFIRMED
+        }
+        if (verifiedSources > 0) verifiedSources else if (sanitizedChannel.isNotBlank()) 1 else 0
+    }
+    val resolvedHeaderAction = remember(
+        match.status,
+        match.kickoffEpochMs,
+        sanitizedChannel,
+        playableSourceCount
+    ) {
+        WatchActionResolver.resolve(
+            status = match.status,
+            kickoffEpochMs = match.kickoffEpochMs,
+            nowEpochMs = System.currentTimeMillis(),
+            sanitizedBroadcaster = sanitizedChannel,
+            playableSourceCount = playableSourceCount
+        )
     }
 
     Box(
@@ -662,33 +993,17 @@ private fun MatchCenterScoreboardHeader(
                 val matchClockAnchor = remember(match.matchId, match.liveMinuteOrBadge, match.status) {
                     MatchClockEngine.registerOrUpdateAnchor(match)
                 }
-                val anchorSyncOriginMs = remember(matchClockAnchor.verifiedAtEpochMs, match.matchId) {
-                    val seedSec = (abs(match.matchId.hashCode()) % 52)
-                    matchClockAnchor.verifiedAtEpochMs - (seedSec * 1000L)
-                }
-                var liveElapsedSeconds by remember(anchorSyncOriginMs) {
-                    mutableIntStateOf(((System.currentTimeMillis() - anchorSyncOriginMs) / 1000L).toInt().coerceAtLeast(0))
-                }
-                if (match.status == MatchStatus.LIVE) {
-                    LaunchedEffect(anchorSyncOriginMs) {
-                        while (true) {
-                            liveElapsedSeconds = ((System.currentTimeMillis() - anchorSyncOriginMs) / 1000L).toInt().coerceAtLeast(0)
-                            delay(1000L)
-                        }
-                    }
-                }
                 val liveClockTelemetry = remember(
                     match.liveMinuteOrBadge,
                     match.status,
                     match.halfTimeScore,
                     dynamicKickoffTime,
-                    liveElapsedSeconds,
                     dossier.seasonTimeMode
                 ) {
                     parseLiveMatchClockTelemetry(
                         match = match,
                         utcOffsetBadge = dossier.countryZone.getUtcOffsetBadge(effectiveRefEpochMs, dossier.seasonTimeMode),
-                        elapsedSecondOffset = if (match.status == MatchStatus.LIVE) liveElapsedSeconds else 0,
+                        elapsedSecondOffset = 0,
                         dynamicKickoffTime = dynamicKickoffTime
                     )
                 }
@@ -705,7 +1020,7 @@ private fun MatchCenterScoreboardHeader(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
                     ) {
-                        // Status / Minute Pill (1Hz MM:SS Live Clock)
+                        // Status / Minute Pill (Authoritative minute readout, zero synthetic MM:SS seconds)
                         Surface(
                             color = when {
                                 match.status == MatchStatus.LIVE -> KickoffLiveCrimson
@@ -749,10 +1064,11 @@ private fun MatchCenterScoreboardHeader(
                                 }
                                 Text(
                                     text = when (match.status) {
-                                        MatchStatus.LIVE -> "LIVE • ${liveClockTelemetry.heroReadoutSeconds}"
+                                        MatchStatus.LIVE -> "LIVE • ${liveClockTelemetry.heroReadout}"
                                         MatchStatus.HALFTIME -> "HALF TIME"
                                         MatchStatus.FINISHED -> "FULL TIME"
                                         MatchStatus.POSTPONED -> "POSTPONED"
+                                        MatchStatus.SUSPENDED -> "SUSPENDED"
                                         MatchStatus.CANCELLED -> "CANCELLED"
                                         MatchStatus.UPCOMING -> match.kickoffDateFormatted
                                     },
@@ -784,8 +1100,27 @@ private fun MatchCenterScoreboardHeader(
                             letterSpacing = 0.8.sp
                         )
 
-                        // HT / FT Score Breakdown Pill (only when match is live/halftime/finished and HT score is real)
-                        if (match.status != MatchStatus.UPCOMING && dossier.halfTimeScoreLabel != "HT - : -") {
+                        // HT / FT Score Breakdown Pill (guarded by shouldDisplayHalfTimeScore so impossible HT scores never show)
+                        val showHtBreakdown = remember(
+                            match.status,
+                            matchClockAnchor.verifiedMinuteAtSync,
+                            dossier.halfTimeScoreLabel,
+                            match.homeScore,
+                            match.awayScore
+                        ) {
+                            val parsedHt = parseHalfTimePairFromLabel(dossier.halfTimeScoreLabel)
+                            val curH = match.homeScore ?: -1
+                            val curA = match.awayScore ?: -1
+                            parsedHt != null && shouldDisplayHalfTimeScore(
+                                status = match.status,
+                                liveMinute = matchClockAnchor.verifiedMinuteAtSync,
+                                htHome = parsedHt.first,
+                                htAway = parsedHt.second,
+                                curHome = curH,
+                                curAway = curA
+                            )
+                        }
+                        if (showHtBreakdown) {
                             Spacer(modifier = Modifier.height(4.dp))
                             val breakdownText = buildString {
                                 append("(${dossier.halfTimeScoreLabel})")
@@ -882,26 +1217,28 @@ private fun MatchCenterScoreboardHeader(
                         Column {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = match.beinChannel,
-                                    color = KickoffFloodlightWhite,
+                                    text = sanitizedChannel.ifBlank { "TV TBA" },
+                                    color = if (sanitizedChannel.isBlank()) KickoffSlateMuted else KickoffFloodlightWhite,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Surface(
-                                    color = KickoffPitchBlack,
-                                    shape = RoundedCornerShape(4.dp),
-                                    border = BorderStroke(0.6.dp, KickoffEmeraldBorder)
-                                ) {
-                                    Text(
-                                        text = if (isUltraHdChannel) "4K UHD" else "FHD",
-                                        color = KickoffFloodlightVolt,
-                                        fontSize = 8.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.padding(horizontal = 4.5.dp, vertical = 1.dp)
-                                    )
+                                if (!parsedQualityBadge.isNullOrBlank()) {
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Surface(
+                                        color = KickoffPitchBlack,
+                                        shape = RoundedCornerShape(4.dp),
+                                        border = BorderStroke(0.6.dp, KickoffEmeraldBorder)
+                                    ) {
+                                        Text(
+                                            text = parsedQualityBadge,
+                                            color = KickoffFloodlightVolt,
+                                            fontSize = 8.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            modifier = Modifier.padding(horizontal = 4.5.dp, vertical = 1.dp)
+                                        )
+                                    }
                                 }
                             }
                             val cleanMetadataSubtitle = buildList {
@@ -944,12 +1281,18 @@ private fun MatchCenterScoreboardHeader(
 
                     Spacer(modifier = Modifier.width(8.dp))
 
-                    // State-Aware Broadcast CTA: LIVE -> "WATCH LIVE", UPCOMING -> "WATCH", FINISHED/OTHER -> low-emphasis ghost "Channels"
-                    val isWatchCtaPrimary = isLive || match.status == MatchStatus.UPCOMING
-                    val ctaLabel = when {
-                        isLive -> "WATCH LIVE"
-                        match.status == MatchStatus.UPCOMING -> "WATCH"
-                        else -> "Channels"
+                    // State-Aware Broadcast CTA driven by WatchActionResolver; non-playable / "Channels" switches to TV_GUIDE tab in-place
+                    val isStreamLaunchAction = resolvedHeaderAction.kind in setOf(
+                        WatchActionKind.WATCH_LIVE,
+                        WatchActionKind.WATCH_MULTI,
+                        WatchActionKind.PRE_MATCH,
+                        WatchActionKind.FIND_STREAM
+                    )
+                    val isWatchCtaPrimary = resolvedHeaderAction.isPrimaryWatch || resolvedHeaderAction.isPlayableAction
+                    val ctaLabel = if (isStreamLaunchAction && resolvedHeaderAction.label.isNotBlank()) {
+                        resolvedHeaderAction.label
+                    } else {
+                        "Channels"
                     }
                     Surface(
                         color = if (isWatchCtaPrimary) KickoffPitchEmerald else Color.Transparent,
@@ -959,12 +1302,18 @@ private fun MatchCenterScoreboardHeader(
                             color = if (isWatchCtaPrimary) KickoffFloodlightVolt.copy(alpha = 0.55f) else KickoffEmeraldBorder
                         ),
                         modifier = Modifier
-                            .height(32.dp)
+                            .heightIn(min = 36.dp)
                             .clip(RoundedCornerShape(50))
                             .tvFocusablePill(
                                 accentColor = KickoffFloodlightVolt,
                                 shape = RoundedCornerShape(50),
-                                onClick = onWatchPrimaryChannel
+                                onClick = {
+                                    if (isStreamLaunchAction) {
+                                        onWatchPrimaryChannel()
+                                    } else {
+                                        onOpenTvGuideTab()
+                                    }
+                                }
                             )
                             .testTag("match_center_header_watch_btn")
                     ) {
@@ -972,7 +1321,9 @@ private fun MatchCenterScoreboardHeader(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.padding(
                                 start = if (isWatchCtaPrimary) 5.dp else 10.dp,
-                                end = 12.dp
+                                end = 12.dp,
+                                top = 6.dp,
+                                bottom = 6.dp
                             )
                         ) {
                             if (isWatchCtaPrimary) {
@@ -1041,7 +1392,8 @@ private fun MatchCenterTabBar(
             MatchCenterTab.SUMMARY to "Overview",
             MatchCenterTab.LINEUPS to "Lineups",
             MatchCenterTab.STATS to "Stats",
-            MatchCenterTab.H2H_TABLE to "Table & H2H"
+            MatchCenterTab.H2H_TABLE to "Table & H2H",
+            MatchCenterTab.TV_GUIDE to "TV Guide"
         )
     }
     Row(
@@ -1816,7 +2168,7 @@ private fun MatchLineups2DPitchTabContent(
                                     Text(
                                         text = statusText,
                                         color = if (lineups.availability == LineupAvailability.OFFICIAL) KickoffFloodlightWhite else KickoffMistSilver,
-                                        fontSize = if (isTvEdition) 11.sp else 9.sp,
+                                        fontSize = if (isTvEdition) 12.sp else 9.sp,
                                         fontWeight = FontWeight.ExtraBold
                                     )
                                 }
@@ -1826,7 +2178,7 @@ private fun MatchLineups2DPitchTabContent(
                                 Text(
                                     text = lineups.ratingSourceLabel,
                                     color = KickoffMistSilver,
-                                    fontSize = if (isTvEdition) 11.sp else 9.5.sp,
+                                    fontSize = if (isTvEdition) 12.sp else 9.5.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -3264,7 +3616,7 @@ internal fun SingleTeam3DPitchCard(
                 Text(
                     text = "${teamName.uppercase()} • TACTICAL PITCH",
                     color = KickoffMistSilver.copy(alpha = 0.62f),
-                    fontSize = if (isTvEdition) 11.5.sp else 9.5.sp,
+                    fontSize = if (isTvEdition) 12.sp else 9.5.sp,
                     fontWeight = FontWeight.ExtraBold,
                     letterSpacing = 1.1.sp,
                     maxLines = 1,
@@ -3313,7 +3665,7 @@ internal fun SingleTeam3DPitchCard(
 }
 
 private fun resolveTeamPrimaryKitColor(teamName: String, isHome: Boolean): Color {
-    return if (isHome) KickoffPitchEmerald else KickoffStadiumForest
+    return if (isHome) KickoffPitchEmerald else Color(0xFF2563EB)
 }
 
 @Composable
@@ -3326,6 +3678,12 @@ private fun TacticalEndZoneTeamBar(
     accentColor: Color,
     isTopBar: Boolean
 ) {
+    val cleanCoach = coachName.trim()
+    val hasVerifiedCoach = cleanCoach.isNotBlank() &&
+        !cleanCoach.equals("TBA", ignoreCase = true) &&
+        !cleanCoach.equals("Manager TBA", ignoreCase = true)
+    val sideLabel = if (isTopBar) "HOME XI" else "AWAY XI"
+
     Surface(
         color = KickoffTurfSurface,
         border = BorderStroke(0.6.dp, KickoffEmeraldBorder),
@@ -3358,23 +3716,25 @@ private fun TacticalEndZoneTeamBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Surface(
-                            color = KickoffStadiumForest,
-                            shape = RoundedCornerShape(5.dp),
-                            border = BorderStroke(0.6.dp, KickoffEmeraldBorder)
-                        ) {
-                            Text(
-                                text = formation,
-                                color = KickoffFloodlightVolt,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
-                            )
+                        if (formation.isNotBlank()) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Surface(
+                                color = KickoffStadiumForest,
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, KickoffEmeraldBorder)
+                            ) {
+                                Text(
+                                    text = formation,
+                                    color = KickoffFloodlightVolt,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
                         }
                     }
                     Text(
-                        text = "${if (isTopBar) "HOME XI" else "AWAY XI"} • Coach: $coachName",
+                        text = if (hasVerifiedCoach) "$sideLabel • Coach: $cleanCoach" else sideLabel,
                         color = KickoffMistSilver,
                         fontSize = 8.5.sp,
                         maxLines = 1,
@@ -3383,27 +3743,29 @@ private fun TacticalEndZoneTeamBar(
                 }
             }
 
-            Surface(
-                color = KickoffGlassWell,
-                shape = RoundedCornerShape(7.dp),
-                border = BorderStroke(0.8.dp, KickoffEmeraldBorder)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+            if (avgRating > 0.0) {
+                Surface(
+                    color = KickoffGlassWell,
+                    shape = RoundedCornerShape(7.dp),
+                    border = BorderStroke(0.8.dp, KickoffEmeraldBorder)
                 ) {
-                    Text(
-                        text = "AVG ",
-                        color = KickoffMistSilver,
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = String.format(Locale.US, "%.1f", avgRating),
-                        color = KickoffFloodlightWhite,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.ExtraBold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    ) {
+                        Text(
+                            text = "AVG ",
+                            color = KickoffMistSilver,
+                            fontSize = 8.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = String.format(Locale.US, "%.1f", avgRating),
+                            color = KickoffFloodlightWhite,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
                 }
             }
         }
@@ -3711,17 +4073,17 @@ private fun PitchPlayerAvatarNode(
         else -> 38
     }
     val nodeW = when {
-        isTvEdition -> 112.dp
+        isTvEdition -> 124.dp
         isCompactFiveRow -> 68.dp
         isSingleTeamMode -> 82.dp
         else -> 72.dp
     }
     val nodeH = when {
-        isTvEdition -> 92.dp
+        isTvEdition -> 100.dp
         else -> 78.dp
     }
     val avatarContainerW = when {
-        isTvEdition -> 84.dp
+        isTvEdition -> 90.dp
         isCompactFiveRow -> 62.dp
         else -> 70.dp
     }
@@ -3750,7 +4112,6 @@ private fun PitchPlayerAvatarNode(
                 scaleY = focusScale
             }
             .onFocusChanged { isFocused = it.isFocused }
-            .focusable()
             .clickable { onClick() }
             .testTag("pitch_player_${player.playerId}")
     ) {
@@ -3790,7 +4151,7 @@ private fun PitchPlayerAvatarNode(
                         Text(
                             text = String.format(Locale.US, "%.1f", player.rating),
                             color = if (isMvpHighlighted) KickoffPitchBlack else KickoffFloodlightWhite,
-                            fontSize = if (isTvEdition) 9.sp else 7.sp,
+                            fontSize = if (isTvEdition) 12.sp else 7.sp,
                             fontWeight = FontWeight.ExtraBold,
                             style = TabularNumeralTextStyle,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
@@ -3808,7 +4169,7 @@ private fun PitchPlayerAvatarNode(
                         Text(
                             text = "C",
                             color = KickoffPitchBlack,
-                            fontSize = if (isTvEdition) 8.5.sp else 7.sp,
+                            fontSize = if (isTvEdition) 12.sp else 7.sp,
                             fontWeight = FontWeight.ExtraBold,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
                         )
@@ -3848,7 +4209,7 @@ private fun PitchPlayerAvatarNode(
                                 Text(
                                     text = "▼",
                                     color = KickoffLiveCrimson,
-                                    fontSize = if (isTvEdition) 7.5.sp else 6.sp,
+                                    fontSize = if (isTvEdition) 12.sp else 6.sp,
                                     fontWeight = FontWeight.ExtraBold,
                                     modifier = Modifier.padding(horizontal = 2.dp)
                                 )
@@ -3890,7 +4251,7 @@ private fun PitchPlayerAvatarNode(
                         Text(
                             text = "★",
                             color = KickoffTrophyGold,
-                            fontSize = if (isTvEdition) 10.sp else 8.sp,
+                            fontSize = if (isTvEdition) 12.sp else 8.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
@@ -3898,7 +4259,7 @@ private fun PitchPlayerAvatarNode(
                         Text(
                             text = "${player.jerseyNumber}",
                             color = if (isMvpHighlighted) KickoffTrophyGold else KickoffMistSilver,
-                            fontSize = if (isTvEdition) 10.5.sp else 8.sp,
+                            fontSize = if (isTvEdition) 12.sp else 8.sp,
                             fontWeight = FontWeight.Bold,
                             style = TabularNumeralTextStyle,
                             maxLines = 1
@@ -3908,7 +4269,7 @@ private fun PitchPlayerAvatarNode(
                         text = player.shortName,
                         color = KickoffFloodlightWhite,
                         fontSize = when {
-                            isTvEdition -> 11.5.sp
+                            isTvEdition -> 12.5.sp
                             isCompactFiveRow -> 8.5.sp
                             else -> 9.5.sp
                         },
@@ -3918,14 +4279,14 @@ private fun PitchPlayerAvatarNode(
                     )
                     if (isPlayedOrLive && player.goals > 0) {
                         KickoffMatchGoalBallIcon(
-                            modifier = Modifier.size(if (isTvEdition) 11.dp else 9.dp),
+                            modifier = Modifier.size(if (isTvEdition) 12.dp else 9.dp),
                             tint = KickoffFloodlightVolt
                         )
                         if (player.goals > 1) {
                             Text(
                                 text = "${player.goals}",
                                 color = KickoffFloodlightVolt,
-                                fontSize = if (isTvEdition) 9.sp else 7.sp,
+                                fontSize = if (isTvEdition) 12.sp else 7.sp,
                                 fontWeight = FontWeight.ExtraBold
                             )
                         }
@@ -3933,7 +4294,7 @@ private fun PitchPlayerAvatarNode(
                         Text(
                             text = "A",
                             color = KickoffPitchEmerald,
-                            fontSize = if (isTvEdition) 9.sp else 7.5.sp,
+                            fontSize = if (isTvEdition) 12.sp else 7.5.sp,
                             fontWeight = FontWeight.ExtraBold
                         )
                     }
@@ -3950,7 +4311,7 @@ private fun PitchPlayerAvatarNode(
                     Text(
                         text = "MVP",
                         color = KickoffPitchBlack,
-                        fontSize = if (isTvEdition) 8.sp else 6.5.sp,
+                        fontSize = if (isTvEdition) 12.sp else 6.5.sp,
                         fontWeight = FontWeight.ExtraBold,
                         letterSpacing = 0.5.sp,
                         modifier = Modifier.padding(horizontal = 4.dp, vertical = 0.5.dp)
@@ -4976,10 +5337,9 @@ private fun MatchH2HAndStandingsTabContent(
 ) {
     val hasLiveOrPlayedScore = dossier.match.homeScore != null && dossier.match.awayScore != null
     var showLiveTable by remember { mutableStateOf(hasLiveOrPlayedScore) }
-    val enricher = remember { MatchCenterEnricher(okhttp3.OkHttpClient()) }
     val displayedStandings = remember(dossier.standingsTable, dossier.match, showLiveTable) {
         if (showLiveTable && hasLiveOrPlayedScore) {
-            enricher.computeLiveInPlayStandings(dossier.standingsTable, dossier.match)
+            MatchCenterEnricher.computeLiveInPlayStandings(dossier.standingsTable, dossier.match)
         } else {
             dossier.standingsTable
         }

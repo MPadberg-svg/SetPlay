@@ -9,12 +9,13 @@ enum class MatchDataProvider(
     val authorityWeight: Int,
     val displayName: String
 ) {
-    API_FOOTBALL_V3(100, "API-Football v3"),
-    SCORES_365(92, "365Scores"),
-    SPORT_API_AI(88, "SportAPI.ai"),
-    ESPN_SCOREBOARD(82, "ESPN Scoreboard"),
-    FOOTBALL_DATA_ORG(74, "Football-Data.org"),
-    THESPORTSDB_V1(50, "TheSportsDB v1");
+    API_FOOTBALL_V3(ProviderAuthorityEngine.AUTHORITY_API_FOOTBALL, "API-Football v3"),
+    EDGE_WORKER(ProviderAuthorityEngine.AUTHORITY_EDGE_WORKER, "Cloudflare Edge Worker"),
+    ESPN_SCOREBOARD(ProviderAuthorityEngine.AUTHORITY_ESPN, "ESPN Scoreboard"),
+    SPORT_API_AI(ProviderAuthorityEngine.AUTHORITY_SPORT_API_AI, "SportAPI.ai"),
+    FOOTBALL_DATA_ORG(ProviderAuthorityEngine.AUTHORITY_FOOTBALL_DATA_ORG, "Football-Data.org"),
+    SCORES_365(ProviderAuthorityEngine.AUTHORITY_SCORES_365, "365Scores"),
+    THESPORTSDB_V1(ProviderAuthorityEngine.AUTHORITY_THESPORTSDB, "TheSportsDB v1");
 
     companion object {
         val THE_SPORTS_DB: MatchDataProvider = THESPORTSDB_V1
@@ -56,8 +57,19 @@ data class ScoreResolutionResult(
  */
 object ProviderAuthorityEngine {
 
+    const val AUTHORITY_API_FOOTBALL = 100
+    const val AUTHORITY_EDGE_WORKER = 95
+    const val AUTHORITY_ESPN = 85
+    const val AUTHORITY_SPORT_API_AI = 80
+    const val AUTHORITY_FOOTBALL_DATA_ORG = 75
+    const val AUTHORITY_SCORES_365 = 70
+    const val AUTHORITY_SOFASCORE = 65
+    const val AUTHORITY_THESPORTSDB = 50
+    const val AUTHORITY_STATIC_INDEX = 40
+    const val AUTHORITY_FALLBACK = 20
+
     /**
-     * Explicit provider authority ranks used for pairwise production reconciliation.
+     * Single unified provider authority rank table used across [ProviderAuthorityEngine] and [MatchClockEngine].
      */
     fun authorityRankForProvider(rawProvider: String): Int {
         val norm = rawProvider.trim().lowercase(Locale.ROOT)
@@ -65,17 +77,17 @@ object ProviderAuthorityEngine {
             .replace(".", "_")
             .replace(" ", "_")
         return when {
-            norm.isBlank() -> 20
-            norm.contains("api_football") || norm.contains("apifootball") ||
-                norm.contains("football_data") || norm.contains("footballdata") -> 100
-            norm.contains("edge_worker") || norm.contains("kickoff_edge") || norm == "edge" -> 95
-            norm.contains("sportapi") || norm.contains("sport_api") -> 85
-            norm.contains("espn") -> 80
-            norm.contains("365") || norm.contains("scores_365") -> 70
-            norm.contains("sofascore") -> 65
-            norm.contains("thesportsdb") || norm.contains("sportsdb") || norm == "tsdb" -> 50
-            norm.contains("static_index") || norm.contains("static") || norm.contains("github_pages") -> 40
-            else -> 20
+            norm.isBlank() -> AUTHORITY_FALLBACK
+            norm.contains("api_football") || norm.contains("apifootball") -> AUTHORITY_API_FOOTBALL
+            norm.contains("edge_worker") || norm.contains("kickoff_edge") || norm == "edge" -> AUTHORITY_EDGE_WORKER
+            norm.contains("espn") -> AUTHORITY_ESPN
+            norm.contains("sportapi") || norm.contains("sport_api") -> AUTHORITY_SPORT_API_AI
+            norm.contains("football_data") || norm.contains("footballdata") || norm == "fdo" -> AUTHORITY_FOOTBALL_DATA_ORG
+            norm.contains("365") || norm.contains("scores_365") -> AUTHORITY_SCORES_365
+            norm.contains("sofascore") -> AUTHORITY_SOFASCORE
+            norm.contains("thesportsdb") || norm.contains("sportsdb") || norm == "tsdb" -> AUTHORITY_THESPORTSDB
+            norm.contains("static_index") || norm.contains("static") || norm.contains("github_pages") -> AUTHORITY_STATIC_INDEX
+            else -> AUTHORITY_FALLBACK
         }
     }
 
@@ -89,7 +101,7 @@ object ProviderAuthorityEngine {
         val idLower = match.matchId.trim().lowercase(Locale.ROOT)
         return when {
             idLower.startsWith("apif_") -> "api_football"
-            idLower.startsWith("fd_") -> "football_data"
+            idLower.startsWith("fdo_") || idLower.startsWith("fd_") || idLower.startsWith("fdorg_") -> "football_data"
             idLower.startsWith("edge_") -> "edge_worker"
             idLower.startsWith("sportapi_") -> "sportapi_ai"
             idLower.startsWith("espn_") -> "espn_soccer"
@@ -108,11 +120,20 @@ object ProviderAuthorityEngine {
         val explicitRank = if (match.sourceProvider.isNotBlank()) {
             authorityRankForProvider(match.sourceProvider)
         } else {
-            20
+            AUTHORITY_FALLBACK
         }
-        if (explicitRank > 20) return explicitRank
+        if (explicitRank > AUTHORITY_FALLBACK) return explicitRank
         return authorityRankForProvider(resolveProviderKey(match))
     }
+
+    /**
+     * Evaluates whether [candidate] should win live state authority over [existing] when merging
+     * live scores/minutes across providers.
+     */
+    fun shouldPreferCandidateLiveState(
+        existing: FootballMatch,
+        candidate: FootballMatch
+    ): Boolean = MatchClockEngine.shouldPreferCandidateByAuthority(existing, candidate)
 
     /**
      * Fast, deterministic pairwise score and red-card reconciler for production fixture merges.

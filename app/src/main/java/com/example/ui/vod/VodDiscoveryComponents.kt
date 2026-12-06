@@ -1218,7 +1218,10 @@ internal fun VodMobileDiscoveryHome(
         modifier = modifier
             .fillMaxSize()
             .testTag("vod_discovery_home"),
-        contentPadding = PaddingValues(top = 6.dp, bottom = 104.dp),
+        contentPadding = PaddingValues(
+            top = 6.dp,
+            bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 12.dp
+        ),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
         if (isCatalogUpdating) {
@@ -1328,7 +1331,7 @@ internal fun VodMobileDiscoveryHome(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 4.dp),
+                        .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 12.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     Surface(

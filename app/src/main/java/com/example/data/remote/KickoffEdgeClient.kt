@@ -4,6 +4,7 @@ import com.example.BuildConfig
 import com.example.data.repository.DataFreshness
 import com.example.data.repository.FootballMatch
 import com.example.data.repository.FootballRepository
+import com.example.data.repository.KickoffTimeEngine
 import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchStatus
 import com.example.data.repository.SeasonTimeMode
@@ -207,6 +208,12 @@ object KickoffEdgeClient {
 
                 val canonicalId = obj.optString("canonicalId", "").trim()
                 val matchSource = obj.optString("sourceProvider", "").trim().ifBlank { rootProvider }
+                val resolvedDayTab = KickoffTimeEngine.resolveDayTabForEpoch(
+                    kickoffEpochMs = kickoffEpochMs,
+                    nowEpochMs = generatedAtMs,
+                    timeZoneId = zone.timeZoneId,
+                    manualOffsetMinutes = manualOffsetMinutes
+                )
 
                 results.add(
                     FootballMatch(
@@ -218,9 +225,9 @@ object KickoffEdgeClient {
                             .ifBlank { catalogItem?.name ?: tournamentId },
                         tournamentRegion = obj.optString("tournamentRegion", "").trim()
                             .ifBlank { catalogItem?.countryOrRegion ?: "International" },
-                        dayTab = MatchDayTab.TODAY,
+                        dayTab = resolvedDayTab,
                         kickoffTimeFormatted = localizedKickoff,
-                        kickoffDateFormatted = "${MatchDayTab.TODAY.getDynamicTitle(zone.timeZoneId)} • $offsetLabel",
+                        kickoffDateFormatted = "${resolvedDayTab.getDynamicTitle(zone.timeZoneId)} • $offsetLabel",
                         status = status,
                         liveMinuteOrBadge = badge,
                         homeTeamId = obj.optString("homeTeamId", "").trim(),

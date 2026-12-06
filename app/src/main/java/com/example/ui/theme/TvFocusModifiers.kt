@@ -2,6 +2,7 @@ package com.example.ui.theme
 
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -123,12 +124,17 @@ fun Modifier.tvFocusableAction(
     val latestOnClick by rememberUpdatedState(onClick)
     val latestOnLongPress by rememberUpdatedState(onLongPress)
 
+    val isReducedMotion = LocalReducedMotion.current
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) focusedScale else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        targetValue = if (isFocused && !isReducedMotion) focusedScale else 1.0f,
+        animationSpec = if (isReducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
         label = "tv_focus_action_scale"
     )
 
@@ -227,12 +233,17 @@ fun Modifier.luxuryFocusableCard(
 ): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
     val latestOnClick by rememberUpdatedState(onClick)
+    val isReducedMotion = LocalReducedMotion.current
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) focusedScale else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        targetValue = if (isFocused && !isReducedMotion) focusedScale else 1.0f,
+        animationSpec = if (isReducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
         label = "tv_focus_scale"
     )
 
@@ -276,12 +287,17 @@ fun Modifier.tvFocusableControl(
 ): Modifier = composed {
     var isFocused by remember { mutableStateOf(false) }
     val latestOnClick by rememberUpdatedState(onClick)
+    val isReducedMotion = LocalReducedMotion.current
     val scale by animateFloatAsState(
-        targetValue = if (isFocused) focusedScale else 1.0f,
-        animationSpec = spring(
-            dampingRatio = Spring.DampingRatioLowBouncy,
-            stiffness = Spring.StiffnessMediumLow
-        ),
+        targetValue = if (isFocused && !isReducedMotion) focusedScale else 1.0f,
+        animationSpec = if (isReducedMotion) {
+            snap()
+        } else {
+            spring(
+                dampingRatio = Spring.DampingRatioLowBouncy,
+                stiffness = Spring.StiffnessMediumLow
+            )
+        },
         label = "tv_focus_control_scale"
     )
 
