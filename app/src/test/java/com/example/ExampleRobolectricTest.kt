@@ -9639,16 +9639,15 @@ class TvSyncDeviceSeparationComposeTest {
             composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("pin_match_btn_$id")).assertExists()
         }
 
-        // Verify distinct state-driven scorebugs & footer action pills
+        // Verify distinct state-driven scorebugs & WatchActionResolver footer action pills
         composeTestRule.onNode(androidx.compose.ui.test.hasText("20:00")).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasText("Watch")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasText("Remind")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasText("2 - 1")).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasText("LIVE")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasText("Watch Live")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasText("FT")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasText("PPD")).assertExists()
-        assertTrue(
-            composeTestRule.onAllNodes(androidx.compose.ui.test.hasText("Stats ›")).fetchSemanticsNodes().size >= 2
-        )
+        composeTestRule.onNode(androidx.compose.ui.test.hasText("Stats ›")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasText("Details ›")).assertExists()
     }
 
     @Test
@@ -9770,10 +9769,10 @@ class TvSyncDeviceSeparationComposeTest {
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("watch_bein_btn_v21_epl_1")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("pin_match_btn_v21_epl_1")).assertExists()
 
-        // Verify TV card renders with preserved testTags & live broadcast pill
+        // Verify TV card renders with preserved testTags & WatchActionResolver live broadcast pill
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("match_card_v21_botola_tv_1")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("watch_bein_btn_v21_botola_tv_1")).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasText("● LIVE TV")).assertExists()
+        composeTestRule.onNode(androidx.compose.ui.test.hasText("Watch Live")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasText("Raja Casablanca")).assertExists()
         composeTestRule.onNode(androidx.compose.ui.test.hasText("Wydad AC")).assertExists()
     }

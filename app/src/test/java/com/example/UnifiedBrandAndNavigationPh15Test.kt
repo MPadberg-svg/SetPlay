@@ -134,15 +134,21 @@ class UnifiedBrandAndNavigationPh15Test {
             mainActivitySrc.contains("fun TvOverscanContainer(") &&
                 mainActivitySrc.contains("horizontal = 48.dp, vertical = 27.dp")
         )
-        assertTrue(
-            "MainActivity.kt must preserve all locked navigation testTags",
-            mainActivitySrc.contains("testTag(\"bottom_nav\")") &&
-                mainActivitySrc.contains("testTag(\"tv_left_navigation_rail\")") &&
-                mainActivitySrc.contains("testTag(\"top_tv_sync_btn\")") &&
-                mainActivitySrc.contains("testTag(\"top_playlists_btn\")") &&
-                mainActivitySrc.contains("testTag(\"tv_rail_parental_lock_btn\")") &&
-                mainActivitySrc.contains("testTag(\"tv_rail_sync_status_pod\")")
+        val lockedNavTags = listOf(
+            "bottom_nav",
+            "tv_left_navigation_rail",
+            "top_tv_sync_btn",
+            "top_playlists_btn",
+            "tv_rail_parental_lock_btn",
+            "tv_rail_sync_status_pod"
         )
+        lockedNavTags.forEach { tag ->
+            assertTrue(
+                "MainActivity.kt must preserve locked navigation testTag '$tag'",
+                mainActivitySrc.contains("testTag(\"$tag\")") ||
+                    mainActivitySrc.contains("testTag = \"$tag\"")
+            )
+        }
 
         // SetPlayNavIcons.kt: all 5 Canvas nav icons cached via drawWithCache & honor LocalReducedMotion
         assertTrue(
