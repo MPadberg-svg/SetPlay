@@ -62,6 +62,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.FavoritesBotanicalBorder
@@ -417,41 +418,47 @@ fun FavoritesScreen(
                                 .padding(horizontal = 12.dp, vertical = 11.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .clip(RoundedCornerShape(11.dp))
-                                    .background(
-                                        Brush.radialGradient(
-                                            colors = listOf(
-                                                Color.White.copy(alpha = 0.12f),
-                                                FavoritesObsidianBase
+                            if (isLiveChannel) {
+                                FramelessChannelLogo(
+                                    logoUrl = item.streamIcon,
+                                    channelName = cleanTitle,
+                                    width = 56.dp,
+                                    height = 36.dp
+                                )
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .clip(RoundedCornerShape(11.dp))
+                                        .background(
+                                            Brush.radialGradient(
+                                                colors = listOf(
+                                                    Color.White.copy(alpha = 0.12f),
+                                                    FavoritesObsidianBase
+                                                )
                                             )
                                         )
-                                    )
-                                    .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(11.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (item.streamIcon.isNotEmpty()) {
-                                    AsyncImage(
-                                        model = item.streamIcon,
-                                        contentDescription = cleanTitle,
-                                        contentScale = if (isLiveChannel) ContentScale.Fit else ContentScale.Crop,
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .padding(if (isLiveChannel) 4.dp else 0.dp)
-                                    )
-                                } else {
-                                    Icon(
-                                        imageVector = when (item.streamType.lowercase()) {
-                                            "live" -> Icons.Default.LiveTv
-                                            "series" -> Icons.Default.VideoLibrary
-                                            else -> Icons.Default.Movie
-                                        },
-                                        contentDescription = null,
-                                        tint = FavoritesSagePrimary,
-                                        modifier = Modifier.size(22.dp)
-                                    )
+                                        .border(0.8.dp, Color.White.copy(alpha = 0.12f), RoundedCornerShape(11.dp)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    if (item.streamIcon.isNotEmpty()) {
+                                        AsyncImage(
+                                            model = item.streamIcon,
+                                            contentDescription = cleanTitle,
+                                            contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = when (item.streamType.lowercase()) {
+                                                "series" -> Icons.Default.VideoLibrary
+                                                else -> Icons.Default.Movie
+                                            },
+                                            contentDescription = null,
+                                            tint = FavoritesSagePrimary,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
                                 }
                             }
 

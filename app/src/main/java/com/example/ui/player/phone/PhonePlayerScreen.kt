@@ -538,8 +538,8 @@ fun PhonePlayerBottomActionBar(
                         val count = alternateFeedCount.coerceAtLeast(1)
                         PhoneBottomActionChip(
                             icon = Icons.Default.Bolt,
-                            label = "Quality ($count)",
-                            isActive = false, // Never highlight resting Quality button in gold
+                            label = "Sources ($count)",
+                            isActive = false, // Never highlight resting Sources button in gold
                             onClick = onOpenQuality,
                             modifier = Modifier.testTag("player_feed_switcher_button")
                         )

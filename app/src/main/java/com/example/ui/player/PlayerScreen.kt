@@ -179,7 +179,9 @@ import com.example.ui.theme.DarkGraphite
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.PaleGold
 import com.example.ui.theme.TabularNumeralTextStyle
+import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.viewmodel.LiveGoalAlertEvent
+import com.example.util.BouquetArchetype
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
@@ -195,6 +197,15 @@ private val PlayerTextSecondary = Color(0xB8FFFFFF)
 private val PlayerTextMuted = Color(0x80FFFFFF)
 private val PlayerSheetBg = Color(0xFF10131A)
 private val PlayerSheetCardBg = Color(0xFF181C26)
+
+private fun sourceArchetypeDotColor(archetype: BouquetArchetype): Color = when (archetype) {
+    BouquetArchetype.SPORTS -> Color(0xFF10B981)
+    BouquetArchetype.CINEMA -> AmberGold
+    BouquetArchetype.KIDS -> Color(0xFF06B6D4)
+    BouquetArchetype.NEWS -> LiveRed
+    BouquetArchetype.CONTINUOUS_24_7 -> Color(0xFFA855F7)
+    BouquetArchetype.REGIONAL -> Color(0xFF94A3B8)
+}
 
 /**
  * Pure helper gating mobile-only player chrome (In-App PiP, System PiP, Rotate, Touch-Lock)
@@ -1060,10 +1071,39 @@ fun PlayerScreen(
                         modifier = Modifier.weight(1f, fill = false)
                     )
                     Spacer(modifier = Modifier.width(12.dp))
+                    val hasBackupSources = shouldShowMobilePlayerControls(activeEdition) &&
+                        uiState.isLive &&
+                        maxOf(uiState.resolvedChannelSources.size, uiState.alternateQualityFeeds.size) > 1
+                    if (hasBackupSources) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp),
+                            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.24f)),
+                            modifier = Modifier
+                                .heightIn(min = 48.dp)
+                                .tvFocusablePill(
+                                    accentColor = AmberGold,
+                                    shape = RoundedCornerShape(6.dp),
+                                    onClick = { activePhonePanel = PhonePanel.QUALITY }
+                                )
+                                .testTag("player_error_switch_source_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.Bolt, contentDescription = null, tint = AmberGold, modifier = Modifier.size(13.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Switch Source", color = Color.White, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                    }
                     Surface(
                         color = AmberGold,
                         shape = RoundedCornerShape(6.dp),
                         modifier = Modifier
+                            .heightIn(min = 48.dp)
                             .tvFocusablePill(
                                 accentColor = AmberGold,
                                 shape = RoundedCornerShape(6.dp),
@@ -1487,12 +1527,16 @@ fun PlayerScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
+                    val totalSourcesCount = maxOf(
+                        uiState.resolvedChannelSources.size,
+                        uiState.alternateQualityFeeds.size
+                    )
                     val primaryChips = remember(
                         uiState.isLive,
                         isSeriesStream,
                         seriesEpisodes.size,
                         uiState.audioTracks.size,
-                        uiState.alternateQualityFeeds.size,
+                        totalSourcesCount,
                         uiState.currentStream?.tvArchive
                     ) {
                         resolvePhoneBottomChips(
@@ -1500,7 +1544,7 @@ fun PlayerScreen(
                             isSeries = isSeriesStream,
                             hasEpisodes = seriesEpisodes.isNotEmpty(),
                             audioTrackCount = uiState.audioTracks.size,
-                            alternateFeedCount = uiState.alternateQualityFeeds.size,
+                            alternateFeedCount = totalSourcesCount,
                             hasCatchupArchive = uiState.currentStream?.tvArchive == 1
                         )
                     }
@@ -1515,7 +1559,7 @@ fun PlayerScreen(
                         playbackSpeed = uiState.playbackSpeed,
                         isSleepTimerActive = uiState.sleepTimerRemainingMinutes != null,
                         episodeCount = seriesEpisodes.size,
-                        alternateFeedCount = uiState.alternateQualityFeeds.size.coerceAtLeast(1),
+                        alternateFeedCount = totalSourcesCount.coerceAtLeast(1),
                         onOpenSubtitles = {
                             activePhonePanel = PhonePanel.SUBTITLES
                             viewModel.onSubtitlesMenuOpened()
@@ -1540,8 +1584,11 @@ fun PlayerScreen(
             PhonePanel.SUBTITLES -> "Subtitles"
             PhonePanel.AUDIO -> "Audio"
             PhonePanel.QUALITY -> {
-                val feedsCount = uiState.alternateQualityFeeds.size.coerceAtLeast(1)
-                "Quality ($feedsCount)"
+                val feedsCount = maxOf(
+                    uiState.resolvedChannelSources.size,
+                    uiState.alternateQualityFeeds.size
+                ).coerceAtLeast(1)
+                "Sources ($feedsCount)"
             }
             PhonePanel.CATCHUP -> "Catchup & Timeshift"
             PhonePanel.SETTINGS -> "Player settings"
@@ -1675,8 +1722,28 @@ fun PlayerScreen(
                 }
 
                 PhonePanel.QUALITY -> {
-                    val feeds = uiState.alternateQualityFeeds.ifEmpty {
-                        listOfNotNull(uiState.currentStream)
+                    val resolvedSources = remember(
+                        uiState.resolvedChannelSources,
+                        uiState.alternateQualityFeeds,
+                        uiState.currentStream
+                    ) {
+                        if (uiState.resolvedChannelSources.isNotEmpty()) {
+                            uiState.resolvedChannelSources
+                        } else {
+                            val fallbackFeeds = uiState.alternateQualityFeeds.ifEmpty {
+                                listOfNotNull(uiState.currentStream)
+                            }
+                            val current = uiState.currentStream ?: fallbackFeeds.firstOrNull()
+                            if (current != null) {
+                                buildResolvedChannelSources(
+                                    current = current,
+                                    feeds = fallbackFeeds,
+                                    categoryMap = emptyMap()
+                                )
+                            } else {
+                                emptyList()
+                            }
+                        }
                     }
                     Column(
                         modifier = Modifier
@@ -1684,7 +1751,7 @@ fun PlayerScreen(
                             .testTag("player_feed_switcher_sheet")
                     ) {
                         Text(
-                            text = "Switch between 4K, FHD, HD, SD, and backup servers for this channel.",
+                            text = "Switch between bouquets, qualities, and backup sources for this channel.",
                             color = PlayerTextSecondary,
                             fontSize = 12.sp
                         )
@@ -1693,69 +1760,116 @@ fun PlayerScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 340.dp)
+                                .heightIn(max = 360.dp)
                         ) {
-                            items(feeds, key = { it.id }) { feed ->
-                                val isCurrent = feed.id == uiState.currentStream?.id
-                                val upper = feed.name.uppercase(Locale.ROOT)
-                                val qualityBadge = when {
-                                    upper.contains("4K") || upper.contains("UHD") || upper.contains("2160") -> "4K UHD"
-                                    upper.contains("FHD") || upper.contains("1080") -> "FHD 1080p"
-                                    upper.contains("HEVC") || upper.contains("H265") -> "HEVC"
-                                    upper.contains("HD") || upper.contains("720") -> "HD 720p"
-                                    upper.contains("SD") || upper.contains("480") || upper.contains("LOW") -> "SD"
-                                    else -> "LIVE FEED"
+                            items(resolvedSources, key = { it.stream.streamId }) { source ->
+                                val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
+                                val cleanTitle = remember(source.stream.name) {
+                                    StreamMetadataParser.cleanDisplayTitle(source.stream.name)
+                                        .ifBlank { source.stream.name }
                                 }
+                                val qualityLabel = source.qualityBadge ?: "LIVE"
+                                val dotColor = sourceArchetypeDotColor(source.archetype)
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .heightIn(min = 52.dp)
+                                        .heightIn(min = 60.dp)
                                         .clip(RoundedCornerShape(10.dp))
-                                        .background(if (isCurrent) AmberGold.copy(alpha = 0.16f) else PlayerSheetCardBg)
+                                        .background(if (isCurrent) AmberGold.copy(alpha = 0.14f) else PlayerSheetCardBg)
                                         .border(
                                             width = 1.dp,
-                                            color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.10f),
+                                            color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
                                             shape = RoundedCornerShape(10.dp)
                                         )
                                         .tvFocusableControl(
                                             accentColor = AmberGold,
                                             shape = RoundedCornerShape(10.dp),
                                             onClick = {
-                                                viewModel.playStream(feed, playlist)
+                                                viewModel.playStream(source.stream, playlist)
                                                 activePhonePanel = PhonePanel.NONE
                                             }
                                         )
-                                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                        .padding(horizontal = 12.dp, vertical = 10.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    FramelessChannelLogo(
+                                        logoUrl = source.stream.streamIcon,
+                                        channelName = source.stream.name,
+                                        width = 46.dp,
+                                        height = 28.dp,
+                                        isPlaying = isCurrent
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
                                         Text(
-                                            text = feed.name,
+                                            text = cleanTitle,
                                             color = if (isCurrent) AmberGold else PlayerTextPrimary,
                                             fontSize = 14.sp,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.Medium,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
-                                        Text(
-                                            text = if (isCurrent) "Currently Playing" else "Select to switch stream immediately",
-                                            color = PlayerTextSecondary,
-                                            fontSize = 12.sp
-                                        )
+                                        Spacer(modifier = Modifier.height(3.dp))
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(6.dp)
+                                                    .background(dotColor, CircleShape)
+                                            )
+                                            Text(
+                                                text = source.bouquetName.ifBlank { "Live Bouquet" },
+                                                color = PlayerTextSecondary,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f, fill = false)
+                                            )
+                                            if (isCurrent) {
+                                                Text(
+                                                    text = "• ON AIR",
+                                                    color = LiveRed,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                        }
                                     }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Surface(
-                                        color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
-                                        shape = RoundedCornerShape(6.dp)
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Column(
+                                        horizontalAlignment = Alignment.End,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp)
                                     ) {
-                                        Text(
-                                            text = qualityBadge,
-                                            color = if (isCurrent) Color.Black else AmberGold,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
+                                        Surface(
+                                            color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
+                                            shape = RoundedCornerShape(6.dp)
+                                        ) {
+                                            Text(
+                                                text = qualityLabel,
+                                                color = if (isCurrent) Color.Black else AmberGold,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                            )
+                                        }
+                                        if (!source.codecBadge.isNullOrBlank()) {
+                                            Surface(
+                                                color = Color.White.copy(alpha = 0.08f),
+                                                shape = RoundedCornerShape(5.dp)
+                                            ) {
+                                                Text(
+                                                    text = source.codecBadge,
+                                                    color = PlayerTextSecondary,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
                                     }
                                 }
                             }

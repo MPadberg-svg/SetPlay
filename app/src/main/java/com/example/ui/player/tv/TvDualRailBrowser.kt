@@ -68,8 +68,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.StreamEntity
+import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.player.TvBrowserSortMode
 import com.example.ui.player.TvBrowserState
 import com.example.ui.player.common.cleanChannelDisplayName
@@ -138,9 +138,13 @@ fun TvDualRailBrowser(
         }
     }
 
+    val playableChannels = remember(browserState.channels) {
+        browserState.channels.filter { !StreamMetadataParser.isProviderSeparatorRow(it.name) }
+    }
+
     // Open focused on the currently playing channel in the Right Channel Rail
-    LaunchedEffect(visible, browserState.channels.isNotEmpty()) {
-        if (visible && browserState.channels.isNotEmpty() && !isCategoryRailFocused && !isSearchInputOpen) {
+    LaunchedEffect(visible, playableChannels.isNotEmpty()) {
+        if (visible && playableChannels.isNotEmpty() && !isCategoryRailFocused && !isSearchInputOpen) {
             runCatching { firstChannelFocusRequester.requestFocus() }
         }
     }
@@ -467,7 +471,7 @@ fun TvDualRailBrowser(
                                             ?.categoryName
                                             ?.let { cleanChannelDisplayName(it) }
                                             ?: "Live Channels"
-                                        "$activeCatName (${formatChannelCountLabel(browserState.channels.size)})"
+                                        "$activeCatName (${formatChannelCountLabel(playableChannels.size)})"
                                     },
                                     color = Champagne,
                                     fontSize = 16.sp,
@@ -502,7 +506,7 @@ fun TvDualRailBrowser(
 
                         HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
 
-                        if (browserState.isLoadingChannels && browserState.channels.isEmpty()) {
+                        if (browserState.isLoadingChannels && playableChannels.isEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -515,7 +519,7 @@ fun TvDualRailBrowser(
                                     modifier = Modifier.size(30.dp)
                                 )
                             }
-                        } else if (browserState.channels.isEmpty()) {
+                        } else if (playableChannels.isEmpty()) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -536,7 +540,7 @@ fun TvDualRailBrowser(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 itemsIndexed(
-                                    items = browserState.channels,
+                                    items = playableChannels,
                                     key = { _, ch -> "${ch.id}_${ch.streamId}" }
                                 ) { idx, channel ->
                                     val isCurrent = currentStream?.streamId == channel.streamId
@@ -585,18 +589,13 @@ fun TvDualRailBrowser(
                                                 modifier = Modifier.width(30.dp)
                                             )
 
-                                            if (channel.streamIcon.isNotBlank()) {
-                                                AsyncImage(
-                                                    model = channel.streamIcon,
-                                                    contentDescription = cleanTitle,
-                                                    contentScale = ContentScale.Fit,
-                                                    modifier = Modifier
-                                                        .size(34.dp)
-                                                        .clip(RoundedCornerShape(8.dp))
-                                                        .background(Color.White.copy(alpha = 0.06f))
-                                                        .padding(3.dp)
-                                                )
-                                            }
+                                            FramelessChannelLogo(
+                                                logoUrl = channel.streamIcon,
+                                                channelName = channel.name,
+                                                width = 48.dp,
+                                                height = 28.dp,
+                                                isPlaying = isCurrent
+                                            )
 
                                             Column(
                                                 modifier = Modifier.weight(1f),

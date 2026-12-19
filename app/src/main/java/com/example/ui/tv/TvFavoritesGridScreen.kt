@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.data.model.StreamEntity
+import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.FavoritesBotanicalBorder
 import com.example.ui.theme.FavoritesEmeraldCard
@@ -350,37 +351,45 @@ private fun TvFavoriteGridTile(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            // Artwork / Channel Logo Well
-            Surface(
-                color = FavoritesObsidianBase,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(0.8.dp, typeAccent.copy(alpha = 0.45f)),
-                modifier = Modifier.size(width = 82.dp, height = 104.dp)
-            ) {
+            // Artwork / Channel Logo Well (Frameless for Live TV; vertical poster box for Movies & Series)
+            if (item.streamType.equals("live", ignoreCase = true)) {
                 Box(
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.size(width = 82.dp, height = 104.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    if (!item.streamIcon.isNullOrBlank()) {
-                        AsyncImage(
-                            model = item.streamIcon,
-                            contentDescription = cleanTitle,
-                            contentScale = if (item.streamType.equals("live", ignoreCase = true)) {
-                                ContentScale.Fit
-                            } else {
-                                ContentScale.Crop
-                            },
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(if (item.streamType.equals("live", ignoreCase = true)) 8.dp else 0.dp)
-                        )
-                    } else {
-                        Icon(
-                            imageVector = typeIcon,
-                            contentDescription = cleanTitle,
-                            tint = typeAccent,
-                            modifier = Modifier.size(34.dp)
-                        )
+                    FramelessChannelLogo(
+                        logoUrl = item.streamIcon,
+                        channelName = cleanTitle,
+                        width = 76.dp,
+                        height = 46.dp
+                    )
+                }
+            } else {
+                Surface(
+                    color = FavoritesObsidianBase,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(0.8.dp, typeAccent.copy(alpha = 0.45f)),
+                    modifier = Modifier.size(width = 82.dp, height = 104.dp)
+                ) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (!item.streamIcon.isNullOrBlank()) {
+                            AsyncImage(
+                                model = item.streamIcon,
+                                contentDescription = cleanTitle,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(
+                                imageVector = typeIcon,
+                                contentDescription = cleanTitle,
+                                tint = typeAccent,
+                                modifier = Modifier.size(34.dp)
+                            )
+                        }
                     }
                 }
             }

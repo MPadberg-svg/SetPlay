@@ -1,5 +1,25 @@
 package com.example.util
 
+import java.util.Locale
+
+enum class BouquetArchetype {
+    SPORTS,
+    CINEMA,
+    KIDS,
+    NEWS,
+    CONTINUOUS_24_7,
+    REGIONAL
+}
+
+data class BouquetVisualIdentity(
+    val cleanedTitle: String,
+    val archetype: BouquetArchetype,
+    val regionBadge: String?,
+    val groupKey: String,
+    val groupDisplayName: String,
+    val subtitlePrefix: String
+)
+
 /**
  * Centralized stream & category metadata parser for IPTV catalogs.
  * Extracts authentic language/region tags and resolution badges while cleaning raw provider prefixes
@@ -324,5 +344,263 @@ object StreamMetadataParser {
             "HD" -> "HD"
             else -> null
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // PH-18 Phase 1: Bouquet Identity, Separator Hygiene & Multi-Source Helpers
+    // -------------------------------------------------------------------------
+
+    private val BOUQUET_JUNK_EDGE_CHARS = charArrayOf(
+        ' ', '\t', '\n', '\r', '/', '\\', '|', '┃', '¦', ':', '-', '–', '—',
+        '✦', '•', '●', '★', '◆', '▪', '►', '❖', '✪'
+    )
+
+    private val BOUQUET_STRIPPABLE_REGION_CODES = setOf(
+        "AR", "ARA", "ARAB", "ARABE", "ARABIC",
+        "EN", "ENG", "ENGLISH", "UK", "US", "USA", "CA",
+        "FR", "FRE", "FRA", "FRENCH",
+        "ES", "ESP", "SPA", "SPANISH", "LAT", "LATAM",
+        "DE", "GER", "DEU", "GERMAN",
+        "IT", "ITA", "ITALIAN",
+        "PT", "POR", "BR", "BRA", "PORTUGUESE",
+        "TR", "TUR", "TURKISH",
+        "NL", "NED", "DUTCH",
+        "MA", "MAR", "MOR", "MOROCCO",
+        "DZ", "ALG", "TN", "TUN", "EG", "EGY", "KSA", "SA", "UAE", "QA", "KW",
+        "AF", "AFR", "ALB", "RU", "RUS", "PL", "POL", "GR", "GRE", "RO", "ROM", "IN", "IND"
+    )
+
+    private val BOUQUET_LEADING_PREFIX_REGEX = Regex(
+        """^([A-Za-z]{2,7})(?:(\s*(?:\||┃|¦|:|-|–|—)\s*)|(\s+))(.+)$"""
+    )
+
+    private val BOUQUET_SPORTS_REGEX = Regex(
+        """\b(sport|sports|bein|ssc|dazn|espn|ppv|football|soccer|ufc|nba|nfl|f1|moto|boxing|match|arena|eleven|eurosport|sky\s*sport|canal\+?\s*sport)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BOUQUET_SPORTS_EXCLUSION_REGEX = Regex(
+        """\b(entertainment|movies|series)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BOUQUET_KIDS_REGEX = Regex(
+        """\b(kids|kid|disney|cartoon|nick|nickelodeon|jeunesse|enfants|anime|junior|baby|boomerang|teletoon)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BOUQUET_CINEMA_REGEX = Regex(
+        """\b(cinema|cinéma|movies|movie|film|films|hbo|box\s*office|osn\s*movies|action|drama|comedy|thriller|horror|cine)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val BOUQUET_NEWS_REGEX = Regex(
+        """\b(news|info|infos|doc|docs|documentary|discovery|nat\s*geo|national\s*geographic|history|science|aljazeera|bbc\s*news|cnn|france\s*24)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PROVIDER_SEPARATOR_CLUSTER_REGEX = Regex(
+        """(?:✦\s*[•●★◆▪►❖✪\-]\s*✦|✦•✦|✦●✦|•••|\*\*\*|===|---|###|♦♦|★★|~~~|▬▬▬)"""
+    )
+    private val PROVIDER_SEPARATOR_SYMMETRIC_WRAP_REGEX = Regex(
+        """^\s*(?:✦.*✦|★.*★|♦.*♦|===.*===|###.*###|\*\*\*.*\*\*\*|---.*---)\s*$"""
+    )
+
+    private val REDUNDANT_BOUQUET_PREFIX_REGEX = Regex(
+        """^\s*([^|:┃¦\-–—]{2,28}?)\s*(?:(?:\||┃|¦|:)\s*|\s*[-–—]\s+)(.+)$"""
+    )
+
+    private val FEED_GROUPING_C_PLUS_REGEX = Regex("""(?<![a-z0-9])c\+""")
+    private val FEED_GROUPING_SPORTS_WORD_REGEX = Regex("""\bsports\b""")
+    private val FEED_GROUPING_TECH_NOISE_REGEX = Regex(
+        """\b(?:4k|uhd|2160p?|fhd|1080[pi]?|hd|720p?|sd|hevc|h\.?265|h\.?264|aac|mp4a|latm|raw|vip|multi|50fps|60fps|server\s*\d+|backup|bk|feed\s*\d+)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val FEED_GROUPING_LEADING_ZEROS_REGEX = Regex("""\b0+(\d+)\b""")
+    private val FEED_GROUPING_NON_ALNUM_REGEX = Regex("""[^\p{L}\p{N}]+""")
+    private val MULTI_SOURCE_GENERIC_SECOND_TOKENS = setOf("sport", "tv", "channel")
+
+    /**
+     * Cleans raw Xtream/M3U bouquet names by trimming provider junk edge characters and stripping a single
+     * leading region/country code prefix while preserving meaningful tier suffixes (`FHD`, `4K`, `UHD`,
+     * `PREMIUM`, `HEVC`, `VIP`, `ENTERTAINMENT`). Never returns blank unless [rawCategoryName] is blank.
+     */
+    fun cleanBouquetTitle(rawCategoryName: String): String {
+        val trimmed = rawCategoryName.trim()
+        if (trimmed.isEmpty()) return ""
+
+        var working = trimmed.trim(*BOUQUET_JUNK_EDGE_CHARS).trim()
+        if (working.isEmpty()) return trimmed
+
+        val prefixMatch = BOUQUET_LEADING_PREFIX_REGEX.find(working)
+        if (prefixMatch != null) {
+            val code = prefixMatch.groupValues[1]
+            val codeUpper = code.uppercase(Locale.ROOT)
+            val hasDelimiter = prefixMatch.groupValues[2].isNotEmpty()
+            val remainder = prefixMatch.groupValues[4].trim(*BOUQUET_JUNK_EDGE_CHARS).trim()
+            val canStrip = codeUpper in BOUQUET_STRIPPABLE_REGION_CODES &&
+                (hasDelimiter || code == codeUpper || codeUpper !in setOf("IN", "IT"))
+            if (canStrip && remainder.isNotEmpty()) {
+                working = remainder
+            }
+        }
+
+        return working.trim(*BOUQUET_JUNK_EDGE_CHARS).trim().ifBlank { trimmed }
+    }
+
+    private fun extractSpaceSeparatedBouquetRegion(rawCategoryName: String): String? {
+        val working = rawCategoryName.trim().trim(*BOUQUET_JUNK_EDGE_CHARS).trim()
+        if (working.isEmpty()) return null
+        val prefixMatch = BOUQUET_LEADING_PREFIX_REGEX.find(working) ?: return null
+        val code = prefixMatch.groupValues[1]
+        val codeUpper = code.uppercase(Locale.ROOT)
+        val hasDelimiter = prefixMatch.groupValues[2].isNotEmpty()
+        if (codeUpper in BOUQUET_STRIPPABLE_REGION_CODES &&
+            (hasDelimiter || code == codeUpper || codeUpper !in setOf("IN", "IT"))
+        ) {
+            return normalizeRegionCode(codeUpper)
+        }
+        return null
+    }
+
+    /**
+     * Deterministically classifies a Live TV bouquet into visual identity metadata (cleaned title,
+     * thematic archetype, region badge, collapsible group cluster, and subtitle prefix).
+     */
+    fun classifyBouquetIdentity(rawCategoryName: String): BouquetVisualIdentity {
+        val cleanedTitle = cleanBouquetTitle(rawCategoryName)
+        val is247 = rawCategoryName.contains("24/7", ignoreCase = true) ||
+            rawCategoryName.contains("24-7", ignoreCase = true)
+
+        val extractedRegion = extractRegionOrLangBadge(rawCategoryName)
+            ?: extractSpaceSeparatedBouquetRegion(rawCategoryName)
+        val regionBadge = if (is247 || extractedRegion == "24/7") null else extractedRegion
+
+        val archetype = when {
+            is247 -> BouquetArchetype.CONTINUOUS_24_7
+            BOUQUET_SPORTS_REGEX.containsMatchIn(rawCategoryName) &&
+                !BOUQUET_SPORTS_EXCLUSION_REGEX.containsMatchIn(rawCategoryName) -> BouquetArchetype.SPORTS
+            BOUQUET_KIDS_REGEX.containsMatchIn(rawCategoryName) -> BouquetArchetype.KIDS
+            BOUQUET_CINEMA_REGEX.containsMatchIn(rawCategoryName) -> BouquetArchetype.CINEMA
+            BOUQUET_NEWS_REGEX.containsMatchIn(rawCategoryName) -> BouquetArchetype.NEWS
+            else -> BouquetArchetype.REGIONAL
+        }
+
+        val (groupKey, groupDisplayName) = when {
+            is247 || extractedRegion == "24/7" -> "24_7" to "24/7 Channels"
+            regionBadge in setOf("AR", "MA", "DZ", "TN", "EG", "KSA", "SA", "UAE", "QA", "KW") ->
+                "mena" to "Arabic & MENA"
+            regionBadge in setOf("AF", "AFR") -> "africa" to "Africa"
+            regionBadge == "FR" -> "france" to "France"
+            regionBadge == "UK" -> "uk" to "United Kingdom"
+            regionBadge in setOf("US", "USA", "CA") -> "north_america" to "North America"
+            regionBadge in setOf("ES", "LAT", "LATAM") -> "spanish" to "Spain & Latin America"
+            regionBadge in setOf("DE", "IT", "PT", "BR", "NL", "TR", "PL", "RO", "GR", "RU", "ALB") ->
+                "europe_intl" to "Europe & International"
+            archetype == BouquetArchetype.SPORTS -> "sports" to "Sports"
+            else -> "general" to "International & General"
+        }
+
+        val subtitlePrefix = when (archetype) {
+            BouquetArchetype.SPORTS -> "Sports"
+            BouquetArchetype.CINEMA -> "Cinema"
+            BouquetArchetype.KIDS -> "Kids & Family"
+            BouquetArchetype.NEWS -> "News & Docs"
+            BouquetArchetype.CONTINUOUS_24_7 -> "24/7 Stream"
+            BouquetArchetype.REGIONAL -> if (groupKey in setOf(
+                    "mena", "africa", "france", "uk", "north_america", "spanish", "europe_intl"
+                )
+            ) {
+                groupDisplayName
+            } else {
+                "Live Bouquet"
+            }
+        }
+
+        return BouquetVisualIdentity(
+            cleanedTitle = cleanedTitle,
+            archetype = archetype,
+            regionBadge = regionBadge,
+            groupKey = groupKey,
+            groupDisplayName = groupDisplayName,
+            subtitlePrefix = subtitlePrefix
+        )
+    }
+
+    /**
+     * Detects non-playable Xtream provider divider/header rows decorated with repeating separator clusters
+     * or symmetrical symbol wrappers (e.g. `"ETHIOPIA ✦•✦"`, `"beIN Sports FHD |✦•✦"`, `"=== SPORTS ==="`).
+     */
+    fun isProviderSeparatorRow(rawName: String): Boolean {
+        val trimmed = rawName.trim()
+        if (trimmed.isEmpty()) return false
+        return PROVIDER_SEPARATOR_CLUSTER_REGEX.containsMatchIn(trimmed) ||
+            PROVIDER_SEPARATOR_SYMMETRIC_WRAP_REGEX.matches(trimmed)
+    }
+
+    /**
+     * Explicit semantic helper for leading-row bouquet header separators inside a channel list.
+     */
+    fun isLeadingBouquetHeaderSeparator(rawName: String, bouquetName: String): Boolean =
+        isProviderSeparatorRow(rawName)
+
+    /**
+     * Strips a redundant leading `<PREFIX>|`, `<PREFIX>:`, or `<PREFIX> - ` prefix from [channelName]
+     * when `<PREFIX>` is already represented inside [bouquetName] (e.g. `"ETHIOPIA| AMHARA"` inside
+     * `"AF | ETHIOPIA"` -> `"AMHARA"`). Never returns blank; falls back to `cleanDisplayTitle(channelName)`.
+     */
+    fun stripRedundantBouquetPrefix(channelName: String, bouquetName: String): String {
+        val cleanedChannel = cleanDisplayTitle(channelName)
+        if (cleanedChannel.isBlank() || bouquetName.isBlank()) return cleanedChannel
+
+        val match = REDUNDANT_BOUQUET_PREFIX_REGEX.find(cleanedChannel) ?: return cleanedChannel
+        val prefix = match.groupValues[1].trim()
+        val remainder = match.groupValues[2].trim()
+        if (prefix.length < 2 || remainder.isBlank() || !remainder.any { it.isLetter() }) {
+            return cleanedChannel
+        }
+
+        val cleanedBouquet = cleanBouquetTitle(bouquetName)
+        val matchesBouquet = cleanedBouquet.contains(prefix, ignoreCase = true) ||
+            bouquetName.contains(prefix, ignoreCase = true)
+        return if (matchesBouquet) remainder else cleanedChannel
+    }
+
+    /**
+     * Normalizes a live channel name into a canonical identity key for cross-bouquet multi-source grouping.
+     * Strips quality/codec/server/backup suffixes, normalizes `c+` -> `canal+` and `sports` -> `sport`,
+     * removes leading zeros on channel numbers, and preserves distinct numbers & sub-brands.
+     */
+    fun normalizeChannelIdentityForFeedGrouping(rawName: String): String {
+        val cleaned = cleanDisplayTitle(rawName).lowercase(Locale.ROOT)
+        if (cleaned.isBlank()) return ""
+
+        var working = cleaned
+        working = FEED_GROUPING_C_PLUS_REGEX.replace(working, "canal+")
+        working = FEED_GROUPING_SPORTS_WORD_REGEX.replace(working, "sport")
+        working = FEED_GROUPING_TECH_NOISE_REGEX.replace(working, " ")
+        working = FEED_GROUPING_NON_ALNUM_REGEX.replace(working, " ")
+        working = FEED_GROUPING_SPORTS_WORD_REGEX.replace(working, "sport")
+        working = FEED_GROUPING_LEADING_ZEROS_REGEX.replace(working) { it.groupValues[1] }
+        return working.trim().replace(Regex("""\s+"""), " ")
+    }
+
+    /**
+     * Extracts `(primaryToken, secondaryToken)` from [rawName] to drive two-token SQLite multi-source lookup.
+     */
+    fun extractMultiSourceSearchTokens(rawName: String): Pair<String, String?> {
+        val normalized = normalizeChannelIdentityForFeedGrouping(rawName)
+        if (normalized.isBlank()) return "" to null
+
+        val tokens = normalized.split(' ').filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return "" to null
+
+        val primaryToken = tokens.first()
+        val remaining = tokens.drop(1)
+        val numericToken = remaining.firstOrNull { token -> token.all { it.isDigit() } }
+        val secondaryToken = when {
+            numericToken != null -> numericToken
+            remaining.size >= 2 && remaining[0] in MULTI_SOURCE_GENERIC_SECOND_TOKENS && remaining[1].length >= 3 ->
+                remaining[1]
+            remaining.isNotEmpty() && remaining[0].length >= 3 -> remaining[0]
+            else -> null
+        }
+        return primaryToken to secondaryToken
     }
 }

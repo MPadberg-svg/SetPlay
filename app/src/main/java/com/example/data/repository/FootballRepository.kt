@@ -2681,7 +2681,10 @@ class FootballRepository(
         val defaultChannelNum = extractChannelNumberOrDefault(defaultSlotPrimary, (slotIndex % 9) + 1)
         val defaultBeinTier = extractBeinTierOrDefault(defaultSlotPrimary, "HD")
 
-        // 0. Live channels from user's synced IPTV playlist that explicitly name this fixture (highest priority)
+        // 0. Live channels from user's synced IPTV playlist that explicitly name this fixture.
+        // Partition strictly into regional vs. foreign backup streams so foreign IPTV PPV channels
+        // (e.g. PARAMOUNT PPV, PRIME MX, PRIME FR, VIX PPV) NEVER override regional broadcasters
+        // as primaryChannel or in "WHERE TO WATCH", while staying available in userPlaylistChannels.
         val formattedPlaylistChannels = playlistExplicitChannels
             .map { it.trim() }
             .filter { it.isNotBlank() && !isGenericPlaceholderMenaChannel(it) }
@@ -2697,6 +2700,9 @@ class FootballRepository(
                 }
             }
             .distinct()
+
+        val (regionalPlaylistChannels, foreignPlaylistChannels) =
+            partitionRegionalVsForeignPlaylistChannels(formattedPlaylistChannels, zone)
 
         // 1. Channels from Sofascore `country-channels` & TheSportsDB `eventstv.php`
         val menaChannelsFromTvDb = if (zone.macroRegion == BroadcastMacroRegion.MENA) {
@@ -2729,20 +2735,16 @@ class FootballRepository(
         val upstreamSourceChannels = if (zone.macroRegion == BroadcastMacroRegion.MENA) {
             match.sourceTvChannels
                 .map { it.trim() }
-                .filter { it.isNotBlank() && (isMenaBroadcasterChannel(it) || it in playlistExplicitChannels) && !isGenericPlaceholderMenaChannel(it) }
+                .filter { it.isNotBlank() && isMenaBroadcasterChannel(it) && !isGenericPlaceholderMenaChannel(it) }
                 .map { rawCh ->
-                    if (isMenaBroadcasterChannel(rawCh)) {
-                        formatCanonicalMenaChannelName(
-                            rawChannel = rawCh,
-                            defaultChannelNum = defaultChannelNum,
-                            defaultBeinTier = defaultBeinTier
-                        )
-                    } else {
-                        rawCh
-                    }
+                    formatCanonicalMenaChannelName(
+                        rawChannel = rawCh,
+                        defaultChannelNum = defaultChannelNum,
+                        defaultBeinTier = defaultBeinTier
+                    )
                 }
         } else {
-            formattedPlaylistChannels
+            regionalPlaylistChannels
         }
 
         val existingSpecificChannels = if (zone.macroRegion == BroadcastMacroRegion.MENA) {
@@ -2769,9 +2771,9 @@ class FootballRepository(
             match.beinChannel.trim() !in DEFAULT_GENERATED_POOL_CHANNELS
 
         val prioritizedSourceChannels = buildList {
-            addAll(formattedPlaylistChannels)
             addAll(menaChannelsFromTvDb)
             addAll(upstreamSourceChannels)
+            addAll(regionalPlaylistChannels)
             if (isCustomExplicitBein) {
                 add(
                     formatCanonicalMenaChannelName(
@@ -2784,13 +2786,13 @@ class FootballRepository(
         }
 
         // Deduplicate equivalent channel variations (e.g. 'beIN Sports max 5' vs 'beIN Sports 5 Max')
-        // while preserving the exact source channel name first.
-        val combinedChannels = deduplicateMenaChannelOptions(
+        // while preserving official regional broadcasters first.
+        val combinedRegionalChannels = deduplicateMenaChannelOptions(
             prioritizedSourceChannels + slotFallbacks + existingSpecificChannels
         )
 
-        val primaryChannel = combinedChannels.firstOrNull() ?: defaultSlotPrimary
-        val fallbackList = combinedChannels.drop(1)
+        val primaryChannel = combinedRegionalChannels.firstOrNull() ?: defaultSlotPrimary
+        val fallbackList = combinedRegionalChannels.drop(1)
         val providerName = if (zone.countryCode == "MA") {
             detectMenaProviderFromLabel(primaryChannel)
         } else {
@@ -2897,7 +2899,7 @@ class FootballRepository(
             menaProviderName = providerName,
             fallbackMenaChannels = fallbackList,
             sourceTvChannels = (menaChannelsFromTvDb + upstreamSourceChannels).distinct(),
-            userPlaylistChannels = formattedPlaylistChannels.distinct(),
+            userPlaylistChannels = (regionalPlaylistChannels + foreignPlaylistChannels).distinct(),
             halfTimeScore = realHt,
             fullTimeScore = realFt
         )
@@ -7927,6 +7929,131 @@ class FootballRepository(
                 }
             }
         }
+
+        private val REGEX_LEADING_REGION_PREFIX = Regex("""^\s*\[?([A-Za-z]{2,4})\]?\s*[\|:\-/]""")
+        private val REGEX_BRAND_REGION_SUFFIX = Regex(
+            """\b(prime|dazn|sky|canal\+?|bein|espn|fox|tnt|eurosport|viaplay|eleven|sport\s*tv|paramount|peacock|vix)\s+(us|usa|uk|gb|fr|fra|de|ger|es|esp|it|ita|pt|por|nl|ned|tr|tur|mx|mex|br|bra|ca|can|au|mena)\b"""
+        )
+        private val REGEX_FOREIGN_PPV_BRAND = Regex("""\b(ppv|vix|peacock|paramount)\b""")
+
+        private val NON_MENA_REGION_PREFIX_CODES = setOf(
+            "US", "USA", "UK", "GB", "FR", "FRA", "DE", "GER", "ES", "ESP", "IT", "ITA",
+            "PT", "POR", "NL", "NED", "TR", "TUR", "MX", "MEX", "BR", "BRA", "CA", "CAN",
+            "AU", "NZ", "BE", "CH", "AT", "PL", "GR", "SE", "NO", "DK"
+        )
+
+        private val KNOWN_REGION_PREFIX_CODES = NON_MENA_REGION_PREFIX_CODES + setOf(
+            "MA", "EG", "SA", "AE", "QA", "TN", "DZ", "JO", "KW", "OM", "BH", "IQ", "LB",
+            "AR", "ARB", "ARAB", "MENA"
+        )
+
+        private val NON_BEIN_MENA_BROADCASTER_KEYWORDS = listOf(
+            "arryadia", "riyadia", "snrt", "al aoula", "tamazight", "maghribia",
+            "ssc", "thmanyah", "shahid", "ad sport", "abu dhabi", "starz",
+            "alkass", "al kass", "on time", "ontime", "dubai sport", "sharjah sport",
+            "kuwait sport", "oman sport", "bahrain sport", "iraqia", "watania"
+        )
+
+        private fun allowedRegionCodesForZone(zone: UserCountryZone): Set<String> {
+            val code = zone.countryCode.trim().uppercase(Locale.ROOT)
+            val codes = mutableSetOf(code)
+            when (code) {
+                "GB" -> codes.add("UK")
+                "UK" -> codes.add("GB")
+                "US" -> codes.add("USA")
+                "FR" -> codes.add("FRA")
+                "DE" -> codes.add("GER")
+                "ES" -> codes.add("ESP")
+                "IT" -> codes.add("ITA")
+                "PT" -> codes.add("POR")
+                "NL" -> codes.add("NED")
+                "TR" -> codes.add("TUR")
+                "MX" -> codes.add("MEX")
+                "BR" -> codes.add("BRA")
+                "CA" -> codes.add("CAN")
+            }
+            zone.iptvCategoryPrefixes.forEach { rawPrefix ->
+                val cleaned = rawPrefix.trim().trimEnd('|', ':', '-', '/', ' ').uppercase(Locale.ROOT)
+                if (cleaned.length in 2..4 && cleaned.all { it.isLetter() }) {
+                    codes.add(cleaned)
+                }
+            }
+            return codes
+        }
+
+        private fun isRegionalPlaylistChannelForZone(
+            channelName: String,
+            zone: UserCountryZone,
+            allowedCodes: Set<String>,
+            zoneBroadcasterTokens: List<String>
+        ): Boolean {
+            val trimmed = channelName.trim()
+            if (trimmed.isEmpty()) return false
+            val lower = trimmed.lowercase(Locale.ROOT)
+
+            if (zone.macroRegion == BroadcastMacroRegion.MENA) {
+                val prefixCode = REGEX_LEADING_REGION_PREFIX.find(trimmed)
+                    ?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+                if (prefixCode != null && prefixCode in NON_MENA_REGION_PREFIX_CODES) {
+                    return false
+                }
+                return MENA_BROADCASTER_KEYWORDS.any { keyword -> lower.contains(keyword) }
+            }
+
+            if (zone.macroRegion == BroadcastMacroRegion.ALL) {
+                return true
+            }
+
+            val prefixCode = REGEX_LEADING_REGION_PREFIX.find(trimmed)
+                ?.groupValues?.getOrNull(1)?.uppercase(Locale.ROOT)
+            if (prefixCode != null && prefixCode in KNOWN_REGION_PREFIX_CODES) {
+                return prefixCode in allowedCodes
+            }
+
+            val brandSuffixMatch = REGEX_BRAND_REGION_SUFFIX.find(lower)
+            if (brandSuffixMatch != null) {
+                val regionToken = brandSuffixMatch.groupValues[2].uppercase(Locale.ROOT)
+                return regionToken in allowedCodes
+            }
+
+            if (NON_BEIN_MENA_BROADCASTER_KEYWORDS.any { keyword -> lower.contains(keyword) }) {
+                return false
+            }
+
+            if (zoneBroadcasterTokens.any { token -> lower.contains(token) }) {
+                return true
+            }
+
+            if (REGEX_FOREIGN_PPV_BRAND.containsMatchIn(lower)) {
+                return false
+            }
+
+            return true
+        }
+
+        /**
+         * Pure JVM-testable helper partitioning user playlist channels into
+         * `(regionalChannels, foreignChannels)` for the active [UserCountryZone].
+         */
+        fun partitionRegionalVsForeignPlaylistChannels(
+            playlistChannels: List<String>,
+            zone: UserCountryZone
+        ): Pair<List<String>, List<String>> {
+            if (playlistChannels.isEmpty()) return emptyList<String>() to emptyList()
+            val allowedCodes = allowedRegionCodesForZone(zone)
+            val zoneBroadcasterTokens = zone.primaryBroadcastersSummary
+                .split('•', '/', ',')
+                .map { it.trim().lowercase(Locale.ROOT).trimEnd('+').trim() }
+                .filter { it.length >= 3 }
+            return playlistChannels.partition { channel ->
+                isRegionalPlaylistChannelForZone(
+                    channelName = channel,
+                    zone = zone,
+                    allowedCodes = allowedCodes,
+                    zoneBroadcasterTokens = zoneBroadcasterTokens
+                )
+            }
+        }
     }
 
     fun calculateAdaptiveLivePollIntervalMs(matches: List<FootballMatch>): Long =
@@ -7935,3 +8062,13 @@ class FootballRepository(
     fun advanceClientSideLiveMatchClocks(matches: List<FootballMatch>): List<FootballMatch> =
         Companion.advanceClientSideLiveMatchClocks(matches)
 }
+
+/**
+ * Top-level convenience entry point delegating to
+ * [FootballRepository.partitionRegionalVsForeignPlaylistChannels].
+ */
+fun partitionRegionalVsForeignPlaylistChannels(
+    playlistChannels: List<String>,
+    zone: UserCountryZone
+): Pair<List<String>, List<String>> =
+    FootballRepository.partitionRegionalVsForeignPlaylistChannels(playlistChannels, zone)

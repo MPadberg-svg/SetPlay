@@ -51,8 +51,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
 import com.example.data.model.StreamEntity
+import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.player.TvBrowserState
 import com.example.ui.player.common.buildChannelPanelItems
 import com.example.ui.player.common.cleanChannelDisplayName
@@ -94,7 +94,7 @@ fun PhoneChannelPanel(
             fallbackChannels = siblingFallbackChannels,
             currentStream = currentStream,
             searchQuery = browserState.searchQuery
-        )
+        ).filter { !StreamMetadataParser.isProviderSeparatorRow(it.name) }
     }
 
     val listState = rememberLazyListState()
@@ -324,31 +324,13 @@ fun PhoneChannelPanel(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color.Black.copy(alpha = 0.38f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (ch.streamIcon.isNotBlank()) {
-                                AsyncImage(
-                                    model = ch.streamIcon,
-                                    contentDescription = cleanName,
-                                    contentScale = ContentScale.Fit,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .padding(2.dp)
-                                )
-                            } else {
-                                Icon(
-                                    imageVector = Icons.Default.Tv,
-                                    contentDescription = null,
-                                    tint = PaleGold,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
+                        FramelessChannelLogo(
+                            logoUrl = ch.streamIcon,
+                            channelName = ch.name,
+                            width = 44.dp,
+                            height = 26.dp,
+                            isPlaying = isCurrent
+                        )
 
                         Text(
                             text = cleanName,

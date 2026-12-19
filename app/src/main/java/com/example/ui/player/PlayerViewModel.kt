@@ -52,9 +52,11 @@ import com.example.player.core.PlaybackRecoveryAction
 import com.example.player.core.PlaybackService
 import com.example.player.core.PlayerTrackManager
 import com.example.player.core.StreamUrlBuilder
+import com.example.util.BouquetArchetype
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
 import com.example.util.StreamMetadataParser
+import java.util.Locale
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,11 +116,109 @@ data class TvBrowserState(
     val focusedChannelNextProgram: EpgProgramEntity? = null
 )
 
+data class ResolvedChannelSource(
+    val stream: StreamEntity,
+    val bouquetId: String,
+    val bouquetName: String,
+    val archetype: BouquetArchetype,
+    val qualityBadge: String?,
+    val codecBadge: String?,
+    val isCurrent: Boolean,
+    val isSameBouquet: Boolean
+)
+
+private val CODEC_HEVC_REGEX = Regex("""\b(hevc|h\.?265|x265)\b""", RegexOption.IGNORE_CASE)
+private val CODEC_FPS_REGEX = Regex("""\b(50|60)\s*fps\b""", RegexOption.IGNORE_CASE)
+
+internal fun extractChannelCodecBadge(rawName: String): String? {
+    if (rawName.isBlank()) return null
+    val parts = mutableListOf<String>()
+    if (CODEC_HEVC_REGEX.containsMatchIn(rawName)) {
+        parts.add("HEVC")
+    }
+    val fpsMatch = CODEC_FPS_REGEX.find(rawName)
+    if (fpsMatch != null) {
+        parts.add("${fpsMatch.groupValues[1]}fps")
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+}
+
+internal fun resolveAlternateQualityFeedsPure(
+    current: StreamEntity,
+    candidates: List<StreamEntity>
+): List<StreamEntity> {
+    val targetIdentity = StreamMetadataParser.normalizeChannelIdentityForFeedGrouping(current.name)
+    val currentEpgId = current.epgChannelId.trim()
+    if (targetIdentity.isBlank() && currentEpgId.isBlank()) return listOf(current)
+
+    val matched = (listOf(current) + candidates)
+        .distinctBy { it.streamId }
+        .filter { candidate ->
+            if (candidate.streamId == current.streamId) {
+                true
+            } else if (StreamMetadataParser.isProviderSeparatorRow(candidate.name)) {
+                false
+            } else {
+                val epgMatch = currentEpgId.isNotBlank() &&
+                    candidate.epgChannelId.trim().equals(currentEpgId, ignoreCase = true)
+                val identityMatch = targetIdentity.isNotBlank() &&
+                    StreamMetadataParser.normalizeChannelIdentityForFeedGrouping(candidate.name) == targetIdentity
+                epgMatch || identityMatch
+            }
+        }
+
+    return matched.sortedWith(
+        compareByDescending<StreamEntity> { stream ->
+            val badge = (StreamMetadataParser.extractQualityBadge(stream.name)
+                ?: StreamMetadataParser.extractCompactQualityBadge(stream.name))
+                .orEmpty()
+                .uppercase(Locale.ROOT)
+            when {
+                badge.contains("4K") || badge.contains("UHD") || badge.contains("2160") -> 4
+                badge.contains("FHD") || badge.contains("1080") -> 3
+                badge.contains("HD") || badge.contains("720") -> 2
+                badge.contains("SD") -> 1
+                else -> 0
+            }
+        }.thenByDescending { it.isFavorite }
+            .thenBy { it.name }
+    )
+}
+
+internal fun buildResolvedChannelSources(
+    current: StreamEntity,
+    feeds: List<StreamEntity>,
+    categoryMap: Map<String, String>
+): List<ResolvedChannelSource> {
+    return feeds.map { stream ->
+        val rawBouquetName = categoryMap[stream.categoryId].orEmpty()
+        val identity = StreamMetadataParser.classifyBouquetIdentity(rawBouquetName)
+        val bouquetName = if (rawBouquetName.isNotBlank()) {
+            identity.cleanedTitle.ifBlank { rawBouquetName.trim() }
+        } else {
+            ""
+        }
+        val qualityBadge = StreamMetadataParser.extractQualityBadge(stream.name)
+            ?: StreamMetadataParser.extractCompactQualityBadge(stream.name)
+        ResolvedChannelSource(
+            stream = stream,
+            bouquetId = stream.categoryId,
+            bouquetName = bouquetName,
+            archetype = identity.archetype,
+            qualityBadge = qualityBadge,
+            codecBadge = extractChannelCodecBadge(stream.name),
+            isCurrent = stream.streamId == current.streamId,
+            isSameBouquet = stream.categoryId.isNotBlank() && stream.categoryId == current.categoryId
+        )
+    }
+}
+
 data class PlayerUiState(
     val currentStream: StreamEntity? = null,
     val previousStream: StreamEntity? = null,
     val siblingChannels: List<StreamEntity> = emptyList(),
     val alternateQualityFeeds: List<StreamEntity> = emptyList(),
+    val resolvedChannelSources: List<ResolvedChannelSource> = emptyList(),
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val currentPositionMs: Long = 0L,
@@ -215,6 +315,23 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     internal val episodeAdvanceController = EpisodeAdvanceController()
     internal val liveSessionController = LiveSessionController()
     private var isOverlayDrawerOpen: Boolean = false
+    private var cachedLiveCategoryPlaylistId: Long = -1L
+    private var cachedLiveCategoryMap: Map<String, String> = emptyMap()
+
+    private suspend fun getOrLoadLiveCategoryMap(playlistId: Long): Map<String, String> {
+        if (cachedLiveCategoryPlaylistId == playlistId && cachedLiveCategoryMap.isNotEmpty()) {
+            return cachedLiveCategoryMap
+        }
+        val loaded = runCatching {
+            database.categoryDao().getCategoriesOnce(playlistId, "LIVE")
+                .associate { it.categoryId to it.categoryName }
+        }.getOrDefault(emptyMap())
+        if (loaded.isNotEmpty()) {
+            cachedLiveCategoryPlaylistId = playlistId
+            cachedLiveCategoryMap = loaded
+        }
+        return loaded
+    }
 
     fun setOverlayDrawerOpen(isOpen: Boolean) {
         isOverlayDrawerOpen = isOpen
@@ -503,6 +620,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value = _uiState.value.copy(
                 currentStream = fallbackFeed,
                 previousStream = current,
+                resolvedChannelSources = state.resolvedChannelSources.map { src ->
+                    src.copy(
+                        isCurrent = src.stream.streamId == fallbackFeed.streamId,
+                        isSameBouquet = src.stream.categoryId.isNotBlank() &&
+                            src.stream.categoryId == fallbackFeed.categoryId
+                    )
+                },
                 reconnectStage = 3,
                 isBuffering = true,
                 error = null,
@@ -893,6 +1017,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             isLive = isLiveStream,
             bufferProfile = effectiveBufferProfile,
             alternateQualityFeeds = if (isLiveStream) listOf(effectiveStream) else emptyList(),
+            resolvedChannelSources = if (isLiveStream) {
+                buildResolvedChannelSources(
+                    current = effectiveStream,
+                    feeds = listOf(effectiveStream),
+                    categoryMap = if (cachedLiveCategoryPlaylistId == playlist.id) cachedLiveCategoryMap else emptyMap()
+                )
+            } else {
+                emptyList()
+            },
             currentPositionMs = initialPosMs,
             durationMs = resolvedDurationMs,
             playbackSpeed = if (isLiveStream) 1.0f else _uiState.value.playbackSpeed,
@@ -988,18 +1121,43 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     emptyList()
                 }
                 if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
-                val searchKeyword = extractPrimaryChannelSearchKeyword(stream.name)
-                val crossCategoryMatches = if (searchKeyword.length >= 2) {
+                // Tier 1: Exact EPG channel ID match across ALL bouquets
+                val trimmedEpgId = effectiveStream.epgChannelId.trim()
+                val epgMatches = if (trimmedEpgId.isNotBlank()) {
                     runCatching {
-                        database.streamDao().searchLiveStreamsByKeyword(playlist.id, searchKeyword)
+                        database.streamDao().getLiveStreamsByEpgChannelId(playlist.id, trimmedEpgId)
                     }.getOrDefault(emptyList())
                 } else {
                     emptyList()
                 }
                 if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                // Tier 2: Two-token SQL match (eliminates LIMIT 200 single-keyword truncation)
+                val (token1, token2) = StreamMetadataParser.extractMultiSourceSearchTokens(effectiveStream.name)
+                val tokenMatches = when {
+                    token1.length >= 2 && !token2.isNullOrBlank() -> runCatching {
+                        database.streamDao().searchLiveStreamsByTwoTokens(
+                            playlistId = playlist.id,
+                            token1 = token1,
+                            token2 = token2,
+                            limit = 300
+                        )
+                    }.getOrDefault(emptyList())
+                    token1.length >= 2 -> runCatching {
+                        database.streamDao().searchLiveStreamsByKeyword(playlist.id, token1)
+                    }.getOrDefault(emptyList())
+                    else -> emptyList()
+                }
+                if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
+                // Tier 3: Shared identity normalization + cached bouquet name resolution
+                val liveCategoryMap = getOrLoadLiveCategoryMap(playlist.id)
                 val feeds = resolveAlternateQualityFeeds(
                     current = effectiveStream,
-                    candidates = (combinedSiblings + crossCategoryMatches)
+                    candidates = (combinedSiblings + epgMatches + tokenMatches)
+                )
+                val resolvedSources = buildResolvedChannelSources(
+                    current = effectiveStream,
+                    feeds = feeds,
+                    categoryMap = liveCategoryMap
                 )
                 if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
                 liveSessionController.setChannelRing(combinedSiblings, effectiveStream)
@@ -1007,6 +1165,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _uiState.value = _uiState.value.copy(
                     siblingChannels = combinedSiblings,
                     alternateQualityFeeds = feeds,
+                    resolvedChannelSources = resolvedSources,
                     catchupPrograms = catchupList
                 )
             } else {
@@ -1047,58 +1206,14 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun normalizeChannelIdentityForFeedGrouping(rawName: String): String {
-        val cleaned = com.example.util.StreamMetadataParser.cleanDisplayTitle(rawName)
-            .lowercase(java.util.Locale.ROOT)
-        // Strip quality / codec / server / region suffixes while keeping channel brand & channel number (and max/premium distinction)
-        val withoutQuality = cleaned.replace(
-            Regex("""\b(4k|uhd|2160p?|fhd|1080[pi]?|hd|720p?|sd|hevc|h\.?265|h\.?264|aac|mp4a|latm|raw|vip|multi|50fps|60fps|server\s*\d+|backup|bk|feed\s*\d+)\b"""),
-            " "
-        )
-        // Normalize leading zeros on channel numbers ("01" -> "1", "02" -> "2")
-        val normalizedDigits = withoutQuality.replace(Regex("""\b0+(\d+)\b"""), "$1")
-        return normalizedDigits
-            .replace(Regex("""[^a-z0-9]+"""), " ")
-            .trim()
-    }
-
-    private fun extractPrimaryChannelSearchKeyword(rawName: String): String {
-        val norm = normalizeChannelIdentityForFeedGrouping(rawName)
-        val tokens = norm.split(" ").filter { it.isNotBlank() }
-        return when {
-            tokens.isEmpty() -> ""
-            tokens.first() == "bein" -> "bein"
-            tokens.size >= 2 -> "${tokens[0]} ${tokens[1]}"
-            else -> tokens.first()
-        }
+        return StreamMetadataParser.normalizeChannelIdentityForFeedGrouping(rawName)
     }
 
     internal fun resolveAlternateQualityFeeds(
         current: StreamEntity,
         candidates: List<StreamEntity>
     ): List<StreamEntity> {
-        val targetIdentity = normalizeChannelIdentityForFeedGrouping(current.name)
-        if (targetIdentity.isBlank()) return listOf(current)
-
-        val matched = (listOf(current) + candidates)
-            .distinctBy { it.streamId }
-            .filter { candidate ->
-                candidate.streamId == current.streamId ||
-                    normalizeChannelIdentityForFeedGrouping(candidate.name) == targetIdentity
-            }
-
-        return matched.sortedWith(
-            compareByDescending<StreamEntity> { stream ->
-                val badge = com.example.util.StreamMetadataParser.extractQualityBadge(stream.name).orEmpty().uppercase(java.util.Locale.ROOT)
-                when {
-                    badge.contains("4K") || badge.contains("UHD") -> 4
-                    badge.contains("FHD") || badge.contains("1080") -> 3
-                    badge.contains("HD") || badge.contains("720") -> 2
-                    badge.contains("SD") -> 1
-                    else -> 0
-                }
-            }.thenByDescending { it.isFavorite }
-                .thenBy { it.name }
-        )
+        return resolveAlternateQualityFeedsPure(current = current, candidates = candidates)
     }
 
     /**
@@ -1138,6 +1253,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.value = _uiState.value.copy(
             currentStream = null,
             alternateQualityFeeds = emptyList(),
+            resolvedChannelSources = emptyList(),
             isPlaying = false,
             isBuffering = false,
             error = null,
@@ -1187,7 +1303,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     internal fun setAlternateQualityFeedsForTesting(feeds: List<StreamEntity>) {
-        _uiState.value = _uiState.value.copy(alternateQualityFeeds = feeds)
+        val current = _uiState.value.currentStream ?: feeds.firstOrNull()
+        val resolved = if (current != null && feeds.isNotEmpty()) {
+            buildResolvedChannelSources(
+                current = current,
+                feeds = feeds,
+                categoryMap = cachedLiveCategoryMap
+            )
+        } else {
+            emptyList()
+        }
+        _uiState.value = _uiState.value.copy(
+            alternateQualityFeeds = feeds,
+            resolvedChannelSources = resolved
+        )
     }
 
     suspend fun resolveNextEpisodeForCurrentStream(current: StreamEntity? = _uiState.value.currentStream): StreamEntity? {

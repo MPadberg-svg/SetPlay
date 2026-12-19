@@ -1,6 +1,7 @@
 package com.example.ui.livetv
 
 import android.app.Application
+import android.content.Context
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.local.StreamVaultDatabase
@@ -12,6 +13,8 @@ import com.example.data.sync.CatalogTaskOrchestrator
 import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
 import com.example.data.sync.TaskPriority
+import com.example.util.StreamMetadataParser
+import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.FlowPreview
@@ -48,9 +51,71 @@ fun resolveDirectChannelNumberJump(digits: String, channelList: List<StreamEntit
     return if (zeroBased in channelList.indices) zeroBased else null
 }
 
+data class BouquetClusterGroup(
+    val groupKey: String,
+    val displayName: String,
+    val bouquets: List<CategoryWithCount>,
+    val totalChannelCount: Int
+)
+
+private val BOUQUET_CLUSTER_PRIORITY_ORDER = listOf(
+    "mena",
+    "africa",
+    "sports",
+    "24_7",
+    "france",
+    "uk",
+    "north_america",
+    "spanish",
+    "europe_intl",
+    "general"
+)
+
+/**
+ * Groups large Live TV bouquet directories (`categories.size > clusterThreshold`) into deterministic
+ * regional and thematic clusters. Returns empty list for small playlists (`<= clusterThreshold`)
+ * so they render directly as a flat list without extra nesting.
+ */
+fun groupBouquetsForDirectory(
+    categories: List<CategoryWithCount>,
+    clusterThreshold: Int = 15
+): List<BouquetClusterGroup> {
+    if (categories.size <= clusterThreshold) return emptyList()
+
+    val classified = categories.map { category ->
+        category to StreamMetadataParser.classifyBouquetIdentity(category.categoryName)
+    }
+    val groupedByKey = classified.groupBy { (_, identity) -> identity.groupKey }
+
+    val orderedKeys = buildList {
+        BOUQUET_CLUSTER_PRIORITY_ORDER.forEach { key ->
+            if (groupedByKey.containsKey(key)) add(key)
+        }
+        groupedByKey.keys.forEach { key ->
+            if (key !in BOUQUET_CLUSTER_PRIORITY_ORDER) add(key)
+        }
+    }
+
+    return orderedKeys.mapNotNull { key ->
+        val entries = groupedByKey[key].orEmpty()
+        if (entries.isEmpty()) return@mapNotNull null
+        val sortedBouquets = entries
+            .sortedBy { (_, identity) -> identity.cleanedTitle.lowercase(Locale.ROOT) }
+            .map { (cat, _) -> cat }
+        BouquetClusterGroup(
+            groupKey = key,
+            displayName = entries.first().second.groupDisplayName,
+            bouquets = sortedBouquets,
+            totalChannelCount = sortedBouquets.sumOf { it.streamCount }
+        )
+    }
+}
+
 @OptIn(ExperimentalCoroutinesApi::class, FlowPreview::class)
 class LiveTvViewModel(application: Application) : AndroidViewModel(application) {
     val repository = IptvRepository.getInstance(application)
+    private val directoryPrefs = application.getSharedPreferences(DIRECTORY_PREFS_NAME, Context.MODE_PRIVATE)
+    private var activePlaylistIdForPrefs: Long = -1L
 
     // Stage 1: Category Search Query (searches Live TV categories by name)
     private val _categorySearchQuery = MutableStateFlow("")
@@ -59,6 +124,10 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     // Stage 2: Currently selected category (null = Stage 1 Category Directory; non-null = Stage 2 Category Channels)
     private val _selectedCategory = MutableStateFlow<CategoryWithCount?>(null)
     val selectedCategory: StateFlow<CategoryWithCount?> = _selectedCategory.asStateFlow()
+
+    // Stage 2 Phone Channel View Mode (false = Open-Canvas Broadcast Rail, true = Frameless Logo Wall)
+    private val _isLogoWallMode = MutableStateFlow(false)
+    val isLogoWallMode: StateFlow<Boolean> = _isLogoWallMode.asStateFlow()
 
     // TV 3-Pane quick bucket & focused channel tracking (ADR-008)
     private val _activeQuickBucket = MutableStateFlow(LiveTvQuickBucket.CATEGORY)
@@ -162,8 +231,79 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
         emptyList()
     )
 
+    // Stage 1 Phone 3-Tier Directory Personalization & Cluster State (Zero Room Migration)
+    private val _pinnedBouquetIds = MutableStateFlow<Set<String>>(emptySet())
+    val pinnedBouquetIds: StateFlow<Set<String>> = _pinnedBouquetIds.asStateFlow()
+
+    private val _recentBouquetIds = MutableStateFlow<List<String>>(emptyList())
+    val recentBouquetIds: StateFlow<List<String>> = _recentBouquetIds.asStateFlow()
+
+    private val _isFlatDirectoryMode = MutableStateFlow(false)
+    val isFlatDirectoryMode: StateFlow<Boolean> = _isFlatDirectoryMode.asStateFlow()
+
+    private val _userExpandedGroupKeys = MutableStateFlow<Set<String>?>(null)
+    val expandedGroupKeys: StateFlow<Set<String>> = combine(
+        categories,
+        _userExpandedGroupKeys
+    ) { currentCategories, userSelection ->
+        if (userSelection != null) {
+            userSelection
+        } else {
+            val firstGroupKey = groupBouquetsForDirectory(currentCategories).firstOrNull()?.groupKey
+            if (firstGroupKey != null) setOf(firstGroupKey) else emptySet()
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000L),
+        emptySet()
+    )
+
+    val recentLiveChannels: StateFlow<List<StreamEntity>> = repository.activePlaylist
+        .flatMapLatest { playlist ->
+            if (playlist == null) {
+                flowOf(emptyList())
+            } else {
+                repository.getRecentlyWatched(playlist.id).map { list ->
+                    list.filter { stream ->
+                        stream.streamType.equals("live", ignoreCase = true) &&
+                            stream.watchHistoryTimestamp > 0L &&
+                            !StreamMetadataParser.isProviderSeparatorRow(stream.name)
+                    }
+                        .sortedByDescending { it.watchHistoryTimestamp }
+                        .take(10)
+                }
+            }
+        }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000L),
+            emptyList()
+        )
+
+    val favoriteLiveCount: StateFlow<Int> = repository.activePlaylist
+        .flatMapLatest { playlist ->
+            if (playlist == null) {
+                flowOf(0)
+            } else {
+                repository.getFavoriteStreams(playlist.id).map { list ->
+                    list.count { stream ->
+                        stream.streamType.equals("live", ignoreCase = true) && stream.isFavorite
+                    }
+                }
+            }
+        }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000L),
+            0
+        )
+
     fun onCategorySearchQueryChanged(query: String) {
         _categorySearchQuery.value = query
+    }
+
+    fun toggleChannelViewMode() {
+        _isLogoWallMode.value = !_isLogoWallMode.value
     }
 
     fun selectQuickBucket(bucket: LiveTvQuickBucket) {
@@ -177,10 +317,101 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectCategory(category: CategoryWithCount?) {
+        if (category?.categoryId == FAVORITES_CATEGORY_ID) {
+            _activeQuickBucket.value = LiveTvQuickBucket.FAVORITES
+            _selectedCategory.value = category
+            _channelFilterQuery.value = ""
+            _currentLimit.value = pageSize
+            return
+        }
         _activeQuickBucket.value = LiveTvQuickBucket.CATEGORY
         _selectedCategory.value = category
         _channelFilterQuery.value = ""
         _currentLimit.value = pageSize
+
+        if (category != null &&
+            category.categoryId != ALL_CHANNELS_CATEGORY_ID &&
+            category.categoryId != FAVORITES_CATEGORY_ID
+        ) {
+            recordRecentBouquet(category.categoryId)
+        }
+    }
+
+    fun togglePinBouquet(categoryId: String) {
+        val cleanedId = categoryId.trim()
+        if (cleanedId.isEmpty() ||
+            cleanedId == ALL_CHANNELS_CATEGORY_ID ||
+            cleanedId == FAVORITES_CATEGORY_ID
+        ) return
+        val current = _pinnedBouquetIds.value.toMutableSet()
+        if (!current.add(cleanedId)) {
+            current.remove(cleanedId)
+        }
+        _pinnedBouquetIds.value = current
+        val playlistId = activePlaylistIdForPrefs
+        if (playlistId > 0L) {
+            directoryPrefs.edit()
+                .putString("pinned_$playlistId", current.joinToString(","))
+                .apply()
+        }
+    }
+
+    fun toggleGroupExpanded(groupKey: String) {
+        val base = _userExpandedGroupKeys.value ?: expandedGroupKeys.value
+        val updated = base.toMutableSet()
+        if (!updated.add(groupKey)) {
+            updated.remove(groupKey)
+        }
+        _userExpandedGroupKeys.value = updated
+    }
+
+    fun toggleFlatDirectoryMode() {
+        _isFlatDirectoryMode.value = !_isFlatDirectoryMode.value
+    }
+
+    private fun recordRecentBouquet(categoryId: String) {
+        val cleanedId = categoryId.trim()
+        if (cleanedId.isEmpty()) return
+        val updated = buildList {
+            add(cleanedId)
+            _recentBouquetIds.value.forEach { existing ->
+                if (existing != cleanedId && size < MAX_RECENT_BOUQUETS) {
+                    add(existing)
+                }
+            }
+        }
+        _recentBouquetIds.value = updated
+        val playlistId = activePlaylistIdForPrefs
+        if (playlistId > 0L) {
+            directoryPrefs.edit()
+                .putString("recent_$playlistId", updated.joinToString(","))
+                .apply()
+        }
+    }
+
+    private fun loadDirectoryPrefsForPlaylist(playlistId: Long?) {
+        val resolvedId = playlistId ?: -1L
+        if (resolvedId == activePlaylistIdForPrefs) return
+        activePlaylistIdForPrefs = resolvedId
+        if (resolvedId <= 0L) {
+            _pinnedBouquetIds.value = emptySet()
+            _recentBouquetIds.value = emptyList()
+            return
+        }
+        val rawPinned = directoryPrefs.getString("pinned_$resolvedId", "").orEmpty()
+        _pinnedBouquetIds.value = rawPinned
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .toSet()
+
+        val rawRecent = directoryPrefs.getString("recent_$resolvedId", "").orEmpty()
+        _recentBouquetIds.value = rawRecent
+            .split(',')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .take(MAX_RECENT_BOUQUETS)
     }
 
     fun onChannelFilterQueryChanged(query: String) {
@@ -219,6 +450,11 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         viewModelScope.launch {
+            repository.activePlaylist.collect { playlist ->
+                loadDirectoryPrefsForPlaylist(playlist?.id)
+            }
+        }
+        viewModelScope.launch {
             liveSyncTelemetry.collect { telemetry ->
                 if (telemetry.status == SyncStatus.PENDING && telemetry.playlistId > 0L) {
                     if (livePendingWakePlaylistId != telemetry.playlistId) {
@@ -247,7 +483,11 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
         val resolvedCatId = if (isResumingInterrupted || isResumingFailed) {
             null
         } else {
-            categoryId?.trim()?.takeIf { it.isNotEmpty() && it != ALL_CHANNELS_CATEGORY_ID }
+            categoryId?.trim()?.takeIf {
+                it.isNotEmpty() &&
+                    it != ALL_CHANNELS_CATEGORY_ID &&
+                    it != FAVORITES_CATEGORY_ID
+            }
         }
         viewModelScope.launch {
             val target = playlist ?: repository.getActivePlaylistOnce() ?: return@launch
@@ -325,5 +565,8 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
     companion object {
         const val PAGE_SIZE = 180
         const val ALL_CHANNELS_CATEGORY_ID = "__ALL_LIVE_CHANNELS__"
+        const val FAVORITES_CATEGORY_ID = "__FAVORITES__"
+        private const val DIRECTORY_PREFS_NAME = "setplay_livetv_directory_prefs"
+        private const val MAX_RECENT_BOUQUETS = 6
     }
 }

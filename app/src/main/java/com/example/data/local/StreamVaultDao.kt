@@ -406,6 +406,33 @@ interface StreamDao {
     """)
     suspend fun searchLiveStreamsByKeyword(playlistId: Long, keyword: String): List<StreamEntity>
 
+    @Query("""
+        SELECT * FROM streams
+        WHERE (:playlistId <= 0 OR playlistId = :playlistId)
+          AND streamType = 'live'
+          AND epgChannelId != ''
+          AND LOWER(epgChannelId) = LOWER(:epgChannelId)
+        ORDER BY isFavorite DESC, name ASC
+        LIMIT 100
+    """)
+    suspend fun getLiveStreamsByEpgChannelId(playlistId: Long, epgChannelId: String): List<StreamEntity>
+
+    @Query("""
+        SELECT * FROM streams
+        WHERE (:playlistId <= 0 OR playlistId = :playlistId)
+          AND streamType = 'live'
+          AND name LIKE '%' || :token1 || '%'
+          AND name LIKE '%' || :token2 || '%'
+        ORDER BY isFavorite DESC, name ASC
+        LIMIT :limit
+    """)
+    suspend fun searchLiveStreamsByTwoTokens(
+        playlistId: Long,
+        token1: String,
+        token2: String,
+        limit: Int = 300
+    ): List<StreamEntity>
+
     @Query("UPDATE streams SET watchHistoryTimestamp = 0, lastPositionMs = 0 WHERE watchHistoryTimestamp > 0 AND watchHistoryTimestamp < :sixtyDaysAgoMs")
     suspend fun clearExpiredWatchHistory(sixtyDaysAgoMs: Long): Int
 

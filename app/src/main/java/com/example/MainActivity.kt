@@ -1060,7 +1060,8 @@ fun MainAppContent(
                             isParentalUnlocked = isParentalUnlocked,
                             onRequestUnlockCategory = { category, onUnlocked ->
                                 requestUnlockCategory(category.categoryId, onUnlocked)
-                            }
+                            },
+                            currentlyPlayingStreamId = playerUiState.currentStream?.id
                         )
                         AppScreen.MOVIES -> VodScreen(
                             sectionTab = VodTab.MOVIES,
