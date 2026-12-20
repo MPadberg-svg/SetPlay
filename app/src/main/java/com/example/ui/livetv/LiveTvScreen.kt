@@ -3,8 +3,10 @@ package com.example.ui.livetv
 import android.view.KeyEvent
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
@@ -88,6 +90,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -103,13 +106,19 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -128,6 +137,7 @@ import com.example.data.sync.SyncStatus
 import com.example.data.sync.SyncTelemetry
 import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.components.SetPlaySearchBar
+import com.example.ui.components.TvModalHost
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.vod.formatSyncStatsSubtitle
 import com.example.ui.theme.AmberGold
@@ -148,6 +158,7 @@ import com.example.ui.theme.TvPlumMagenta
 import com.example.ui.theme.TvTwilightIndigo
 import com.example.ui.theme.calculateLiveTvGridColumns
 import com.example.ui.theme.luxuryFocusableCard
+import com.example.ui.theme.resolveClampedTvPaneWidthDp
 import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusablePill
 import com.example.util.BouquetArchetype
@@ -286,14 +297,11 @@ fun LiveTvScreen(
         return
     }
 
-    // Stage 1 & Stage 2 Phone State (PH-18 Phases 2 & 3)
+    // Stage 1 & Stage 2 Phone State (PH-18 / PH-19)
     val pinnedBouquetIds by viewModel.pinnedBouquetIds.collectAsStateWithLifecycle()
     val recentBouquetIds by viewModel.recentBouquetIds.collectAsStateWithLifecycle()
-    val isFlatDirectoryMode by viewModel.isFlatDirectoryMode.collectAsStateWithLifecycle()
     val isLogoWallMode by viewModel.isLogoWallMode.collectAsStateWithLifecycle()
-    val expandedGroupKeys by viewModel.expandedGroupKeys.collectAsStateWithLifecycle()
     val recentLiveChannels by viewModel.recentLiveChannels.collectAsStateWithLifecycle()
-    val favoriteLiveCount by viewModel.favoriteLiveCount.collectAsStateWithLifecycle()
 
     val openBouquetWithParentalGate: (CategoryWithCount) -> Unit = { category ->
         if (category.isLocked && !isParentalUnlocked) {
@@ -326,139 +334,181 @@ fun LiveTvScreen(
     ) {
         if (selectedCategory == null) {
             // =========================================================================
-            // STAGE 1: 3-TIER SCALABLE BOUQUET DIRECTORY & HONEST BOUQUET-ONLY SEARCH
+            // STAGE 1: SCROLL-REACTIVE HEADER & FLAT BOUQUET DIRECTORY (PH-19)
             // =========================================================================
+            val directoryGridState = rememberLazyGridState()
+            val reducedMotion = LocalReducedMotion.current
+            var isHeaderVisible by remember { mutableStateOf(true) }
+            val isAtTop by remember(directoryGridState) {
+                derivedStateOf {
+                    directoryGridState.firstVisibleItemIndex == 0 &&
+                        directoryGridState.firstVisibleItemScrollOffset == 0
+                }
+            }
+            LaunchedEffect(isAtTop, categorySearchQuery) {
+                if (isAtTop || categorySearchQuery.isNotBlank()) {
+                    isHeaderVisible = true
+                }
+            }
+            val showStage1Header = isHeaderVisible || categorySearchQuery.isNotBlank() || isAtTop
+            val headerNestedScrollConnection = remember(directoryGridState) {
+                object : NestedScrollConnection {
+                    override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                        val deltaY = available.y
+                        val pastTop = directoryGridState.firstVisibleItemIndex > 0 ||
+                            directoryGridState.firstVisibleItemScrollOffset > 0
+                        if (deltaY < -6f && pastTop) {
+                            isHeaderVisible = false
+                        } else if (deltaY > 4f) {
+                            isHeaderVisible = true
+                        }
+                        return Offset.Zero
+                    }
+                }
+            }
+
             Column(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                    .fillMaxSize()
+                    .nestedScroll(headerNestedScrollConnection)
             ) {
-                // Compact Top Live Status Telemetry Bar
-                Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = TvTwilightIndigo.copy(alpha = 0.88f),
-                    border = BorderStroke(
-                        width = 0.8.dp,
-                        color = TvBroadcastScarlet.copy(alpha = 0.35f)
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(36.dp)
+                AnimatedVisibility(
+                    visible = showStage1Header,
+                    enter = if (reducedMotion) fadeIn(tween(1)) else expandVertically() + fadeIn(),
+                    exit = if (reducedMotion) fadeOut(tween(1)) else shrinkVertically() + fadeOut()
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .background(
-                                Brush.horizontalGradient(
-                                    colors = listOf(
-                                        TvDeepMaroon.copy(alpha = 0.78f),
-                                        TvTwilightIndigo,
-                                        TvMidnightSlate
-                                    )
-                                )
-                            )
-                            .padding(horizontal = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(7.dp),
-                            modifier = Modifier.weight(1f)
+                        // Compact Top Live Status Telemetry Bar
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = TvTwilightIndigo.copy(alpha = 0.88f),
+                            border = BorderStroke(
+                                width = 0.8.dp,
+                                color = TvBroadcastScarlet.copy(alpha = 0.35f)
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
                         ) {
-                            LiveSignalPulseDot(
-                                color = TvBroadcastScarlet,
-                                size = 7.dp
-                            )
-                            Text(
-                                text = "LIVE TV",
-                                color = TvCrimsonRose,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                letterSpacing = 0.4.sp
-                            )
-                            Text(
-                                text = "•",
-                                color = Champagne.copy(alpha = 0.45f),
-                                fontSize = 10.sp
-                            )
-                            Text(
-                                text = "%,d Channels • %,d Bouquets".format(
-                                    activePlaylist.channelCount,
-                                    categories.size
-                                ),
-                                color = Color.White,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Surface(
-                                color = TvBroadcastScarlet.copy(alpha = 0.18f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(0.7.dp, TvCrimsonRose.copy(alpha = 0.55f)),
+                            Row(
                                 modifier = Modifier
-                                    .height(24.dp)
-                                    .tvFocusablePill(
-                                        accentColor = TvCrimsonRose,
-                                        onClick = { viewModel.refreshLiveTv(activePlaylist) }
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.horizontalGradient(
+                                            colors = listOf(
+                                                TvDeepMaroon.copy(alpha = 0.78f),
+                                                TvTwilightIndigo,
+                                                TvMidnightSlate
+                                            )
+                                        )
                                     )
-                                    .testTag("section_refresh_button")
+                                    .padding(horizontal = 10.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                    modifier = Modifier.padding(horizontal = 8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
-                                    if (isRefreshing) {
-                                        CircularProgressIndicator(
-                                            color = TvCrimsonRose,
-                                            strokeWidth = 1.5.dp,
-                                            modifier = Modifier.size(11.dp)
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.Refresh,
-                                            contentDescription = "Refresh Live TV",
-                                            tint = TvCrimsonRose,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
-                                    Text(
-                                        text = if (isRefreshing) "Syncing…" else "Refresh",
-                                        color = Color.White,
-                                        fontSize = 9.sp,
-                                        fontWeight = FontWeight.ExtraBold
+                                    LiveSignalPulseDot(
+                                        color = TvBroadcastScarlet,
+                                        size = 7.dp
                                     )
+                                    Text(
+                                        text = "LIVE TV",
+                                        color = TvCrimsonRose,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        letterSpacing = 0.4.sp
+                                    )
+                                    Text(
+                                        text = "•",
+                                        color = Champagne.copy(alpha = 0.45f),
+                                        fontSize = 10.sp
+                                    )
+                                    Text(
+                                        text = "%,d Channels • %,d Bouquets".format(
+                                            activePlaylist.channelCount,
+                                            categories.size
+                                        ),
+                                        color = Color.White,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Surface(
+                                        color = TvBroadcastScarlet.copy(alpha = 0.18f),
+                                        shape = RoundedCornerShape(50),
+                                        border = BorderStroke(0.7.dp, TvCrimsonRose.copy(alpha = 0.55f)),
+                                        modifier = Modifier
+                                            .height(24.dp)
+                                            .tvFocusablePill(
+                                                accentColor = TvCrimsonRose,
+                                                onClick = { viewModel.refreshLiveTv(activePlaylist) }
+                                            )
+                                            .testTag("section_refresh_button")
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                            modifier = Modifier.padding(horizontal = 8.dp)
+                                        ) {
+                                            if (isRefreshing) {
+                                                CircularProgressIndicator(
+                                                    color = TvCrimsonRose,
+                                                    strokeWidth = 1.5.dp,
+                                                    modifier = Modifier.size(11.dp)
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.Refresh,
+                                                    contentDescription = "Refresh Live TV",
+                                                    tint = TvCrimsonRose,
+                                                    modifier = Modifier.size(12.dp)
+                                                )
+                                            }
+                                            Text(
+                                                text = if (isRefreshing) "Syncing…" else "Refresh",
+                                                color = Color.White,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
+
+                        LiveTvSyncStatusBanner(
+                            telemetry = liveSyncTelemetry,
+                            onRefresh = { viewModel.refreshLiveTv(activePlaylist, force = true) },
+                            onDismissPendingUpdate = { viewModel.dismissPendingUpdate(activePlaylist) }
+                        )
+
+                        Spacer(modifier = Modifier.height(6.dp))
+
+                        // Honest Bouquet-Only Search Bar (Search -> Bouquet Results -> Select a Bouquet -> Open Stage 2)
+                        SetPlaySearchBar(
+                            query = categorySearchQuery,
+                            onQueryChange = { viewModel.onCategorySearchQueryChanged(it) },
+                            placeholder = "Search bouquets & lists...",
+                            accentColor = TvCrimsonRose,
+                            modifier = Modifier.testTag("category_search_input")
+                        )
                     }
                 }
-
-                LiveTvSyncStatusBanner(
-                    telemetry = liveSyncTelemetry,
-                    onRefresh = { viewModel.refreshLiveTv(activePlaylist, force = true) },
-                    onDismissPendingUpdate = { viewModel.dismissPendingUpdate(activePlaylist) }
-                )
-
-                Spacer(modifier = Modifier.height(6.dp))
-
-                // Honest Bouquet-Only Search Bar (Search -> Bouquet Results -> Select a Bouquet -> Open Stage 2)
-                SetPlaySearchBar(
-                    query = categorySearchQuery,
-                    onQueryChange = { viewModel.onCategorySearchQueryChanged(it) },
-                    placeholder = "Search bouquets & lists...",
-                    accentColor = TvCrimsonRose,
-                    modifier = Modifier.testTag("category_search_input")
-                )
-            }
 
             if (categories.isEmpty() && activePlaylist.channelCount == 0) {
                 Box(
@@ -533,16 +583,15 @@ fun LiveTvScreen(
                         .take(4)
                         .toList()
                 }
-                val clusterGroups = remember(categories) {
-                    groupBouquetsForDirectory(categories)
-                }
-                val isClusteredMode = categorySearchQuery.isBlank() &&
-                    clusterGroups.isNotEmpty() &&
-                    !isFlatDirectoryMode
 
-                BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                ) {
                     val columnCount = calculateLiveTvGridColumns(maxWidth.value.toInt())
                     LazyVerticalGrid(
+                        state = directoryGridState,
                         columns = GridCells.Fixed(columnCount),
                         modifier = Modifier
                             .fillMaxSize()
@@ -568,45 +617,7 @@ fun LiveTvScreen(
                                 )
                             }
                         } else {
-                            // TIER 1 — Personal Quick Access Row: All Channels + Favorites + Grouped/Flat toggle
-                            if (activePlaylist.channelCount > 0 || favoriteLiveCount > 0) {
-                                item(
-                                    key = "__quick_access_action_row__",
-                                    span = { GridItemSpan(columnCount) }
-                                ) {
-                                    LiveDirectoryQuickAccessRow(
-                                        totalChannelCount = activePlaylist.channelCount,
-                                        favoriteLiveCount = favoriteLiveCount,
-                                        showClusterModeToggle = categories.size > 15,
-                                        isFlatDirectoryMode = isFlatDirectoryMode,
-                                        onOpenAllChannels = {
-                                            viewModel.selectCategory(
-                                                CategoryWithCount(
-                                                    categoryId = LiveTvViewModel.ALL_CHANNELS_CATEGORY_ID,
-                                                    categoryName = "All Live TV Channels",
-                                                    type = "LIVE",
-                                                    isLocked = false,
-                                                    streamCount = activePlaylist.channelCount
-                                                )
-                                            )
-                                        },
-                                        onOpenFavorites = {
-                                            viewModel.selectCategory(
-                                                CategoryWithCount(
-                                                    categoryId = LiveTvViewModel.FAVORITES_CATEGORY_ID,
-                                                    categoryName = "Favorite Channels",
-                                                    type = "LIVE",
-                                                    isLocked = false,
-                                                    streamCount = favoriteLiveCount
-                                                )
-                                            )
-                                        },
-                                        onToggleDirectoryMode = { viewModel.toggleFlatDirectoryMode() }
-                                    )
-                                }
-                            }
-
-                            // TIER 1 — Recently Watched Live Strip (1-tap resume, frameless open-canvas logos)
+                            // RECENTLY WATCHED Live Strip (1-tap resume, frameless open-canvas logos)
                             if (recentLiveChannels.isNotEmpty()) {
                                 item(
                                     key = "__recent_live_channels_strip__",
@@ -619,7 +630,7 @@ fun LiveTvScreen(
                                 }
                             }
 
-                            // TIER 1 — Pinned Bouquets Section
+                            // PINNED BOUQUETS Section
                             if (pinnedBouquets.isNotEmpty()) {
                                 item(
                                     key = "__pinned_bouquets_header__",
@@ -643,7 +654,7 @@ fun LiveTvScreen(
                                 }
                             }
 
-                            // TIER 1 — Recent Bouquets Section (up to 4 non-pinned bouquets)
+                            // RECENT BOUQUETS Section (up to 4 non-pinned bouquets)
                             if (recentNonPinnedBouquets.isNotEmpty()) {
                                 item(
                                     key = "__recent_bouquets_header__",
@@ -667,49 +678,35 @@ fun LiveTvScreen(
                                 }
                             }
 
-                            // TIER 2 — Collapsible Regional & Thematic Clusters vs. Flat Directory
-                            if (isClusteredMode) {
-                                clusterGroups.forEach { group ->
-                                    val isExpanded = group.groupKey in expandedGroupKeys
-                                    item(
-                                        key = "cluster_header_${group.groupKey}",
-                                        span = { GridItemSpan(columnCount) }
-                                    ) {
-                                        BouquetClusterHeaderRow(
-                                            group = group,
-                                            isExpanded = isExpanded,
-                                            onToggle = { viewModel.toggleGroupExpanded(group.groupKey) }
-                                        )
-                                    }
-                                    if (isExpanded) {
-                                        items(
-                                            items = group.bouquets,
-                                            key = { "cluster_${group.groupKey}_${it.categoryId}" }
-                                        ) { category ->
-                                            LiveCategoryDirectoryCard(
-                                                category = category,
-                                                isAllChannelsCard = false,
-                                                isPinned = category.categoryId in pinnedBouquetIds,
-                                                onTogglePin = { viewModel.togglePinBouquet(category.categoryId) },
-                                                onClick = { openBouquetWithParentalGate(category) }
-                                            )
-                                        }
-                                    }
-                                }
-                            } else {
-                                items(categories, key = { "flat_${it.categoryId}" }) { category ->
-                                    LiveCategoryDirectoryCard(
-                                        category = category,
-                                        isAllChannelsCard = false,
-                                        isPinned = category.categoryId in pinnedBouquetIds,
-                                        onTogglePin = { viewModel.togglePinBouquet(category.categoryId) },
-                                        onClick = { openBouquetWithParentalGate(category) }
+                            // FLAT BOUQUET DIRECTORY (PH-19: zero collapsible cluster folders)
+                            if (recentLiveChannels.isNotEmpty() ||
+                                pinnedBouquets.isNotEmpty() ||
+                                recentNonPinnedBouquets.isNotEmpty()
+                            ) {
+                                item(
+                                    key = "__all_bouquets_header__",
+                                    span = { GridItemSpan(columnCount) }
+                                ) {
+                                    LiveDirectorySectionLabel(
+                                        title = "ALL BOUQUETS",
+                                        icon = Icons.Default.LiveTv,
+                                        accentColor = TvCrimsonRose
                                     )
                                 }
+                            }
+                            items(categories, key = { "flat_${it.categoryId}" }) { category ->
+                                LiveCategoryDirectoryCard(
+                                    category = category,
+                                    isAllChannelsCard = false,
+                                    isPinned = category.categoryId in pinnedBouquetIds,
+                                    onTogglePin = { viewModel.togglePinBouquet(category.categoryId) },
+                                    onClick = { openBouquetWithParentalGate(category) }
+                                )
                             }
                         }
                     }
                 }
+            }
             }
         } else {
             // =========================================================================
@@ -2143,6 +2140,12 @@ fun TvLiveThreePaneLayout(
     var numericJumpDigits by remember { mutableStateOf("") }
     var contextDrawerChannelId by remember { mutableStateOf<Long?>(null) }
     var contextDrawerFallbackChannel by remember { mutableStateOf<StreamEntity?>(null) }
+    var showBouquetSearchModal by remember { mutableStateOf(false) }
+    var bouquetSearchQuery by remember { mutableStateOf("") }
+    var pendingFocusPane2AfterBouquetSelect by remember { mutableStateOf(false) }
+    val searchButtonFocusRequester = remember { FocusRequester() }
+    val pane2ListFocusRequester = remember { FocusRequester() }
+    var debouncedPreviewChannelId by remember { mutableStateOf(focusedChannelId) }
 
     // PH-18 Phase 4: Suppress provider separator rows so numeric remote jump and D-pad focus only land on real playable channels
     val playableChannels = remember(channels) {
@@ -2207,6 +2210,36 @@ fun TvLiveThreePaneLayout(
         }
     }
 
+    // PH-20 Phase 4: Debounce Pane 3 preview channel updates by 120ms to eliminate stutter during rapid D-pad hold-scrolling
+    LaunchedEffect(focusedChannelId) {
+        if (focusedChannelId == null) {
+            debouncedPreviewChannelId = null
+        } else if (debouncedPreviewChannelId == null) {
+            debouncedPreviewChannelId = focusedChannelId
+        } else {
+            delay(120L)
+            debouncedPreviewChannelId = focusedChannelId
+        }
+    }
+
+    // Move D-pad focus straight into Pane 2 after selecting a bouquet from Bouquet-Only Search
+    LaunchedEffect(pendingFocusPane2AfterBouquetSelect, showBouquetSearchModal, selectedCategory?.categoryId, playableChannels) {
+        if (pendingFocusPane2AfterBouquetSelect && !showBouquetSearchModal && playableChannels.isNotEmpty()) {
+            val firstChannel = playableChannels.first()
+            viewModel.updateFocusedChannel(firstChannel.streamId)
+            channelListState.scrollToItem(0)
+            delay(48L)
+            val focusedRow = runCatching {
+                channelRowFocusRequesters[firstChannel.streamId]?.requestFocus()
+                true
+            }.getOrDefault(false)
+            if (!focusedRow) {
+                runCatching { pane2ListFocusRequester.requestFocus() }
+            }
+            pendingFocusPane2AfterBouquetSelect = false
+        }
+    }
+
     val shouldLoadMore by remember(channels.size, playableChannels.size, currentLimit) {
         derivedStateOf {
             val lastVisible = channelListState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
@@ -2221,6 +2254,9 @@ fun TvLiveThreePaneLayout(
 
     val focusedChannel = remember(playableChannels, focusedChannelId) {
         playableChannels.firstOrNull { it.streamId == focusedChannelId } ?: playableChannels.firstOrNull()
+    }
+    val debouncedPreviewChannel = remember(playableChannels, debouncedPreviewChannelId, focusedChannel) {
+        playableChannels.firstOrNull { it.streamId == debouncedPreviewChannelId } ?: focusedChannel
     }
 
     val activeDrawerChannel = remember(contextDrawerChannelId, playableChannels, contextDrawerFallbackChannel) {
@@ -2273,12 +2309,16 @@ fun TvLiveThreePaneLayout(
                 )
             )
             .onPreviewKeyEvent { keyEvent ->
-                if (activeDrawerChannel != null || keyEvent.type != KeyEventType.KeyDown) {
+                if (activeDrawerChannel != null || showBouquetSearchModal || keyEvent.type != KeyEventType.KeyDown) {
                     false
                 } else {
                     val nativeCode = keyEvent.nativeKeyEvent.keyCode
                     val digitChar = extractTvRemoteDigitChar(nativeCode)
                     when {
+                        keyEvent.key == Key.Search || nativeCode == KeyEvent.KEYCODE_SEARCH -> {
+                            showBouquetSearchModal = true
+                            true
+                        }
                         digitChar != null -> {
                             val nextDigits = (numericJumpDigits + digitChar).take(4)
                             numericJumpDigits = nextDigits
@@ -2312,48 +2352,96 @@ fun TvLiveThreePaneLayout(
             }
             .testTag("tv_live_three_pane")
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .testTag("live_tv_screen")
-        ) {
-            // =========================================================================
-            // PANE 1 (LEFT, 240.dp): PINNED BUCKETS + IPTV CATEGORIES
-            // =========================================================================
-            Column(
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val availableWidthDpInt = maxWidth.value.toInt()
+            val pane1Width = resolveClampedTvPaneWidthDp(availableWidthDpInt, 0.25f, 196, 224).dp
+            val pane3Width = resolveClampedTvPaneWidthDp(availableWidthDpInt, 0.26f, 200, 232).dp
+
+            Row(
                 modifier = Modifier
-                    .width(240.dp)
-                    .fillMaxHeight()
-                    .background(Color(0xE80B1220))
-                    .padding(horizontal = 12.dp, vertical = 14.dp)
-                    .focusGroup()
-                    .testTag("tv_live_pane_categories")
+                    .fillMaxSize()
+                    .testTag("live_tv_screen")
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
-                ) {
-                    LiveSignalPulseDot(color = TvBroadcastScarlet, size = 8.dp)
-                    Text(
-                        text = "LIVE BOUQUETS",
-                        color = PaleGold,
-                        fontSize = TV_MIN_BODY_SP.sp,
-                        fontWeight = FontWeight.ExtraBold,
-                        letterSpacing = 0.6.sp
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(10.dp))
-
-                LazyColumn(
-                    state = categoryListState,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                // =========================================================================
+                // PANE 1 (LEFT, 196..224.dp): SEARCH BOUQUETS + PINNED BUCKETS + CATEGORIES
+                // =========================================================================
+                Column(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .testTag("live_categories_directory")
+                        .width(pane1Width)
+                        .fillMaxHeight()
+                        .background(Color(0xE80B1220))
+                        .padding(horizontal = 10.dp, vertical = 14.dp)
+                        .focusGroup()
+                        .testTag("tv_live_pane_categories")
                 ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                    ) {
+                        LiveSignalPulseDot(color = TvBroadcastScarlet, size = 8.dp)
+                        Text(
+                            text = "LIVE BOUQUETS",
+                            color = PaleGold,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    // PH-20 Phase 4: D-pad focusable Bouquet-Only Search pill directly above Favorites
+                    Surface(
+                        color = TvBroadcastScarlet.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.65f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .minimumInteractiveComponentSize()
+                            .focusRequester(searchButtonFocusRequester)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                focusedScale = 1.03f,
+                                onClick = { showBouquetSearchModal = true }
+                            )
+                            .testTag("tv_live_bouquet_search_btn")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search Bouquets",
+                                tint = AmberGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "Search Bouquets",
+                                color = Color.White,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(8.dp))
+
+                    LazyColumn(
+                        state = categoryListState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .testTag("live_categories_directory")
+                    ) {
                     // Pinned Quick Buckets
                     item(key = "__tv_bucket_favorites__") {
                         TvLiveCategoryRailItem(
@@ -2626,6 +2714,7 @@ fun TvLiveThreePaneLayout(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
+                            .focusRequester(pane2ListFocusRequester)
                             .testTag("live_channels_list")
                     ) {
                         itemsIndexed(
@@ -2669,24 +2758,25 @@ fun TvLiveThreePaneLayout(
             VerticalDivider(color = Color.White.copy(alpha = 0.10f))
 
             // =========================================================================
-            // PANE 3 (RIGHT, 300.dp): LIVE CHANNEL INFO PREVIEW
+            // PANE 3 (RIGHT, 200..232.dp): DEBOUNCED LIVE CHANNEL INFO PREVIEW
             // =========================================================================
             TvLiveChannelInfoPreviewPane(
-                channel = focusedChannel,
-                channelNumber = focusedChannel?.let { fc ->
+                channel = debouncedPreviewChannel,
+                channelNumber = debouncedPreviewChannel?.let { fc ->
                     val idx = playableChannels.indexOfFirst { it.streamId == fc.streamId }
                     if (idx >= 0) idx + 1 else null
                 },
                 activeCategoryLabel = activeCategoryLabel,
                 bouquetName = selectedBouquetRawName,
-                isPlaying = focusedChannel != null &&
+                isPlaying = debouncedPreviewChannel != null &&
                     currentlyPlayingStreamId != null &&
-                    focusedChannel.id == currentlyPlayingStreamId,
+                    debouncedPreviewChannel.id == currentlyPlayingStreamId,
                 modifier = Modifier
-                    .width(300.dp)
+                    .width(pane3Width)
                     .fillMaxHeight()
                     .testTag("tv_live_pane_preview")
             )
+            }
         }
 
         // Direct 0-9 Numeric Channel Jump Floating HUD Pill (auto-clears after 1.6s)
@@ -2784,6 +2874,30 @@ fun TvLiveThreePaneLayout(
                     modifier = Modifier.testTag("tv_drawer_refresh_live")
                 )
             }
+        }
+
+        // PH-20 Phase 4: Bouquet-Only Search Modal on Android TV (NEVER shows individual channels)
+        if (showBouquetSearchModal) {
+            TvBouquetOnlySearchModal(
+                categories = categories,
+                query = bouquetSearchQuery,
+                onQueryChange = { bouquetSearchQuery = it },
+                isParentalUnlocked = isParentalUnlocked,
+                restoreFocusRequester = if (pendingFocusPane2AfterBouquetSelect) null else searchButtonFocusRequester,
+                onSelectBouquet = { bouquet ->
+                    showBouquetSearchModal = false
+                    if (bouquet.isLocked && !isParentalUnlocked) {
+                        onRequestUnlockCategory?.invoke(bouquet) {
+                            pendingFocusPane2AfterBouquetSelect = true
+                            viewModel.selectCategory(bouquet)
+                        }
+                    } else {
+                        pendingFocusPane2AfterBouquetSelect = true
+                        viewModel.selectCategory(bouquet)
+                    }
+                },
+                onDismiss = { showBouquetSearchModal = false }
+            )
         }
     }
 }
@@ -2934,13 +3048,13 @@ private fun TvLiveChannelListRow(
                 .fillMaxWidth()
                 .padding(horizontal = 14.dp, vertical = 12.dp)
         ) {
-            // 1-Based Channel Number
+            // 1-Based Channel Number (tightened to 32.dp to maximize channel title width)
             Text(
                 text = String.format(java.util.Locale.US, "%03d", channelNumber),
                 color = if (isSelected || isPlaying) AmberGold else Champagne.copy(alpha = 0.70f),
                 fontSize = TV_MIN_BODY_SP.sp,
                 fontWeight = FontWeight.ExtraBold,
-                modifier = Modifier.width(38.dp)
+                modifier = Modifier.width(32.dp)
             )
 
             // Strictly Frameless Channel Logo (PH-18 Phase 4)
@@ -3044,7 +3158,7 @@ private fun TvLiveChannelInfoPreviewPane(
         verticalArrangement = Arrangement.SpaceBetween,
         modifier = modifier
             .background(Color(0xEB0A111D))
-            .padding(horizontal = 20.dp, vertical = 18.dp)
+            .padding(horizontal = 14.dp, vertical = 16.dp)
     ) {
         if (channel == null) {
             Column(
@@ -3058,13 +3172,13 @@ private fun TvLiveChannelInfoPreviewPane(
                     imageVector = Icons.Default.Tv,
                     contentDescription = null,
                     tint = TvCrimsonRose.copy(alpha = 0.7f),
-                    modifier = Modifier.size(48.dp)
+                    modifier = Modifier.size(44.dp)
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
                     text = "Select a Channel",
                     color = PaleGold,
-                    fontSize = 17.sp,
+                    fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -3088,7 +3202,7 @@ private fun TvLiveChannelInfoPreviewPane(
             val codecBadge = remember(channel.name) { extractAuthenticCodecBadge(channel.name) }
 
             Column(
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
                 modifier = Modifier.weight(1f)
             ) {
                 // Large Open-Canvas Frameless Channel Logo (PH-18 Phase 4)
@@ -3096,13 +3210,13 @@ private fun TvLiveChannelInfoPreviewPane(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(104.dp)
+                        .height(92.dp)
                 ) {
                     FramelessChannelLogo(
                         logoUrl = channel.streamIcon,
                         channelName = displayName,
-                        width = 136.dp,
-                        height = 76.dp,
+                        width = 120.dp,
+                        height = 68.dp,
                         isPlaying = isPlaying
                     )
                 }
@@ -3172,9 +3286,9 @@ private fun TvLiveChannelInfoPreviewPane(
                     }
                 }
 
-                // Archive & Favorite Badges
+                // Archive & Favorite Status Indicators
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
@@ -3184,12 +3298,10 @@ private fun TvLiveChannelInfoPreviewPane(
                             tint = CatchupGreen
                         )
                     }
-                    if (channel.isFavorite) {
-                        TvPreviewMetaBadge(
-                            text = "★ Favorite",
-                            tint = AmberGold
-                        )
-                    }
+                    TvPreviewMetaBadge(
+                        text = if (channel.isFavorite) "★ Favorite" else "☆ Not Favorite",
+                        tint = if (channel.isFavorite) AmberGold else Champagne.copy(alpha = 0.78f)
+                    )
                 }
             }
         }
@@ -3202,11 +3314,11 @@ private fun TvLiveChannelInfoPreviewPane(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "OK: Watch  ·  Hold OK: Options  ·  0-9: Jump",
+                text = "OK: Watch · Hold OK: Options · Search: Bouquets",
                 color = Champagne.copy(alpha = 0.90f),
                 fontSize = TV_MIN_BADGE_SP.sp,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
             )
         }
     }
@@ -3298,5 +3410,278 @@ private fun extractAuthenticCodecBadge(rawName: String): String? {
         upper.contains("60FPS") -> "60fps"
         upper.contains("50FPS") -> "50fps"
         else -> null
+    }
+}
+
+/**
+ * Pure JVM-testable Bouquet-Only filter for Android TV Live TV Search (PH-20 Phase 4).
+ * Strictly filters and ranks [CategoryWithCount] bouquets (NEVER individual [StreamEntity] channels).
+ */
+internal fun filterTvBouquetsOnly(
+    categories: List<CategoryWithCount>,
+    query: String
+): List<CategoryWithCount> {
+    val trimmed = query.trim()
+    if (trimmed.isEmpty()) return categories
+    return categories
+        .mapNotNull { category ->
+            val cleaned = StreamMetadataParser.cleanBouquetTitle(category.categoryName)
+                .ifBlank { StreamMetadataParser.cleanDisplayTitle(category.categoryName) }
+            val matchesRaw = category.categoryName.contains(trimmed, ignoreCase = true)
+            val matchesClean = cleaned.contains(trimmed, ignoreCase = true)
+            if (!matchesRaw && !matchesClean) {
+                null
+            } else {
+                val startsWith = cleaned.startsWith(trimmed, ignoreCase = true) ||
+                    category.categoryName.startsWith(trimmed, ignoreCase = true)
+                Triple(category, cleaned, startsWith)
+            }
+        }
+        .sortedWith(
+            compareByDescending<Triple<CategoryWithCount, String, Boolean>> { it.third }
+                .thenBy { it.second.lowercase(java.util.Locale.ROOT) }
+        )
+        .map { it.first }
+}
+
+private val TV_BOUQUET_QUICK_FILTERS = listOf("Clear", "AR", "AF", "FR", "UK", "US", "24/7", "SPORTS")
+
+/**
+ * Strictly Bouquet-Only Search modal for Android TV (`SetPlayEdition.TV`, PH-20 Phase 4).
+ * Flow: Search Bouquets -> Matching Bouquets ONLY -> Select Bouquet -> Jump to Pane 2 Channels.
+ */
+@Composable
+private fun TvBouquetOnlySearchModal(
+    categories: List<CategoryWithCount>,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    isParentalUnlocked: Boolean,
+    restoreFocusRequester: FocusRequester?,
+    onSelectBouquet: (CategoryWithCount) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val searchInputFocusRequester = remember { FocusRequester() }
+    val filteredBouquets = remember(categories, query) {
+        filterTvBouquetsOnly(categories, query)
+    }
+
+    TvModalHost(
+        visible = true,
+        title = "Search Live Bouquets",
+        subtitle = "Bouquets only — select a bouquet to browse its channels",
+        maxWidthFraction = 0.78f,
+        maxWidthDp = 760.dp,
+        allowVerticalScroll = false,
+        initialFocusRequester = searchInputFocusRequester,
+        restoreFocusRequester = restoreFocusRequester,
+        modalTestTag = "tv_live_bouquet_search_modal",
+        onDismiss = onDismiss
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            // TV-Friendly Bouquet Search Input
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                placeholder = {
+                    Text(
+                        text = "Filter bouquets (e.g. beIN, AR, FR, Sports)…",
+                        color = Champagne.copy(alpha = 0.65f),
+                        fontSize = TV_MIN_BODY_SP.sp
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Default.Search,
+                        contentDescription = "Search bouquets",
+                        tint = AmberGold,
+                        modifier = Modifier.size(20.dp)
+                    )
+                },
+                trailingIcon = if (query.isNotEmpty()) {
+                    {
+                        IconButton(onClick = { onQueryChange("") }) {
+                            Icon(
+                                imageVector = Icons.Default.Clear,
+                                contentDescription = "Clear search",
+                                tint = Champagne
+                            )
+                        }
+                    }
+                } else {
+                    null
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = AmberGold,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.22f),
+                    focusedTextColor = Color.White,
+                    unfocusedTextColor = Color.White,
+                    cursorColor = AmberGold,
+                    focusedContainerColor = Color(0xFF0A111D),
+                    unfocusedContainerColor = Color(0xFF0A111D)
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusRequester(searchInputFocusRequester)
+                    .testTag("tv_live_bouquet_search_input")
+            )
+
+            // 1-Row Quick Filter Strip for zero-typing remote filtering
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .focusGroup()
+            ) {
+                items(TV_BOUQUET_QUICK_FILTERS, key = { it }) { chipLabel ->
+                    val isClear = chipLabel == "Clear"
+                    val isChipActive = !isClear && query.trim().equals(chipLabel, ignoreCase = true)
+                    Surface(
+                        color = when {
+                            isChipActive -> AmberGold.copy(alpha = 0.24f)
+                            isClear -> Color.White.copy(alpha = 0.07f)
+                            else -> TvTwilightIndigo.copy(alpha = 0.72f)
+                        },
+                        shape = RoundedCornerShape(50),
+                        border = BorderStroke(
+                            width = if (isChipActive) 1.4.dp else 0.9.dp,
+                            color = if (isChipActive) AmberGold else Color.White.copy(alpha = 0.20f)
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(50))
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(50),
+                                focusedScale = 1.04f,
+                                onClick = {
+                                    if (isClear || isChipActive) {
+                                        onQueryChange("")
+                                    } else {
+                                        onQueryChange(chipLabel)
+                                    }
+                                }
+                            )
+                            .testTag("tv_bouquet_quick_filter_${chipLabel.lowercase(java.util.Locale.ROOT)}")
+                    ) {
+                        Text(
+                            text = chipLabel,
+                            color = if (isChipActive) PaleGold else Color.White,
+                            fontSize = TV_MIN_BADGE_SP.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+            }
+
+            Text(
+                text = "%,d matching bouquets".format(filteredBouquets.size),
+                color = Champagne.copy(alpha = 0.80f),
+                fontSize = TV_MIN_BADGE_SP.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+
+            if (filteredBouquets.isEmpty()) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                ) {
+                    Text(
+                        text = "No bouquets match \"$query\". Try another filter or Clear.",
+                        color = Champagne,
+                        fontSize = TV_MIN_BODY_SP.sp,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                LazyColumn(
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 310.dp)
+                        .focusGroup()
+                        .testTag("tv_live_bouquet_search_results")
+                ) {
+                    items(filteredBouquets, key = { it.categoryId }) { bouquet ->
+                        val identity = remember(bouquet.categoryName) {
+                            StreamMetadataParser.classifyBouquetIdentity(bouquet.categoryName)
+                        }
+                        val cleanTitle = identity.cleanedTitle.ifBlank {
+                            StreamMetadataParser.cleanDisplayTitle(bouquet.categoryName)
+                        }
+                        val accentColor = bouquetArchetypeAccentColor(identity.archetype)
+                        val isLocked = bouquet.isLocked && !isParentalUnlocked
+                        Surface(
+                            color = Color(0xCC11192A),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(0.9.dp, accentColor.copy(alpha = 0.45f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .minimumInteractiveComponentSize()
+                                .tvFocusableAction(
+                                    accentColor = AmberGold,
+                                    shape = RoundedCornerShape(12.dp),
+                                    focusedScale = 1.02f,
+                                    onClick = { onSelectBouquet(bouquet) }
+                                )
+                                .testTag("tv_bouquet_search_result_${bouquet.categoryId}")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 12.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(3.5.dp)
+                                        .height(24.dp)
+                                        .clip(RoundedCornerShape(2.dp))
+                                        .background(accentColor)
+                                )
+                                Icon(
+                                    imageVector = bouquetArchetypeIcon(identity.archetype),
+                                    contentDescription = null,
+                                    tint = accentColor,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = cleanTitle,
+                                    color = Color.White,
+                                    fontSize = TV_MIN_BODY_SP.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                if (isLocked) {
+                                    Icon(
+                                        imageVector = Icons.Default.Lock,
+                                        contentDescription = "Locked Bouquet",
+                                        tint = LiveRed,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                } else if (bouquet.streamCount > 0) {
+                                    Text(
+                                        text = "%,d ch".format(bouquet.streamCount),
+                                        color = PaleGold.copy(alpha = 0.85f),
+                                        fontSize = TV_MIN_BADGE_SP.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

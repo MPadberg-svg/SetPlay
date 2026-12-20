@@ -64,6 +64,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.ClosedCaptionDisabled
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FastForward
 import androidx.compose.material.icons.filled.FastRewind
 import androidx.compose.material.icons.filled.History
@@ -1073,7 +1075,10 @@ fun PlayerScreen(
                     Spacer(modifier = Modifier.width(12.dp))
                     val hasBackupSources = shouldShowMobilePlayerControls(activeEdition) &&
                         uiState.isLive &&
-                        maxOf(uiState.resolvedChannelSources.size, uiState.alternateQualityFeeds.size) > 1
+                        (
+                            maxOf(uiState.resolvedChannelSources.size, uiState.alternateQualityFeeds.size) > 1 ||
+                                uiState.otherRegionChannelSources.isNotEmpty()
+                            )
                     if (hasBackupSources) {
                         Surface(
                             color = Color.White.copy(alpha = 0.14f),
@@ -1527,16 +1532,18 @@ fun PlayerScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    val totalSourcesCount = maxOf(
-                        uiState.resolvedChannelSources.size,
+                    val primarySourcesCount = uiState.resolvedChannelSources.size.coerceAtLeast(
                         uiState.alternateQualityFeeds.size
                     )
+                    val hasAnyAlternateSources = primarySourcesCount > 1 ||
+                        uiState.otherRegionChannelSources.isNotEmpty()
                     val primaryChips = remember(
                         uiState.isLive,
                         isSeriesStream,
                         seriesEpisodes.size,
                         uiState.audioTracks.size,
-                        totalSourcesCount,
+                        primarySourcesCount,
+                        hasAnyAlternateSources,
                         uiState.currentStream?.tvArchive
                     ) {
                         resolvePhoneBottomChips(
@@ -1544,7 +1551,11 @@ fun PlayerScreen(
                             isSeries = isSeriesStream,
                             hasEpisodes = seriesEpisodes.isNotEmpty(),
                             audioTrackCount = uiState.audioTracks.size,
-                            alternateFeedCount = totalSourcesCount,
+                            alternateFeedCount = if (hasAnyAlternateSources) {
+                                primarySourcesCount.coerceAtLeast(2)
+                            } else {
+                                primarySourcesCount
+                            },
                             hasCatchupArchive = uiState.currentStream?.tvArchive == 1
                         )
                     }
@@ -1559,7 +1570,7 @@ fun PlayerScreen(
                         playbackSpeed = uiState.playbackSpeed,
                         isSleepTimerActive = uiState.sleepTimerRemainingMinutes != null,
                         episodeCount = seriesEpisodes.size,
-                        alternateFeedCount = totalSourcesCount.coerceAtLeast(1),
+                        alternateFeedCount = primarySourcesCount.coerceAtLeast(1),
                         onOpenSubtitles = {
                             activePhonePanel = PhonePanel.SUBTITLES
                             viewModel.onSubtitlesMenuOpened()
@@ -1745,6 +1756,9 @@ fun PlayerScreen(
                             }
                         }
                     }
+                    val otherRegionSources = uiState.otherRegionChannelSources
+                    var showOtherRegions by remember(uiState.currentStream?.id) { mutableStateOf(false) }
+
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1762,114 +1776,73 @@ fun PlayerScreen(
                                 .fillMaxWidth()
                                 .heightIn(max = 360.dp)
                         ) {
-                            items(resolvedSources, key = { it.stream.streamId }) { source ->
+                            items(resolvedSources, key = { "primary_${it.stream.streamId}" }) { source ->
                                 val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
-                                val cleanTitle = remember(source.stream.name) {
-                                    StreamMetadataParser.cleanDisplayTitle(source.stream.name)
-                                        .ifBlank { source.stream.name }
-                                }
-                                val qualityLabel = source.qualityBadge ?: "LIVE"
-                                val dotColor = sourceArchetypeDotColor(source.archetype)
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .heightIn(min = 60.dp)
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (isCurrent) AmberGold.copy(alpha = 0.14f) else PlayerSheetCardBg)
-                                        .border(
-                                            width = 1.dp,
-                                            color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
-                                            shape = RoundedCornerShape(10.dp)
+                                PhoneChannelSourceRow(
+                                    source = source,
+                                    isCurrent = isCurrent,
+                                    showRegionPrefix = false,
+                                    onClick = {
+                                        viewModel.playStream(source.stream, playlist)
+                                        activePhonePanel = PhonePanel.NONE
+                                    }
+                                )
+                            }
+                            if (otherRegionSources.isNotEmpty()) {
+                                item(key = "other_regions_toggle") {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.White.copy(alpha = 0.06f))
+                                            .border(
+                                                width = 1.dp,
+                                                color = Color.White.copy(alpha = 0.14f),
+                                                shape = RoundedCornerShape(10.dp)
+                                            )
+                                            .tvFocusableControl(
+                                                accentColor = AmberGold,
+                                                shape = RoundedCornerShape(10.dp),
+                                                onClick = { showOtherRegions = !showOtherRegions }
+                                            )
+                                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                                            .testTag("player_other_regions_toggle"),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "Other Regions (${otherRegionSources.size})",
+                                            color = PlayerTextSecondary,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
                                         )
-                                        .tvFocusableControl(
-                                            accentColor = AmberGold,
-                                            shape = RoundedCornerShape(10.dp),
+                                        Icon(
+                                            imageVector = if (showOtherRegions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                            contentDescription = if (showOtherRegions) {
+                                                "Collapse other regions"
+                                            } else {
+                                                "Expand other regions"
+                                            },
+                                            tint = PlayerTextSecondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
+                                if (showOtherRegions) {
+                                    items(otherRegionSources, key = { "other_${it.stream.streamId}" }) { source ->
+                                        val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
+                                        PhoneChannelSourceRow(
+                                            source = source,
+                                            isCurrent = isCurrent,
+                                            showRegionPrefix = true,
                                             onClick = {
                                                 viewModel.playStream(source.stream, playlist)
                                                 activePhonePanel = PhonePanel.NONE
                                             }
                                         )
-                                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    FramelessChannelLogo(
-                                        logoUrl = source.stream.streamIcon,
-                                        channelName = source.stream.name,
-                                        width = 46.dp,
-                                        height = 28.dp,
-                                        isPlaying = isCurrent
-                                    )
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = cleanTitle,
-                                            color = if (isCurrent) AmberGold else PlayerTextPrimary,
-                                            fontSize = 14.sp,
-                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Spacer(modifier = Modifier.height(3.dp))
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                        ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .size(6.dp)
-                                                    .background(dotColor, CircleShape)
-                                            )
-                                            Text(
-                                                text = source.bouquetName.ifBlank { "Live Bouquet" },
-                                                color = PlayerTextSecondary,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.Medium,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f, fill = false)
-                                            )
-                                            if (isCurrent) {
-                                                Text(
-                                                    text = "• ON AIR",
-                                                    color = LiveRed,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.ExtraBold,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Column(
-                                        horizontalAlignment = Alignment.End,
-                                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Surface(
-                                            color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
-                                            shape = RoundedCornerShape(6.dp)
-                                        ) {
-                                            Text(
-                                                text = qualityLabel,
-                                                color = if (isCurrent) Color.Black else AmberGold,
-                                                fontSize = 11.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                            )
-                                        }
-                                        if (!source.codecBadge.isNullOrBlank()) {
-                                            Surface(
-                                                color = Color.White.copy(alpha = 0.08f),
-                                                shape = RoundedCornerShape(5.dp)
-                                            ) {
-                                                Text(
-                                                    text = source.codecBadge,
-                                                    color = PlayerTextSecondary,
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                                )
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -3030,5 +3003,126 @@ internal fun handlePlayerRemoteKeyEvent(
         else -> false
     }
 }
+
+@Composable
+private fun PhoneChannelSourceRow(
+    source: ResolvedChannelSource,
+    isCurrent: Boolean,
+    showRegionPrefix: Boolean,
+    onClick: () -> Unit
+) {
+    val cleanTitle = remember(source.stream.name) {
+        StreamMetadataParser.cleanDisplayTitle(source.stream.name)
+            .ifBlank { source.stream.name }
+    }
+    val qualityLabel = source.qualityBadge ?: "LIVE"
+    val dotColor = sourceArchetypeDotColor(source.archetype)
+    val baseBouquet = source.bouquetName.ifBlank { "Live Bouquet" }
+    val bouquetSubtitle = if (showRegionPrefix && source.regionLabel.isNotBlank()) {
+        "${source.regionLabel} • $baseBouquet"
+    } else {
+        baseBouquet
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isCurrent) AmberGold.copy(alpha = 0.14f) else PlayerSheetCardBg)
+            .border(
+                width = 1.dp,
+                color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
+                shape = RoundedCornerShape(10.dp)
+            )
+            .tvFocusableControl(
+                accentColor = AmberGold,
+                shape = RoundedCornerShape(10.dp),
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        FramelessChannelLogo(
+            logoUrl = source.stream.streamIcon,
+            channelName = source.stream.name,
+            width = 46.dp,
+            height = 28.dp,
+            isPlaying = isCurrent
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = cleanTitle,
+                color = if (isCurrent) AmberGold else PlayerTextPrimary,
+                fontSize = 14.sp,
+                fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(3.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .background(dotColor, CircleShape)
+                )
+                Text(
+                    text = bouquetSubtitle,
+                    color = PlayerTextSecondary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isCurrent) {
+                    Text(
+                        text = "• ON AIR",
+                        color = LiveRed,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Column(
+            horizontalAlignment = Alignment.End,
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Surface(
+                color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = qualityLabel,
+                    color = if (isCurrent) Color.Black else AmberGold,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                )
+            }
+            if (!source.codecBadge.isNullOrBlank()) {
+                Surface(
+                    color = Color.White.copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(5.dp)
+                ) {
+                    Text(
+                        text = source.codecBadge,
+                        color = PlayerTextSecondary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 
 

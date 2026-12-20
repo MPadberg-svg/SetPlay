@@ -17,7 +17,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.LiveTv
@@ -29,14 +29,18 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -58,9 +62,20 @@ import com.example.ui.theme.FavoritesObsidianBase
 import com.example.ui.theme.FavoritesPaleMint
 import com.example.ui.theme.FavoritesSagePrimary
 import com.example.ui.theme.TabularNumeralTextStyle
+import com.example.ui.theme.tvFocusRegion
 import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.util.StreamMetadataParser
+
+/**
+ * Pure JVM-testable focus recovery index resolver after unfavoriting a tile in [TvFavoritesGridScreen].
+ * Returns `-1` when the list becomes empty (caller falls back to the filter bar), otherwise clamps
+ * [removedIndex] into `0..(newSize - 1)`.
+ */
+internal fun resolvePostRemovalFocusIndex(removedIndex: Int, newSize: Int): Int {
+    if (newSize <= 0) return -1
+    return removedIndex.coerceIn(0, newSize - 1)
+}
 
 private data class TvFavoriteFilterTab(
     val key: String?,
@@ -115,6 +130,46 @@ fun TvFavoritesGridScreen(
         }
     }
 
+    val filterRowFocusRequester = remember { FocusRequester() }
+    val gridFocusRequester = remember { FocusRequester() }
+    val tileFocusRequesters = remember { mutableMapOf<Long, FocusRequester>() }
+    var pendingRecoveryIndex by remember { mutableStateOf<Int?>(null) }
+    var pendingRemovedStreamId by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(filteredList) {
+        val activeIds = filteredList.mapTo(HashSet(filteredList.size)) { it.streamId }
+        tileFocusRequesters.keys.retainAll(activeIds)
+    }
+
+    LaunchedEffect(filteredList.size, pendingRecoveryIndex) {
+        val pendingIndex = pendingRecoveryIndex ?: return@LaunchedEffect
+        val removedId = pendingRemovedStreamId
+        if (removedId != null && filteredList.any { it.streamId == removedId }) {
+            return@LaunchedEffect
+        }
+        withFrameNanos { }
+        val target = resolvePostRemovalFocusIndex(pendingIndex, filteredList.size)
+        val focusedTile = if (target >= 0) {
+            val targetStream = filteredList.getOrNull(target)
+            val requester = targetStream?.let { tileFocusRequesters[it.streamId] }
+            if (requester != null) {
+                runCatching {
+                    requester.requestFocus()
+                    true
+                }.getOrDefault(false)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if (!focusedTile) {
+            runCatching { filterRowFocusRequester.requestFocus() }
+        }
+        pendingRecoveryIndex = null
+        pendingRemovedStreamId = null
+    }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -163,7 +218,9 @@ fun TvFavoritesGridScreen(
             }
 
             Row(
-                modifier = Modifier.focusRestorer(),
+                modifier = Modifier
+                    .tvFocusRegion(filterRowFocusRequester)
+                    .focusRestorer(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -267,21 +324,30 @@ fun TvFavoritesGridScreen(
                 columns = GridCells.Fixed(3),
                 modifier = Modifier
                     .fillMaxSize()
+                    .tvFocusRegion(gridFocusRequester)
                     .focusRestorer()
                     .testTag("tv_favorites_grid"),
                 contentPadding = PaddingValues(top = 4.dp, bottom = 36.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                items(
+                itemsIndexed(
                     items = filteredList,
-                    key = { "tv_fav_${it.id}_${it.streamId}" },
-                    contentType = { it.streamType }
-                ) { item ->
+                    key = { _, item -> "tv_fav_${item.id}_${item.streamId}" },
+                    contentType = { _, item -> item.streamType }
+                ) { index, item ->
+                    val tileFocusRequester = remember(item.streamId) {
+                        tileFocusRequesters.getOrPut(item.streamId) { FocusRequester() }
+                    }
                     TvFavoriteGridTile(
                         item = item,
                         onPlay = { onStreamClick(item) },
-                        onRemoveFavorite = { onToggleFavorite(item) }
+                        onRemoveFavorite = {
+                            pendingRecoveryIndex = index
+                            pendingRemovedStreamId = item.streamId
+                            onToggleFavorite(item)
+                        },
+                        modifier = Modifier.focusRequester(tileFocusRequester)
                     )
                 }
             }
@@ -293,7 +359,8 @@ fun TvFavoritesGridScreen(
 private fun TvFavoriteGridTile(
     item: StreamEntity,
     onPlay: () -> Unit,
-    onRemoveFavorite: () -> Unit
+    onRemoveFavorite: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     var isFocused by remember(item.id) { mutableStateOf(false) }
     val cleanTitle = remember(item.name) {
@@ -330,7 +397,7 @@ private fun TvFavoriteGridTile(
             color = if (isFocused) AmberGold else FavoritesSagePrimary.copy(alpha = 0.30f)
         ),
         shadowElevation = if (isFocused) 10.dp else 2.dp,
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .height(132.dp)
             .clip(RoundedCornerShape(14.dp))

@@ -31,8 +31,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
@@ -79,6 +81,10 @@ fun TvRightSideDrawer(
     title: String,
     subtitle: String = "",
     widthDp: Dp = 420.dp,
+    initialFocusRequester: FocusRequester? = null,
+    restoreFocusRequester: FocusRequester? = null,
+    enableVerticalScroll: Boolean = true,
+    focusTopFirst: Boolean = false,
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -91,12 +97,24 @@ fun TvRightSideDrawer(
     val drawerFocusRequester = remember { FocusRequester() }
     val closeButtonFocusRequester = remember { FocusRequester() }
 
+    DisposableEffect(visible) {
+        onDispose {
+            runCatching { restoreFocusRequester?.requestFocus() }
+        }
+    }
+
     LaunchedEffect(visible) {
-        val focusedContent = runCatching {
-            drawerFocusRequester.requestFocus()
+        withFrameNanos { }
+        val preferredTarget = when {
+            initialFocusRequester != null -> initialFocusRequester
+            focusTopFirst -> closeButtonFocusRequester
+            else -> drawerFocusRequester
+        }
+        val focusedPreferred = runCatching {
+            preferredTarget.requestFocus()
             true
         }.getOrDefault(false)
-        if (!focusedContent) {
+        if (!focusedPreferred && preferredTarget !== closeButtonFocusRequester) {
             runCatching { closeButtonFocusRequester.requestFocus() }
         }
     }
@@ -231,15 +249,26 @@ fun TvRightSideDrawer(
                 HorizontalDivider(color = AmberGold.copy(alpha = 0.22f))
                 Spacer(modifier = Modifier.height(16.dp))
 
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier
+                val bodyModifier = if (enableVerticalScroll) {
+                    Modifier
                         .weight(1f)
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
                         .focusRequester(drawerFocusRequester)
                         .focusGroup()
-                        .testTag("tv_right_side_drawer_content"),
+                        .testTag("tv_right_side_drawer_content")
+                } else {
+                    Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .focusRequester(drawerFocusRequester)
+                        .focusGroup()
+                        .testTag("tv_right_side_drawer_content")
+                }
+
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                    modifier = bodyModifier,
                     content = content
                 )
             }

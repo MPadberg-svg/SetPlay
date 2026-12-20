@@ -126,10 +126,13 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.foundation.focusGroup
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
@@ -173,6 +176,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.ui.components.SetPlayBrandLogo
 import com.example.ui.components.SetPlayCompactEmblem
+import com.example.ui.components.TvModalHost
 import com.example.ui.components.SetPlaySectionNavIcon
 import com.example.ui.components.resolveSetPlayLogoSpec
 import com.example.ui.favorites.FavoritesScreen
@@ -1669,42 +1673,40 @@ fun TvExitConfirmationDialog(
     onConfirmExit: () -> Unit
 ) {
     val cancelFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(Unit) {
-        runCatching { cancelFocusRequester.requestFocus() }
-    }
 
-    AlertDialog(
-        onDismissRequest = onCancel,
-        containerColor = Color(0xF50B131E),
-        titleContentColor = PaleGold,
-        textContentColor = Champagne,
-        modifier = Modifier.testTag("tv_exit_confirm_dialog"),
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    imageVector = Icons.Default.Tv,
-                    contentDescription = null,
-                    tint = AmberGold,
-                    modifier = Modifier.size(24.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Text(
-                    text = "Exit SetPlay TV?",
-                    color = PaleGold,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-            }
-        },
-        text = {
+    TvModalHost(
+        visible = true,
+        title = "Exit SetPlay TV?",
+        maxWidthDp = 520.dp,
+        initialFocusRequester = cancelFocusRequester,
+        modalTestTag = "tv_exit_confirm_dialog",
+        onDismiss = onCancel
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Default.Tv,
+                contentDescription = null,
+                tint = AmberGold,
+                modifier = Modifier.size(26.dp)
+            )
             Text(
                 text = "Active streams will stop cleanly and your playlists, favorites, and sync pairing will remain saved.",
                 color = Champagne,
                 fontSize = TV_MIN_BODY_SP.sp,
                 lineHeight = 20.sp
             )
-        },
-        dismissButton = {
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Surface(
                 color = Color(0xFF1A2538),
                 shape = RoundedCornerShape(12.dp),
@@ -1727,8 +1729,7 @@ fun TvExitConfirmationDialog(
                     modifier = Modifier.padding(horizontal = 22.dp, vertical = 12.dp)
                 )
             }
-        },
-        confirmButton = {
+
             Surface(
                 color = LiveCrimson,
                 shape = RoundedCornerShape(12.dp),
@@ -1751,7 +1752,7 @@ fun TvExitConfirmationDialog(
                 )
             }
         }
-    )
+    }
 }
 
 @Composable
@@ -2453,6 +2454,7 @@ fun TvOverscanContainer(
  * - Driven by unified `LocalSectionTheme` WCAG-verified tokens.
  * - Clean 2-zone hierarchy with >= 14.sp labels and >= 12.sp badges and zero double-focus chaining.
  */
+@kotlin.OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun TvLeftNavigationRail(
     currentScreen: AppScreen,
@@ -2602,6 +2604,10 @@ fun TvLeftNavigationRail(
                 .fillMaxHeight()
                 .background(railGlassTint.copy(alpha = 0.95f))
                 .padding(horizontal = 10.dp, vertical = 14.dp)
+                .focusGroup()
+                .focusProperties {
+                    enter = { activeRailItemFocusRequester }
+                }
                 .testTag("tv_left_navigation_rail"),
             verticalArrangement = Arrangement.SpaceBetween
         ) {

@@ -6,6 +6,7 @@ import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -13,8 +14,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -103,6 +108,11 @@ class TvDpadThrottle(
         lastAcceptedAtMs = Long.MIN_VALUE
     }
 }
+
+/**
+ * Semantic alias for [TvDpadThrottle] used across PH-20 D-pad repeat filtering helpers.
+ */
+typealias TvKeyDebounceGate = TvDpadThrottle
 
 /**
  * TV-optimized focusable action modifier supporting:
@@ -367,3 +377,34 @@ fun calculateLiveTvGridColumns(screenWidthDp: Int): Int {
         else -> 1
     }
 }
+
+/**
+ * Pure multi-resolution pane width calculator for 720p / 1080p / 4K Android TV layouts (PH-20 Phase 1).
+ * Scales proportionally by [fraction] while clamping strictly within `[minDp, maxDp]`.
+ */
+fun resolveClampedTvPaneWidthDp(
+    availableWidthDp: Int,
+    fraction: Float,
+    minDp: Int,
+    maxDp: Int
+): Int = (availableWidthDp * fraction).toInt().coerceIn(minDp, maxDp)
+
+/**
+ * Reusable Android TV focus region wrapper (PH-20 Phase 1):
+ * Binds [regionRequester], groups descendants into a logical [focusGroup], and restores the last
+ * focused child via [focusRestorer] (falling back to [fallbackChildRequester] when provided).
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+fun Modifier.tvFocusRegion(
+    regionRequester: FocusRequester,
+    fallbackChildRequester: FocusRequester? = null
+): Modifier = this
+    .focusRequester(regionRequester)
+    .focusGroup()
+    .then(
+        if (fallbackChildRequester != null) {
+            Modifier.focusRestorer { fallbackChildRequester }
+        } else {
+            Modifier.focusRestorer()
+        }
+    )

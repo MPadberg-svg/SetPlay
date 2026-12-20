@@ -602,6 +602,26 @@ class TvSyncManager(
         socket.getOutputStream().flush()
     }
 
+    private fun writeHttpHtmlResponse(
+        socket: Socket,
+        statusCode: Int,
+        statusText: String,
+        htmlBody: String
+    ) {
+        val responseBytes = htmlBody.toByteArray(Charsets.UTF_8)
+        val writer = PrintWriter(OutputStreamWriter(socket.getOutputStream(), Charsets.UTF_8), false)
+        writer.print("HTTP/1.1 $statusCode $statusText\r\n")
+        writer.print("Content-Type: text/html; charset=utf-8\r\n")
+        writer.print("X-Content-Type-Options: nosniff\r\n")
+        writer.print("Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\n")
+        writer.print("Cache-Control: no-store\r\n")
+        writer.print("Content-Length: ${responseBytes.size}\r\n")
+        writer.print("Connection: close\r\n\r\n")
+        writer.flush()
+        socket.getOutputStream().write(responseBytes)
+        socket.getOutputStream().flush()
+    }
+
     private sealed class HttpRequestReadResult {
         data class Parsed(
             val method: String,
@@ -732,21 +752,39 @@ class TvSyncManager(
                         return@withPermit
                     }
                     is HttpRequestReadResult.Parsed -> {
-                        val (statusCode, responseJson) = routeHttpRequest(
-                            method = readResult.method,
-                            path = readResult.path,
-                            bodyText = readResult.bodyText,
-                            headers = readResult.headers
-                        )
-                        val statusText = when (statusCode) {
-                            200 -> "OK"
-                            400 -> "Bad Request"
-                            403 -> "Forbidden"
-                            413 -> "Payload Too Large"
-                            429 -> "Too Many Requests"
-                            else -> "Bad Request"
+                        val cleanPath = readResult.path.substringBefore("?").trim()
+                        if (readResult.method.equals("GET", ignoreCase = true) && (cleanPath == "/" || cleanPath.isBlank())) {
+                            val snapshot = _sessionState.value
+                            val hostIp = snapshot.localIpAddress.ifBlank { detectLocalLanIpv4() }
+                            val port = snapshot.serverPort.takeIf { it > 0 } ?: DEFAULT_PORT
+                            val activeCode = snapshot.pairingPin.trim().takeIf { it.isNotEmpty() }
+                            writeHttpHtmlResponse(
+                                socket = socket,
+                                statusCode = 200,
+                                statusText = "OK",
+                                htmlBody = buildBrowserSyncLandingHtml(
+                                    hostIp = hostIp,
+                                    port = port,
+                                    activeCode = activeCode
+                                )
+                            )
+                        } else {
+                            val (statusCode, responseJson) = routeHttpRequest(
+                                method = readResult.method,
+                                path = readResult.path,
+                                bodyText = readResult.bodyText,
+                                headers = readResult.headers
+                            )
+                            val statusText = when (statusCode) {
+                                200 -> "OK"
+                                400 -> "Bad Request"
+                                403 -> "Forbidden"
+                                413 -> "Payload Too Large"
+                                429 -> "Too Many Requests"
+                                else -> "Bad Request"
+                            }
+                            writeHttpJsonResponse(socket, statusCode, statusText, responseJson)
                         }
-                        writeHttpJsonResponse(socket, statusCode, statusText, responseJson)
                     }
                 }
             } catch (_: Exception) {
@@ -2509,3 +2547,69 @@ class TvSyncManager(
         }
     }
 }
+
+private fun escapeHtmlText(raw: String): String = buildString(raw.length) {
+    for (ch in raw) {
+        when (ch) {
+            '&' -> append("&amp;")
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '"' -> append("&quot;")
+            '\'' -> append("&#39;")
+            else -> append(ch)
+        }
+    }
+}
+
+/**
+ * Pure HTML landing helper served for `GET /` on the SetPlay TV Sync local LAN server (PH-20 Phase 2).
+ * Prevents raw JSON error pages when a user opens `http://<tv-ip>:8765/` in a web browser, and guides
+ * them back to the SetPlay Phone app's TV Sync screen without exposing pairing secrets over HTTP.
+ */
+internal fun buildBrowserSyncLandingHtml(
+    hostIp: String,
+    port: Int,
+    activeCode: String?
+): String {
+    val safeHost = escapeHtmlText(hostIp.trim().ifBlank { "TV Local IP" })
+    val safePort = port.takeIf { it > 0 } ?: TvSyncManager.DEFAULT_PORT
+    val endpointLabel = "$safeHost:$safePort"
+    val statusNote = if (!activeCode.isNullOrBlank()) {
+        "Pairing session is active on your TV screen — enter the code shown on your TV inside the SetPlay Phone app."
+    } else {
+        "Open Phone-to-TV Sync on your SetPlay TV screen to display a fresh QR code and pairing code."
+    }
+    return """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SetPlay TV Sync</title>
+<style>
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#08121A;color:#F5F7FA;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px;box-sizing:border-box}
+  .card{max-width:460px;width:100%;background:#111E2B;border:1px solid rgba(255,193,7,0.45);border-radius:18px;padding:28px;box-shadow:0 18px 40px rgba(0,0,0,0.45)}
+  .badge{display:inline-block;padding:4px 10px;border-radius:999px;background:rgba(255,193,7,0.16);color:#FFD56B;font-size:12px;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+  h1{margin:14px 0 8px;font-size:24px;color:#FFF5D6}
+  p{margin:0 0 14px;font-size:15px;line-height:1.5;color:#C9D6E2}
+  .endpoint{background:#09131C;border:1px solid rgba(255,255,255,0.14);border-radius:12px;padding:12px 14px;font-family:monospace;font-size:15px;color:#FFD56B;margin:14px 0}
+  ol{margin:12px 0 16px;padding-left:20px;color:#E6EEF5;font-size:14px;line-height:1.65}
+  .note{font-size:13px;color:#93D5C6;background:rgba(45,212,191,0.10);border:1px solid rgba(45,212,191,0.32);border-radius:10px;padding:10px 12px}
+</style>
+</head>
+<body>
+  <main class="card">
+    <span class="badge">SetPlay Local Sync Server</span>
+    <h1>SetPlay TV Sync</h1>
+    <p>This address is the <strong>SetPlay TV Sync</strong> local server on your home Wi-Fi (not a web browser player).</p>
+    <div class="endpoint">SetPlay App IP: $endpointLabel</div>
+    <ol>
+      <li>Open the <strong>SetPlay</strong> app on your phone.</li>
+      <li>Tap the <strong>TV Sync</strong> icon in the top bar.</li>
+      <li>Scan the QR code or enter the pairing code shown on your TV for <strong>$endpointLabel</strong>.</li>
+    </ol>
+    <div class="note">$statusNote</div>
+  </main>
+</body>
+</html>"""
+}
+

@@ -40,6 +40,8 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Audiotrack
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.HighQuality
@@ -104,6 +106,7 @@ import com.example.ui.player.AspectRatioMode
 import com.example.ui.player.BufferProfile
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.PlayerViewModel
+import com.example.ui.player.ResolvedChannelSource
 import com.example.ui.player.buildResolvedChannelSources
 import com.example.ui.player.common.cleanChannelDisplayName
 import com.example.ui.player.common.cleanEpisodeDisplayTitle
@@ -113,6 +116,7 @@ import com.example.ui.theme.Champagne
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.PaleGold
 import com.example.ui.theme.TV_MIN_BODY_SP
+import com.example.ui.theme.tvFocusRegion
 import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
@@ -187,8 +191,14 @@ fun TvPlayerScreen(
 
     val rootFocusRequester = remember { FocusRequester() }
     val timelineFocusRequester = remember { FocusRequester() }
+    val actionRowRegionFocusRequester = remember { FocusRequester() }
     val actionRowFirstFocusRequester = remember { FocusRequester() }
     val retryButtonFocusRequester = remember { FocusRequester() }
+    val drawerRestoreFocusRequester = when {
+        uiState.error != null -> retryButtonFocusRequester
+        uiState.isControlsVisible -> actionRowFirstFocusRequester
+        else -> rootFocusRequester
+    }
 
     val isSeries = uiState.currentStream?.streamType?.equals("series", ignoreCase = true) == true
     val isSportsLive = remember(uiState.currentStream?.id, uiState.isLive, tvBrowserState.categories.size) {
@@ -217,7 +227,10 @@ fun TvPlayerScreen(
             }
         }
     }
-    val sourceCount = uiState.resolvedChannelSources.size.coerceAtLeast(uiState.alternateQualityFeeds.size)
+    val primarySources = resolvedSources
+    val otherRegionSources = uiState.otherRegionChannelSources
+    val primarySourceCount = uiState.resolvedChannelSources.size.coerceAtLeast(uiState.alternateQualityFeeds.size)
+    val hasAnyAlternateSources = primarySourceCount > 1 || otherRegionSources.isNotEmpty()
     val hasOpenOverlay = uiState.isChannelZapperOpen ||
         activeDrawer != TvDrawerKind.NONE ||
         showEpisodeStrip
@@ -873,7 +886,7 @@ fun TvPlayerScreen(
                                     Text("Retry", color = Color.Black, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.ExtraBold)
                                 }
                             }
-                            if (uiState.isLive && sourceCount > 1) {
+                            if (uiState.isLive && hasAnyAlternateSources) {
                                 Surface(
                                     color = Color(0xFF1A2A40),
                                     shape = RoundedCornerShape(12.dp),
@@ -951,7 +964,10 @@ fun TvPlayerScreen(
                         contentPadding = PaddingValues(horizontal = 2.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .focusGroup()
+                            .tvFocusRegion(
+                                regionRequester = actionRowRegionFocusRequester,
+                                fallbackChildRequester = actionRowFirstFocusRequester
+                            )
                             .focusRestorer()
                             .onPreviewKeyEvent { evt ->
                                 if (evt.type == KeyEventType.KeyDown &&
@@ -988,10 +1004,10 @@ fun TvPlayerScreen(
                                     onClick = { openDualRailBrowser() }
                                 )
                             }
-                            if (sourceCount > 1) {
+                            if (hasAnyAlternateSources) {
                                 item(key = "feeds") {
                                     TvActionPill(
-                                        label = "Sources ($sourceCount)",
+                                        label = "Sources (${primarySourceCount.coerceAtLeast(1)})",
                                         icon = Icons.Default.HighQuality,
                                         modifier = Modifier.testTag("player_feed_switcher_button"),
                                         onClick = { activeDrawer = TvDrawerKind.FEEDS }
@@ -1170,6 +1186,7 @@ fun TvPlayerScreen(
             visible = activeDrawer == TvDrawerKind.AUDIO,
             title = "Audio",
             subtitle = "Track selection",
+            restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
             Text(
@@ -1244,130 +1261,84 @@ fun TvPlayerScreen(
 
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.FEEDS,
-            title = "Sources (${sourceCount.coerceAtLeast(1)})",
+            title = "Sources (${primarySourceCount.coerceAtLeast(1)})",
             subtitle = "Switch bouquet, quality, or backup source without exiting",
+            restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
+            var showOtherRegions by remember(uiState.currentStream?.id) { mutableStateOf(false) }
+
             Column(
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.testTag("player_feed_switcher_sheet")
             ) {
-                resolvedSources.forEach { source ->
+                primarySources.forEach { source ->
                     val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
-                    val cleanTitle = remember(source.stream.name) {
-                        StreamMetadataParser.cleanDisplayTitle(source.stream.name)
-                            .ifBlank { source.stream.name }
-                    }
-                    val dotColor = when (source.archetype) {
-                        BouquetArchetype.SPORTS -> Color(0xFF10B981)
-                        BouquetArchetype.CINEMA -> AmberGold
-                        BouquetArchetype.KIDS -> Color(0xFF38BDF8)
-                        BouquetArchetype.NEWS -> LiveRed
-                        BouquetArchetype.CONTINUOUS_24_7 -> Color(0xFFA78BFA)
-                        BouquetArchetype.REGIONAL -> Color(0xFF94A3B8)
-                    }
+                    TvChannelSourceRow(
+                        source = source,
+                        isCurrent = isCurrent,
+                        showRegionPrefix = false,
+                        onClick = {
+                            activeDrawer = TvDrawerKind.NONE
+                            viewModel.playStream(source.stream, playlist)
+                        }
+                    )
+                }
+
+                if (otherRegionSources.isNotEmpty()) {
                     Surface(
-                        color = if (isCurrent) AmberGold.copy(alpha = 0.16f) else Color(0xFF131D2E),
+                        color = Color(0xFF101C2D),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(
-                            width = if (isCurrent) 1.5.dp else 1.dp,
-                            color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f)
-                        ),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .tvFocusableControl(
+                            .tvFocusableAction(
                                 accentColor = AmberGold,
                                 shape = RoundedCornerShape(12.dp),
+                                onClick = { showOtherRegions = !showOtherRegions }
+                            )
+                            .testTag("player_other_regions_toggle")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Other Regions (${otherRegionSources.size})",
+                                color = Champagne,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Icon(
+                                imageVector = if (showOtherRegions) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                                contentDescription = if (showOtherRegions) {
+                                    "Collapse other regions"
+                                } else {
+                                    "Expand other regions"
+                                },
+                                tint = Champagne,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
+                    if (showOtherRegions) {
+                        otherRegionSources.forEach { source ->
+                            val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
+                            TvChannelSourceRow(
+                                source = source,
+                                isCurrent = isCurrent,
+                                showRegionPrefix = true,
                                 onClick = {
                                     activeDrawer = TvDrawerKind.NONE
                                     viewModel.playStream(source.stream, playlist)
                                 }
                             )
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 12.dp, vertical = 10.dp)
-                        ) {
-                            FramelessChannelLogo(
-                                logoUrl = source.stream.streamIcon,
-                                channelName = source.stream.name,
-                                width = 44.dp,
-                                height = 26.dp,
-                                isPlaying = isCurrent
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = cleanTitle,
-                                    color = if (isCurrent) AmberGold else Color.White,
-                                    fontSize = TV_MIN_BODY_SP.sp,
-                                    fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(6.dp)
-                                            .background(dotColor, CircleShape)
-                                    )
-                                    Text(
-                                        text = source.bouquetName.ifBlank { "Live Bouquet" },
-                                        color = Champagne.copy(alpha = 0.82f),
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f, fill = false)
-                                    )
-                                    if (isCurrent) {
-                                        Text(
-                                            text = "• ON AIR",
-                                            color = LiveRed,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.ExtraBold,
-                                            maxLines = 1
-                                        )
-                                    }
-                                }
-                            }
-                            Column(
-                                horizontalAlignment = Alignment.End,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Surface(
-                                    color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
-                                    shape = RoundedCornerShape(6.dp)
-                                ) {
-                                    Text(
-                                        text = source.qualityBadge ?: "LIVE",
-                                        color = if (isCurrent) Color.Black else AmberGold,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.ExtraBold,
-                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
-                                    )
-                                }
-                                if (!source.codecBadge.isNullOrBlank()) {
-                                    Surface(
-                                        color = Color.White.copy(alpha = 0.08f),
-                                        shape = RoundedCornerShape(5.dp)
-                                    ) {
-                                        Text(
-                                            text = source.codecBadge,
-                                            color = Champagne.copy(alpha = 0.85f),
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                        )
-                                    }
-                                }
-                            }
                         }
                     }
                 }
@@ -1377,6 +1348,7 @@ fun TvPlayerScreen(
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.SPEED,
             title = "Playback Speed",
+            restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
             listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { speed ->
@@ -1394,6 +1366,7 @@ fun TvPlayerScreen(
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.SLEEP,
             title = "Sleep Timer",
+            restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
             listOf<Int?>(null, 15, 30, 45, 60, 90, 120).forEach { mins ->
@@ -1412,6 +1385,7 @@ fun TvPlayerScreen(
             visible = activeDrawer == TvDrawerKind.INFO,
             title = "Stream Info & Settings",
             subtitle = cleanChannelDisplayName(uiState.currentStream?.name.orEmpty()),
+            restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
             val stream = uiState.currentStream
@@ -1872,3 +1846,132 @@ private fun TvDrawerOptionRow(
         }
     }
 }
+
+@Composable
+private fun TvChannelSourceRow(
+    source: ResolvedChannelSource,
+    isCurrent: Boolean,
+    showRegionPrefix: Boolean,
+    onClick: () -> Unit
+) {
+    val cleanTitle = remember(source.stream.name) {
+        StreamMetadataParser.cleanDisplayTitle(source.stream.name)
+            .ifBlank { source.stream.name }
+    }
+    val dotColor = when (source.archetype) {
+        BouquetArchetype.SPORTS -> Color(0xFF10B981)
+        BouquetArchetype.CINEMA -> AmberGold
+        BouquetArchetype.KIDS -> Color(0xFF38BDF8)
+        BouquetArchetype.NEWS -> LiveRed
+        BouquetArchetype.CONTINUOUS_24_7 -> Color(0xFFA78BFA)
+        BouquetArchetype.REGIONAL -> Color(0xFF94A3B8)
+    }
+    val baseBouquet = source.bouquetName.ifBlank { "Live Bouquet" }
+    val bouquetSubtitle = if (showRegionPrefix && source.regionLabel.isNotBlank()) {
+        "${source.regionLabel} • $baseBouquet"
+    } else {
+        baseBouquet
+    }
+    Surface(
+        color = if (isCurrent) AmberGold.copy(alpha = 0.16f) else Color(0xFF131D2E),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(
+            width = if (isCurrent) 1.5.dp else 1.dp,
+            color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f)
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .tvFocusableControl(
+                accentColor = AmberGold,
+                shape = RoundedCornerShape(12.dp),
+                onClick = onClick
+            )
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            FramelessChannelLogo(
+                logoUrl = source.stream.streamIcon,
+                channelName = source.stream.name,
+                width = 44.dp,
+                height = 26.dp,
+                isPlaying = isCurrent
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = cleanTitle,
+                    color = if (isCurrent) AmberGold else Color.White,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = if (isCurrent) FontWeight.ExtraBold else FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(3.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(dotColor, CircleShape)
+                    )
+                    Text(
+                        text = bouquetSubtitle,
+                        color = Champagne.copy(alpha = 0.82f),
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (isCurrent) {
+                        Text(
+                            text = "• ON AIR",
+                            color = LiveRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Surface(
+                    color = if (isCurrent) AmberGold else Color.White.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = source.qualityBadge ?: "LIVE",
+                        color = if (isCurrent) Color.Black else AmberGold,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                    )
+                }
+                if (!source.codecBadge.isNullOrBlank()) {
+                    Surface(
+                        color = Color.White.copy(alpha = 0.08f),
+                        shape = RoundedCornerShape(5.dp)
+                    ) {
+                        Text(
+                            text = source.codecBadge,
+                            color = Champagne.copy(alpha = 0.85f),
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

@@ -54,7 +54,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +71,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
 import com.example.ui.components.SetPlayPinInput
 import com.example.ui.components.SetPlaySearchBar
+import com.example.ui.components.TvModalHost
 import com.example.ui.components.validateNewParentalPin
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CatchupGreen
@@ -81,6 +88,8 @@ import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.tvFocusRegion
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
@@ -91,6 +100,27 @@ import java.security.MessageDigest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.launch
 import org.json.JSONArray
+
+/**
+ * Pure JVM-testable PIN keypad action reducer for Android TV [TvNumericPinPad] (PH-20 Phase 5).
+ * Accepts `"0"`..`"9"` (up to [maxLength]), `"BACK"` (drops last char), and `"CLEAR"` (empties).
+ * Ignores any unrecognized action token.
+ */
+internal fun applyTvPinKeyAction(
+    currentPin: String,
+    action: String,
+    maxLength: Int = 4
+): String {
+    val safeMax = maxLength.coerceAtLeast(0)
+    return when {
+        action == "CLEAR" -> ""
+        action == "BACK" -> if (currentPin.isNotEmpty()) currentPin.dropLast(1) else currentPin
+        action.length == 1 && action[0] in '0'..'9' -> {
+            if (currentPin.length < safeMax) currentPin + action else currentPin
+        }
+        else -> currentPin
+    }
+}
 
 internal fun isDefaultFactoryPinStored(storedPinOrHash: String?): Boolean {
     if (storedPinOrHash.isNullOrBlank() || storedPinOrHash == "0000") return true
@@ -167,8 +197,9 @@ fun ParentalControlsScreen(
         }
     }
 
+    Box(modifier = modifier.fillMaxSize()) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(CinemaDarkBackground)
             .padding(16.dp)
@@ -467,37 +498,129 @@ fun ParentalControlsScreen(
 
     // PIN Verification Gate Dialog whenever Parental Controls are enabled and session is not unlocked
     if (parentalSettings?.isEnabled == true && !isSessionUnlocked) {
-        AlertDialog(
-            onDismissRequest = {
-                pinInput = ""
-                pinError = null
-            },
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Lock, contentDescription = null, tint = AmberGold)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Verify Parental PIN", color = PaleGold, fontWeight = FontWeight.Bold)
+        val submitPinVerification: () -> Unit = {
+            scope.launch {
+                val lockoutSec = SecurityManager.getPinLockoutRemainingSeconds()
+                if (lockoutSec > 0) {
+                    pinError = "Too many failed attempts. Try again in ${lockoutSec}s."
+                    return@launch
                 }
-            },
-            text = {
-                Column {
-                    Text(
-                        "Enter your 4-digit Parental PIN to unlock settings and manage locked categories (Default: 0000):",
-                        color = Champagne,
-                        fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 13.sp
-                    )
-                    Spacer(modifier = Modifier.height(12.dp))
-                    if (isTvEdition) {
-                        TvNumericPinPad(
-                            pin = pinInput,
-                            onPinChange = { updated ->
-                                pinInput = updated
-                                pinError = null
-                            },
-                            errorMessage = pinError,
-                            accentColor = AmberGold
-                        )
+                if (viewModel.repository.verifyParentalPin(pinInput)) {
+                    viewModel.unlockParentalSession()
+                    showPinDialog = false
+                    pinInput = ""
+                    pinError = null
+                } else {
+                    val newLockout = SecurityManager.getPinLockoutRemainingSeconds()
+                    pinError = if (newLockout > 0) {
+                        "PIN locked for ${newLockout}s due to repeated failures."
                     } else {
+                        "Incorrect PIN. Try again."
+                    }
+                }
+            }
+        }
+
+        if (isTvEdition) {
+            TvModalHost(
+                visible = true,
+                title = "Verify Parental PIN",
+                subtitle = "Enter your 4-digit Parental PIN (Default: 0000)",
+                maxWidthDp = 520.dp,
+                allowVerticalScroll = false,
+                modalTestTag = "tv_parental_verify_modal",
+                onDismiss = {
+                    pinInput = ""
+                    pinError = null
+                }
+            ) {
+                TvNumericPinPad(
+                    pin = pinInput,
+                    onPinChange = { updated ->
+                        pinInput = updated
+                        pinError = null
+                    },
+                    errorMessage = pinError,
+                    accentColor = AmberGold
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Champagne.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    pinInput = ""
+                                    pinError = null
+                                }
+                            )
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        ) {
+                            Text("Clear", color = Champagne, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Surface(
+                        color = AmberGold,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = PaleGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = submitPinVerification
+                            )
+                            .testTag("pin_submit_button")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 22.dp)
+                        ) {
+                            Text(
+                                text = "Unlock Settings",
+                                color = DarkGraphite,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = {
+                    pinInput = ""
+                    pinError = null
+                },
+                title = {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.Lock, contentDescription = null, tint = AmberGold)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Verify Parental PIN", color = PaleGold, fontWeight = FontWeight.Bold)
+                    }
+                },
+                text = {
+                    Column {
+                        Text(
+                            "Enter your 4-digit Parental PIN to unlock settings and manage locked categories (Default: 0000):",
+                            color = Champagne,
+                            fontSize = 13.sp
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
                         OutlinedTextField(
                             value = pinInput,
                             onValueChange = { if (it.length <= 4 && it.all(Char::isDigit)) pinInput = it },
@@ -518,53 +641,32 @@ fun ParentalControlsScreen(
                                 .testTag("pin_input_field")
                         )
                     }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        scope.launch {
-                            val lockoutSec = SecurityManager.getPinLockoutRemainingSeconds()
-                            if (lockoutSec > 0) {
-                                pinError = "Too many failed attempts. Try again in ${lockoutSec}s."
-                                return@launch
-                            }
-                            if (viewModel.repository.verifyParentalPin(pinInput)) {
-                                viewModel.unlockParentalSession()
-                                showPinDialog = false
-                                pinInput = ""
-                                pinError = null
-                            } else {
-                                val newLockout = SecurityManager.getPinLockoutRemainingSeconds()
-                                pinError = if (newLockout > 0) {
-                                    "PIN locked for ${newLockout}s due to repeated failures."
-                                } else {
-                                    "Incorrect PIN. Try again."
-                                }
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AmberGold,
-                        contentColor = DarkGraphite
-                    ),
-                    modifier = Modifier.testTag("pin_submit_button")
-                ) {
-                    Text("Unlock Settings", color = DarkGraphite, fontWeight = FontWeight.ExtraBold)
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        pinInput = ""
-                        pinError = null
+                },
+                confirmButton = {
+                    Button(
+                        onClick = submitPinVerification,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = AmberGold,
+                            contentColor = DarkGraphite
+                        ),
+                        modifier = Modifier.testTag("pin_submit_button")
+                    ) {
+                        Text("Unlock Settings", color = DarkGraphite, fontWeight = FontWeight.ExtraBold)
                     }
-                ) {
-                    Text("Clear", color = Champagne)
-                }
-            },
-            containerColor = MetalCharcoal
-        )
+                },
+                dismissButton = {
+                    TextButton(
+                        onClick = {
+                            pinInput = ""
+                            pinError = null
+                        }
+                    ) {
+                        Text("Clear", color = Champagne)
+                    }
+                },
+                containerColor = MetalCharcoal
+            )
+        }
     }
 
     // Change PIN Dialog
@@ -574,31 +676,130 @@ fun ParentalControlsScreen(
         var pinValidationError by remember { mutableStateOf<String?>(null) }
         var tvConfirmStep by remember { mutableStateOf(false) }
 
-        AlertDialog(
-            onDismissRequest = { showChangePinDialog = false },
-            title = {
-                Text(
-                    text = if (isTvEdition && tvConfirmStep) "Confirm 4-Digit PIN" else "Set New 4-Digit PIN",
-                    color = TextPrimary,
-                    fontWeight = FontWeight.Bold
-                )
-            },
-            text = {
-                if (isTvEdition) {
-                    TvNumericPinPad(
-                        pin = if (tvConfirmStep) confirmPin else newPin,
-                        onPinChange = { updated ->
-                            pinValidationError = null
-                            if (tvConfirmStep) {
-                                confirmPin = updated
-                            } else {
-                                newPin = updated
-                            }
-                        },
-                        errorMessage = pinValidationError,
-                        accentColor = AmberGold
-                    )
+        if (isTvEdition) {
+            TvModalHost(
+                visible = true,
+                title = if (tvConfirmStep) "Confirm 4-Digit PIN" else "Set New 4-Digit PIN",
+                subtitle = if (tvConfirmStep) {
+                    "Re-enter your 4-digit PIN to confirm"
                 } else {
+                    "Use D-Pad or numeric remote keys"
+                },
+                maxWidthDp = 520.dp,
+                allowVerticalScroll = false,
+                modalTestTag = "tv_parental_change_pin_modal",
+                onDismiss = { showChangePinDialog = false }
+            ) {
+                TvNumericPinPad(
+                    pin = if (tvConfirmStep) confirmPin else newPin,
+                    onPinChange = { updated ->
+                        pinValidationError = null
+                        if (tvConfirmStep) {
+                            confirmPin = updated
+                        } else {
+                            newPin = updated
+                        }
+                    },
+                    errorMessage = pinValidationError,
+                    accentColor = AmberGold
+                )
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        color = CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Champagne.copy(alpha = 0.25f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    if (tvConfirmStep) {
+                                        tvConfirmStep = false
+                                        confirmPin = ""
+                                        pinValidationError = null
+                                    } else {
+                                        showChangePinDialog = false
+                                    }
+                                }
+                            )
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        ) {
+                            Text(
+                                text = if (tvConfirmStep) "Back" else "Cancel",
+                                color = TextSecondary,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = AmberGold,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = PaleGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    if (!tvConfirmStep) {
+                                        if (newPin.length != 4 || !newPin.all(Char::isDigit)) {
+                                            pinValidationError = "Enter a 4-digit PIN"
+                                        } else {
+                                            pinValidationError = null
+                                            tvConfirmStep = true
+                                        }
+                                    } else {
+                                        val validationError = validateNewParentalPin(newPin, confirmPin)
+                                        if (validationError != null) {
+                                            pinValidationError = validationError
+                                        } else {
+                                            scope.launch {
+                                                viewModel.repository.updateParentalPin(newPin)
+                                                showChangePinDialog = false
+                                            }
+                                        }
+                                    }
+                                }
+                            )
+                            .testTag("save_new_pin_btn")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 22.dp)
+                        ) {
+                            Text(
+                                text = if (!tvConfirmStep) "Next" else "Save PIN",
+                                color = DarkGraphite,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
+                }
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = { showChangePinDialog = false },
+                title = {
+                    Text(
+                        text = "Set New 4-Digit PIN",
+                        color = TextPrimary,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         SetPlayPinInput(
                             pin = newPin,
@@ -627,19 +828,10 @@ fun ParentalControlsScreen(
                             )
                         }
                     }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (isTvEdition && !tvConfirmStep) {
-                            if (newPin.length != 4 || !newPin.all(Char::isDigit)) {
-                                pinValidationError = "Enter a 4-digit PIN"
-                            } else {
-                                pinValidationError = null
-                                tvConfirmStep = true
-                            }
-                        } else {
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
                             val validationError = validateNewParentalPin(newPin, confirmPin)
                             if (validationError != null) {
                                 pinValidationError = validationError
@@ -649,40 +841,32 @@ fun ParentalControlsScreen(
                                     showChangePinDialog = false
                                 }
                             }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = AmberGold, contentColor = DarkGraphite),
-                    modifier = Modifier.testTag("save_new_pin_btn")
-                ) {
-                    Text(
-                        text = if (isTvEdition && !tvConfirmStep) "Next" else "Save PIN",
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = {
-                        if (isTvEdition && tvConfirmStep) {
-                            tvConfirmStep = false
-                            confirmPin = ""
-                            pinValidationError = null
-                        } else {
-                            showChangePinDialog = false
-                        }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = AmberGold, contentColor = DarkGraphite),
+                        modifier = Modifier.testTag("save_new_pin_btn")
+                    ) {
+                        Text(
+                            text = "Save PIN",
+                            fontWeight = FontWeight.Bold
+                        )
                     }
-                ) {
-                    Text(if (isTvEdition && tvConfirmStep) "Back" else "Cancel", color = TextSecondary)
-                }
-            },
-            containerColor = CinemaSurface
-        )
+                },
+                dismissButton = {
+                    TextButton(onClick = { showChangePinDialog = false }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                },
+                containerColor = CinemaSurface
+            )
+        }
+    }
     }
 }
 
 /**
- * Reusable D-Pad-native 3x4 Numeric PIN Keypad for Android TV (ADR-008).
- * Lets TV users enter 4-digit parental PINs with 4 D-pad clicks without opening the full IME keyboard.
+ * Reusable D-Pad-native 3x4 Numeric PIN Keypad for Android TV (ADR-008 / PH-20 Phase 5).
+ * Lets TV users enter 4-digit parental PINs with 4 D-pad clicks or physical remote numeric keys
+ * without opening the full IME keyboard.
  */
 @Composable
 fun TvNumericPinPad(
@@ -694,6 +878,7 @@ fun TvNumericPinPad(
     accentColor: Color = AmberGold,
     onPinComplete: ((String) -> Unit)? = null
 ) {
+    val padFocusRequester = remember { FocusRequester() }
     val rows = remember {
         listOf(
             listOf("1", "2", "3"),
@@ -706,6 +891,39 @@ fun TvNumericPinPad(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .tvFocusRegion(padFocusRequester)
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) {
+                    false
+                } else {
+                    val remoteAction = when (keyEvent.key) {
+                        Key.Zero, Key.NumPad0 -> "0"
+                        Key.One, Key.NumPad1 -> "1"
+                        Key.Two, Key.NumPad2 -> "2"
+                        Key.Three, Key.NumPad3 -> "3"
+                        Key.Four, Key.NumPad4 -> "4"
+                        Key.Five, Key.NumPad5 -> "5"
+                        Key.Six, Key.NumPad6 -> "6"
+                        Key.Seven, Key.NumPad7 -> "7"
+                        Key.Eight, Key.NumPad8 -> "8"
+                        Key.Nine, Key.NumPad9 -> "9"
+                        Key.Backspace, Key.Delete -> "BACK"
+                        else -> null
+                    }
+                    if (remoteAction != null) {
+                        val updated = applyTvPinKeyAction(pin, remoteAction, maxLength)
+                        if (updated != pin) {
+                            onPinChange(updated)
+                            if (remoteAction != "BACK" && updated.length == maxLength) {
+                                onPinComplete?.invoke(updated)
+                            }
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
             .testTag("tv_numeric_pin_pad"),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -791,21 +1009,11 @@ fun TvNumericPinPad(
                                 shape = keyShape,
                                 focusedScale = 1.05f,
                                 onClick = {
-                                    when {
-                                        isClear -> onPinChange("")
-                                        isBack -> {
-                                            if (pin.isNotEmpty()) {
-                                                onPinChange(pin.dropLast(1))
-                                            }
-                                        }
-                                        else -> {
-                                            if (pin.length < maxLength) {
-                                                val updated = pin + key
-                                                onPinChange(updated)
-                                                if (updated.length == maxLength) {
-                                                    onPinComplete?.invoke(updated)
-                                                }
-                                            }
+                                    val updated = applyTvPinKeyAction(pin, key, maxLength)
+                                    if (updated != pin) {
+                                        onPinChange(updated)
+                                        if (!isClear && !isBack && updated.length == maxLength) {
+                                            onPinComplete?.invoke(updated)
                                         }
                                     }
                                 }

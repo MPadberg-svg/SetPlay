@@ -70,6 +70,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -87,7 +89,9 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.repository.IptvRepository
 import com.example.ui.components.SetPlayOutlinedTextField
+import com.example.ui.components.TvModalHost
 import com.example.ui.components.TvRightSideDrawer
+import com.example.ui.theme.AmberGold
 import com.example.ui.theme.CatchupGreen
 import com.example.ui.theme.CinemaDarkBackground
 import com.example.ui.theme.CinemaSurface
@@ -99,6 +103,7 @@ import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TextMuted
 import com.example.ui.theme.TextPrimary
 import com.example.ui.theme.TextSecondary
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import android.content.Context
 import com.example.player.core.PlayerTrackManager
@@ -144,6 +149,8 @@ fun PlaylistsScreen(
     var showTvSyncGuideHint by remember { mutableStateOf(false) }
     var showTvLanguageDrawer by remember { mutableStateOf(false) }
     var showTvBufferDrawer by remember { mutableStateOf(false) }
+    val vodLanguageDrawerTriggerFocusRequester = remember { FocusRequester() }
+    val playbackBufferDrawerTriggerFocusRequester = remember { FocusRequester() }
 
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
@@ -462,7 +469,8 @@ fun PlaylistsScreen(
                         onSelectLanguage = { code ->
                             IptvRepository.setPreferredVodLanguage(context, code)
                         },
-                        onOpenTvDrawer = { showTvLanguageDrawer = true }
+                        onOpenTvDrawer = { showTvLanguageDrawer = true },
+                        drawerTriggerFocusRequester = vodLanguageDrawerTriggerFocusRequester
                     )
                 }
 
@@ -476,6 +484,7 @@ fun PlaylistsScreen(
                         },
                         isTvEdition = isTvEdition,
                         onOpenTvBufferDrawer = { showTvBufferDrawer = true },
+                        drawerTriggerFocusRequester = playbackBufferDrawerTriggerFocusRequester,
                         backgroundLiveAudioEnabled = backgroundLiveAudioEnabled,
                         onToggleBackgroundLiveAudio = { enabled ->
                             PlayerTrackManager.setBackgroundLiveAudioEnabled(playerPrefs, enabled)
@@ -497,6 +506,7 @@ fun PlaylistsScreen(
             visible = showTvLanguageDrawer,
             title = "Preferred VOD Language",
             subtitle = "Prioritize matching audio & subtitles in Movies and Series",
+            restoreFocusRequester = vodLanguageDrawerTriggerFocusRequester,
             onDismiss = { showTvLanguageDrawer = false }
         ) {
             PreferredVodLanguageDrawerOptions(
@@ -512,6 +522,7 @@ fun PlaylistsScreen(
             visible = showTvBufferDrawer,
             title = "Live Buffer Profile",
             subtitle = "Balance channel switching latency vs 4K stream stability",
+            restoreFocusRequester = playbackBufferDrawerTriggerFocusRequester,
             onDismiss = { showTvBufferDrawer = false }
         ) {
             PlaybackBufferProfileDrawerOptions(
@@ -523,7 +534,6 @@ fun PlaylistsScreen(
                 }
             )
         }
-    }
     }
 
     // Add Account Modal Dialog
@@ -585,37 +595,119 @@ fun PlaylistsScreen(
 
     // Delete Confirmation Dialog
     deletingPlaylist?.let { target ->
-        AlertDialog(
-            onDismissRequest = { deletingPlaylist = null },
-            title = {
-                Text("Remove Account?", color = TextPrimary, fontWeight = FontWeight.Bold)
-            },
-            text = {
+        if (isTvEdition) {
+            val cancelDeleteFocusRequester = remember { FocusRequester() }
+            TvModalHost(
+                visible = true,
+                title = "Remove Account?",
+                subtitle = target.name,
+                maxWidthDp = 540.dp,
+                allowVerticalScroll = false,
+                initialFocusRequester = cancelDeleteFocusRequester,
+                modalTestTag = "tv_delete_playlist_modal",
+                onDismiss = { deletingPlaylist = null }
+            ) {
                 Text(
-                    "Are you sure you want to remove \"${target.name}\" (${target.serverUrl})? All cached categories, channels, and favorites for this account will be deleted from the device.",
+                    text = "Are you sure you want to remove \"${target.name}\" (${target.serverUrl})? All cached categories, channels, and favorites for this account will be deleted from the device.",
                     color = TextSecondary,
-                    fontSize = 13.sp
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    lineHeight = 20.sp
                 )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        viewModel.deletePlaylist(target.id)
-                        deletingPlaylist = null
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = LiveRed, contentColor = Color.White),
-                    modifier = Modifier.testTag("confirm_delete_playlist_btn")
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Delete Account", fontWeight = FontWeight.Bold)
+                    Surface(
+                        color = CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .focusRequester(cancelDeleteFocusRequester)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = { deletingPlaylist = null }
+                            )
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 22.dp)
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                color = TextPrimary,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = LiveRed,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    viewModel.deletePlaylist(target.id)
+                                    deletingPlaylist = null
+                                }
+                            )
+                            .testTag("confirm_delete_playlist_btn")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 22.dp)
+                        ) {
+                            Text(
+                                text = "Delete Account",
+                                color = Color.White,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+                    }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { deletingPlaylist = null }) {
-                    Text("Cancel", color = TextSecondary)
-                }
-            },
-            containerColor = CinemaSurface
-        )
+            }
+        } else {
+            AlertDialog(
+                onDismissRequest = { deletingPlaylist = null },
+                title = {
+                    Text("Remove Account?", color = TextPrimary, fontWeight = FontWeight.Bold)
+                },
+                text = {
+                    Text(
+                        "Are you sure you want to remove \"${target.name}\" (${target.serverUrl})? All cached categories, channels, and favorites for this account will be deleted from the device.",
+                        color = TextSecondary,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            viewModel.deletePlaylist(target.id)
+                            deletingPlaylist = null
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = LiveRed, contentColor = Color.White),
+                        modifier = Modifier.testTag("confirm_delete_playlist_btn")
+                    ) {
+                        Text("Delete Account", fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { deletingPlaylist = null }) {
+                        Text("Cancel", color = TextSecondary)
+                    }
+                },
+                containerColor = CinemaSurface
+            )
+        }
+    }
     }
 }
 
@@ -1373,114 +1465,248 @@ private fun AccountFormDialog(
     var serverUrl by remember { mutableStateOf(initialUrl) }
     var username by remember { mutableStateOf(initialUser) }
     var password by remember { mutableStateOf(initialPass) }
+    val canSubmit = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title, color = TextPrimary, fontWeight = FontWeight.Bold) },
-        text = {
+    if (isTvEdition) {
+        TvModalHost(
+            visible = true,
+            title = title,
+            subtitle = "Tip: Pair your phone via TV QR Sync to skip remote typing",
+            maxWidthDp = 720.dp,
+            allowVerticalScroll = true,
+            modalTestTag = "tv_account_form_modal",
+            onDismiss = onDismiss
+        ) {
             Column(
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-                modifier = Modifier.imePadding()
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
             ) {
-                if (isTvEdition) {
-                    Surface(
-                        color = NeonCyan.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(0.8.dp, NeonCyan.copy(alpha = 0.45f)),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
-                        ) {
-                            Icon(Icons.Default.QrCode2, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(15.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = "Tip: Pair your phone via TV QR Sync to skip remote typing",
-                                color = NeonCyan,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        SetPlayOutlinedTextField(
+                            value = name,
+                            onValueChange = { name = it },
+                            label = "Account Name",
+                            placeholder = "e.g. Main Xtream Account",
+                            required = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            modifier = Modifier.testTag("dialog_account_name_input")
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        SetPlayOutlinedTextField(
+                            value = serverUrl,
+                            onValueChange = { serverUrl = it },
+                            label = "Server URL",
+                            placeholder = "http://example.com:8080",
+                            helperText = "Example: http://server.example:8080",
+                            required = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Uri,
+                                imeAction = ImeAction.Next
+                            ),
+                            modifier = Modifier.testTag("dialog_server_url_input")
+                        )
                     }
                 }
 
-                SetPlayOutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it },
-                    label = "Account Name",
-                    placeholder = "e.g. Main Xtream Account",
-                    required = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    modifier = Modifier.testTag("dialog_account_name_input")
-                )
-                SetPlayOutlinedTextField(
-                    value = serverUrl,
-                    onValueChange = { serverUrl = it },
-                    label = "Server URL",
-                    placeholder = "http://example.com:8080",
-                    helperText = "Example: http://server.example:8080",
-                    required = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Uri,
-                        imeAction = ImeAction.Next
-                    ),
-                    modifier = Modifier.testTag("dialog_server_url_input")
-                )
-                SetPlayOutlinedTextField(
-                    value = username,
-                    onValueChange = { username = it },
-                    label = "Username",
-                    required = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    modifier = Modifier.testTag("dialog_username_input")
-                )
-                SetPlayOutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = "Password",
-                    required = true,
-                    isPassword = true,
-                    keyboardOptions = KeyboardOptions(
-                        keyboardType = KeyboardType.Password,
-                        imeAction = ImeAction.Done
-                    ),
-                    modifier = Modifier.testTag("dialog_password_input")
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        SetPlayOutlinedTextField(
+                            value = username,
+                            onValueChange = { username = it },
+                            label = "Username",
+                            required = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                            modifier = Modifier.testTag("dialog_username_input")
+                        )
+                    }
+                    Box(modifier = Modifier.weight(1f)) {
+                        SetPlayOutlinedTextField(
+                            value = password,
+                            onValueChange = { password = it },
+                            label = "Password",
+                            required = true,
+                            isPassword = true,
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done
+                            ),
+                            modifier = Modifier.testTag("dialog_password_input")
+                        )
+                    }
+                }
 
                 ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
 
-                OutlinedButton(
-                    onClick = { onTestConnection(serverUrl, username, password) },
-                    enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("dialog_test_connection_btn")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Test Connection", color = NeonCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Surface(
+                        color = NeonCyan.copy(alpha = if (canSubmit) 0.14f else 0.06f),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = if (canSubmit) 0.55f else 0.22f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = NeonCyan,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    if (canSubmit) onTestConnection(serverUrl, username, password)
+                                }
+                            )
+                            .testTag("dialog_test_connection_btn")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 16.dp)
+                        ) {
+                            Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+                            Text("Test Connection", color = NeonCyan, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Surface(
+                        color = CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.20f)),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = onDismiss
+                            )
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 20.dp)
+                        ) {
+                            Text("Cancel", color = TextSecondary, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+
+                    Surface(
+                        color = if (canSubmit) NeonCyan else NeonCyan.copy(alpha = 0.30f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = {
+                                    if (canSubmit) onConfirm(name, serverUrl, username, password)
+                                }
+                            )
+                            .testTag("dialog_save_account_btn")
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(horizontal = 22.dp)
+                        ) {
+                            Text(confirmButtonText, color = Color.Black, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.ExtraBold)
+                        }
+                    }
                 }
             }
-        },
-        confirmButton = {
-            Button(
-                onClick = { onConfirm(name, serverUrl, username, password) },
-                enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
-                colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
-                modifier = Modifier.testTag("dialog_save_account_btn")
-            ) {
-                Text(confirmButtonText, fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Cancel", color = TextSecondary)
-            }
-        },
-        containerColor = CinemaSurface
-    )
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text(title, color = TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.imePadding()
+                ) {
+                    SetPlayOutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = "Account Name",
+                        placeholder = "e.g. Main Xtream Account",
+                        required = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.testTag("dialog_account_name_input")
+                    )
+                    SetPlayOutlinedTextField(
+                        value = serverUrl,
+                        onValueChange = { serverUrl = it },
+                        label = "Server URL",
+                        placeholder = "http://example.com:8080",
+                        helperText = "Example: http://server.example:8080",
+                        required = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Uri,
+                            imeAction = ImeAction.Next
+                        ),
+                        modifier = Modifier.testTag("dialog_server_url_input")
+                    )
+                    SetPlayOutlinedTextField(
+                        value = username,
+                        onValueChange = { username = it },
+                        label = "Username",
+                        required = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        modifier = Modifier.testTag("dialog_username_input")
+                    )
+                    SetPlayOutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = "Password",
+                        required = true,
+                        isPassword = true,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            imeAction = ImeAction.Done
+                        ),
+                        modifier = Modifier.testTag("dialog_password_input")
+                    )
+
+                    ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
+
+                    OutlinedButton(
+                        onClick = { onTestConnection(serverUrl, username, password) },
+                        enabled = canSubmit,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("dialog_test_connection_btn")
+                    ) {
+                        Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Test Connection", color = NeonCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = { onConfirm(name, serverUrl, username, password) },
+                    enabled = canSubmit,
+                    colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
+                    modifier = Modifier.testTag("dialog_save_account_btn")
+                ) {
+                    Text(confirmButtonText, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = onDismiss) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            },
+            containerColor = CinemaSurface
+        )
+    }
 }
 
 fun formatExpirationDate(expEpochSeconds: String): String {
@@ -1582,6 +1808,7 @@ internal fun PreferredVodLanguageCard(
     isTvEdition: Boolean,
     onSelectLanguage: (String) -> Unit,
     onOpenTvDrawer: (() -> Unit)? = null,
+    drawerTriggerFocusRequester: FocusRequester? = null,
     modifier: Modifier = Modifier
 ) {
     val normalizedSelected = VodGroupingNormalizer.normalizePreferredVodLanguageCode(selectedCode)
@@ -1652,6 +1879,13 @@ internal fun PreferredVodLanguageCard(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
                         modifier = Modifier
+                            .then(
+                                if (drawerTriggerFocusRequester != null) {
+                                    Modifier.focusRequester(drawerTriggerFocusRequester)
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .tvFocusableControl(
                                 accentColor = NeonCyan,
                                 shape = RoundedCornerShape(10.dp),
@@ -1803,6 +2037,7 @@ internal fun PlaybackSettingsCard(
     onSelectBufferProfile: (BufferProfile) -> Unit,
     isTvEdition: Boolean,
     onOpenTvBufferDrawer: (() -> Unit)? = null,
+    drawerTriggerFocusRequester: FocusRequester? = null,
     backgroundLiveAudioEnabled: Boolean = false,
     onToggleBackgroundLiveAudio: (Boolean) -> Unit = {}
 ) {
@@ -1874,6 +2109,13 @@ internal fun PlaybackSettingsCard(
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
                         modifier = Modifier
+                            .then(
+                                if (drawerTriggerFocusRequester != null) {
+                                    Modifier.focusRequester(drawerTriggerFocusRequester)
+                                } else {
+                                    Modifier
+                                }
+                            )
                             .tvFocusableControl(
                                 accentColor = NeonCyan,
                                 shape = RoundedCornerShape(10.dp),

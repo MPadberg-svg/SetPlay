@@ -27,15 +27,15 @@ class TvConsoleAndV214ReleaseTest {
     }
 
     @Test
-    fun `gradle properties cuts AND v2_16_0 with versionCode 41`() {
+    fun `gradle properties cuts AND v2_17_1 with versionCode 43`() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=41 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=41")
+            "Expected SETPLAY_VERSION_CODE=43 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=43")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.16.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.16.0")
+            "Expected SETPLAY_VERSION_NAME=2.17.1 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.17.1")
         )
     }
 
@@ -108,8 +108,8 @@ class TvConsoleAndV214ReleaseTest {
                 tvScreenSlice.contains("onToggleSortMode = onToggleSortMode")
         )
         assertTrue(
-            "Expected MD-4 8-tile TvEightDayDateRibbon and media key stepping in TvKickoffStadiumScreen",
-            tvScreenSlice.contains("TvEightDayDateRibbon(") &&
+            "Expected PH-20 7-day TvSevenDayDateStrip and media key stepping in TvKickoffStadiumScreen",
+            tvScreenSlice.contains("TvSevenDayDateStrip(") &&
                 tvScreenSlice.contains("KeyEvent.KEYCODE_MEDIA_PREVIOUS") &&
                 tvScreenSlice.contains("KeyEvent.KEYCODE_MEDIA_NEXT")
         )
@@ -119,17 +119,22 @@ class TvConsoleAndV214ReleaseTest {
                 tvScreenSlice.contains("onToggleTournamentPinned(section.tournamentId)")
         )
         assertTrue(
-            "Expected BW-4 focusRestorer() on TV match grid and Studio Deck",
+            "Expected focusRestorer() on full-width TV match grid and 7-day strip",
             tvScreenSlice.contains(".focusRestorer()")
+        )
+        assertFalse(
+            "Expected removed 40% TvLiveMatchStudioDock preview pane in TvKickoffStadiumScreen",
+            tvScreenSlice.contains("TvLiveMatchStudioDock(")
         )
 
         val tvCardSlice = homeSrc
             .substringAfter("internal fun TvWidescreenMatchGridCard(")
-            .substringBefore("private fun TvLiveMatchStudioDock(")
+            .substringBefore("private fun PulsingLiveDot(")
         assertTrue(
-            "Expected MC-4 outer card to use tvFocusableAction with onLongPress quick-tune",
+            "Expected outer TV match card to use tvFocusableAction with direct 1-click onWatchClick and Long-Press channel picker",
             tvCardSlice.contains(".tvFocusableAction(") &&
-                tvCardSlice.contains("onLongPress = if (canQuickTune) onWatchClick else null")
+                tvCardSlice.contains("onClick = onWatchClick") &&
+                tvCardSlice.contains("onLongPress = onOpenChannelPicker")
         )
         assertFalse(
             "Expected ZERO nested .clickable focus trap inside TvWidescreenMatchGridCard",

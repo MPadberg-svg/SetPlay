@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -80,6 +81,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
@@ -90,14 +92,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import coil.compose.AsyncImage
 import com.example.data.model.CategoryEntity
 import com.example.data.model.GroupedVodStream
 import com.example.data.model.StreamEntity
 import com.example.data.model.VodCollectionEntity
 import com.example.data.model.VodGroupingNormalizer
+import com.example.ui.components.TvModalHost
+import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.LiveRed
@@ -107,6 +109,7 @@ import com.example.ui.theme.PaleGold
 import com.example.ui.theme.SeriesForestSurface
 import com.example.ui.theme.SeriesPineBase
 import com.example.ui.theme.luxuryFocusableCard
+import com.example.ui.theme.tvFocusRegion
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
 import java.util.Locale
@@ -712,91 +715,68 @@ internal fun TvVodCategoryOverlayDialog(
         )
     }
 
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(
-            usePlatformDefaultWidth = false,
-            decorFitsSystemWindows = false
-        )
+    TvModalHost(
+        visible = true,
+        title = if (isMovies) "Movie Categories" else "Series Categories",
+        subtitle = "$filteredCount of ${categories.size} categories • Use D-Pad to browse",
+        maxWidthFraction = 0.84f,
+        maxWidthDp = 880.dp,
+        allowVerticalScroll = false,
+        modalTestTag = "tv_vod_categories_dialog",
+        onDismiss = onDismiss
     ) {
-        Box(
+        Column(
             modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.72f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                ),
-            contentAlignment = Alignment.Center
+                .fillMaxWidth()
+                .clip(panelShape)
+                .background(panelGradient)
+                .border(1.2.dp, sectionHighlight.copy(alpha = 0.55f), panelShape)
+                .padding(18.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth(0.78f)
-                    .fillMaxHeight(0.84f)
-                    .clip(panelShape)
-                    .background(panelGradient)
-                    .border(1.2.dp, sectionHighlight.copy(alpha = 0.55f), panelShape)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    )
-                    .padding(22.dp)
-                    .testTag("tv_vod_categories_dialog")
+            // Section-themed quick header strip preserving `tv_categories_close_btn`
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                // Header: Title + Count + Close Button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column {
-                        Text(
-                            text = if (isMovies) "Movie Categories" else "Series Categories",
-                            color = Color.White,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.ExtraBold
-                        )
-                        Text(
-                            text = "$filteredCount of ${categories.size} categories • Use D-Pad to browse",
-                            color = sectionHighlight.copy(alpha = 0.85f),
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    }
+                Text(
+                    text = if (isMovies) "Browse Movie Categories" else "Browse Series Categories",
+                    color = sectionHighlight.copy(alpha = 0.90f),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
 
-                    Surface(
-                        color = Color.White.copy(alpha = 0.10f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f)),
-                        modifier = Modifier
-                            .tvFocusablePill(
-                                accentColor = sectionHighlight,
-                                onClick = onDismiss
-                            )
-                            .testTag("tv_categories_close_btn")
+                Surface(
+                    color = Color.White.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .tvFocusablePill(
+                            accentColor = sectionHighlight,
+                            onClick = onDismiss
+                        )
+                        .testTag("tv_categories_close_btn")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = "Close Categories",
-                                tint = Color.White,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Text(
-                                text = "Close",
-                                color = Color.White,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close Categories",
+                            tint = Color.White,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "Close",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
                     }
                 }
+            }
 
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -944,7 +924,10 @@ internal fun TvVodCategoryOverlayDialog(
                 // Widescreen 2-Column 4-Bucket D-Pad Category Grid with Language Pills
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = 340.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     contentPadding = PaddingValues(bottom = 8.dp)
@@ -1082,7 +1065,6 @@ internal fun TvVodCategoryOverlayDialog(
             }
         }
     }
-}
 
 /**
  * Top ~38% Dynamic 10-Foot Live Preview Stage for Android TV Discovery Home.
@@ -1357,8 +1339,11 @@ internal fun TvContinueWatchingShelfRow(
 
         Spacer(modifier = Modifier.height(10.dp))
 
+        val shelfFocusRequester = remember { FocusRequester() }
         LazyRow(
-            modifier = Modifier.focusRestorer(),
+            modifier = Modifier
+                .tvFocusRegion(shelfFocusRequester)
+                .focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -1584,9 +1569,12 @@ internal fun TvDiscoveryShelfRow(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        val shelfFocusRequester = remember { FocusRequester() }
         LazyRow(
             state = rowState,
-            modifier = Modifier.focusRestorer(),
+            modifier = Modifier
+                .tvFocusRegion(shelfFocusRequester)
+                .focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -1844,91 +1832,70 @@ internal fun TvVersionSelectorDrawer(
     onSelectVersion: (StreamEntity) -> Unit,
     onDismiss: () -> Unit
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+    TvRightSideDrawer(
+        visible = true,
+        title = "Select Version ($totalCount)",
+        subtitle = "Grouped by language • Press OK to switch",
+        widthDp = 440.dp,
+        enableVerticalScroll = false,
+        onDismiss = onDismiss
     ) {
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.68f))
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onDismiss
-                )
+                .testTag("${tagPrefix}_tv_drawer")
         ) {
-            Surface(
-                color = sectionBaseBg.copy(alpha = 0.98f),
-                shape = RoundedCornerShape(topStart = 22.dp, bottomStart = 22.dp),
-                border = BorderStroke(1.2.dp, sectionHighlight.copy(alpha = 0.45f)),
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .fillMaxHeight()
-                    .width(440.dp)
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = {}
-                    )
-                    .testTag("${tagPrefix}_tv_drawer")
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 20.dp, vertical = 18.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Translate,
-                                contentDescription = null,
-                                tint = sectionHighlight,
-                                modifier = Modifier.size(22.dp)
-                            )
-                            Text(
-                                text = "Select Version ($totalCount)",
-                                color = Color.White,
-                                fontSize = 19.sp,
-                                fontWeight = FontWeight.ExtraBold
-                            )
-                        }
+                    Icon(
+                        imageVector = Icons.Default.Translate,
+                        contentDescription = null,
+                        tint = sectionHighlight,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Text(
+                        text = "$totalCount available streams",
+                        color = Champagne,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
 
-                        Surface(
-                            color = sectionSurface.copy(alpha = 0.90f),
+                Surface(
+                    color = sectionSurface.copy(alpha = 0.90f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.18f)),
+                    modifier = Modifier
+                        .size(48.dp)
+                        .tvFocusableControl(
+                            accentColor = sectionHighlight,
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.18f)),
-                            modifier = Modifier
-                                .size(38.dp)
-                                .tvFocusableControl(
-                                    accentColor = sectionHighlight,
-                                    shape = RoundedCornerShape(12.dp),
-                                    focusedScale = 1.08f,
-                                    onClick = onDismiss
-                                )
-                                .testTag("${tagPrefix}_tv_drawer_close")
-                        ) {
-                            Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Close Version Drawer",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
+                            focusedScale = 1.06f,
+                            onClick = onDismiss
+                        )
+                        .testTag("${tagPrefix}_tv_drawer_close")
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Close Version Drawer",
+                            tint = Color.White,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
+                }
+            }
 
-                    Spacer(modifier = Modifier.height(10.dp))
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
-                    Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+            Spacer(modifier = Modifier.height(10.dp))
 
                     LazyColumn(
                         modifier = Modifier
@@ -2068,8 +2035,6 @@ internal fun TvVersionSelectorDrawer(
                 }
             }
         }
-    }
-}
 
 /**
  * 10-Foot Android TV "Franchises & Collections" Horizontal Shelf for Movies Discovery Home.
@@ -2134,8 +2099,11 @@ internal fun TvCollectionsShelfRow(
 
         Spacer(modifier = Modifier.height(6.dp))
 
+        val shelfFocusRequester = remember { FocusRequester() }
         LazyRow(
-            modifier = Modifier.focusRestorer(),
+            modifier = Modifier
+                .tvFocusRegion(shelfFocusRequester)
+                .focusRestorer(),
             contentPadding = PaddingValues(horizontal = 20.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(14.dp)
         ) {

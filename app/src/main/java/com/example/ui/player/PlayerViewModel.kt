@@ -124,11 +124,32 @@ data class ResolvedChannelSource(
     val qualityBadge: String?,
     val codecBadge: String?,
     val isCurrent: Boolean,
-    val isSameBouquet: Boolean
+    val isSameBouquet: Boolean,
+    val regionKey: StreamMetadataParser.ChannelRegionKey = StreamMetadataParser.ChannelRegionKey.UNKNOWN,
+    val regionLabel: String = regionKey.shortLabel
+)
+
+internal data class PartitionedChannelSources(
+    val primarySources: List<ResolvedChannelSource>,
+    val otherRegionSources: List<ResolvedChannelSource>
 )
 
 private val CODEC_HEVC_REGEX = Regex("""\b(hevc|h\.?265|x265)\b""", RegexOption.IGNORE_CASE)
 private val CODEC_FPS_REGEX = Regex("""\b(50|60)\s*fps\b""", RegexOption.IGNORE_CASE)
+
+private fun channelQualityRank(streamName: String): Int {
+    val badge = (StreamMetadataParser.extractQualityBadge(streamName)
+        ?: StreamMetadataParser.extractCompactQualityBadge(streamName))
+        .orEmpty()
+        .uppercase(Locale.ROOT)
+    return when {
+        badge.contains("4K") || badge.contains("UHD") || badge.contains("2160") -> 4
+        badge.contains("FHD") || badge.contains("1080") -> 3
+        badge.contains("HD") || badge.contains("720") -> 2
+        badge.contains("SD") -> 1
+        else -> 0
+    }
+}
 
 internal fun extractChannelCodecBadge(rawName: String): String? {
     if (rawName.isBlank()) return null
@@ -168,19 +189,8 @@ internal fun resolveAlternateQualityFeedsPure(
         }
 
     return matched.sortedWith(
-        compareByDescending<StreamEntity> { stream ->
-            val badge = (StreamMetadataParser.extractQualityBadge(stream.name)
-                ?: StreamMetadataParser.extractCompactQualityBadge(stream.name))
-                .orEmpty()
-                .uppercase(Locale.ROOT)
-            when {
-                badge.contains("4K") || badge.contains("UHD") || badge.contains("2160") -> 4
-                badge.contains("FHD") || badge.contains("1080") -> 3
-                badge.contains("HD") || badge.contains("720") -> 2
-                badge.contains("SD") -> 1
-                else -> 0
-            }
-        }.thenByDescending { it.isFavorite }
+        compareByDescending<StreamEntity> { channelQualityRank(it.name) }
+            .thenByDescending { it.isFavorite }
             .thenBy { it.name }
     )
 }
@@ -194,12 +204,17 @@ internal fun buildResolvedChannelSources(
         val rawBouquetName = categoryMap[stream.categoryId].orEmpty()
         val identity = StreamMetadataParser.classifyBouquetIdentity(rawBouquetName)
         val bouquetName = if (rawBouquetName.isNotBlank()) {
-            identity.cleanedTitle.ifBlank { rawBouquetName.trim() }
+            StreamMetadataParser.cleanBouquetTitle(rawBouquetName).ifBlank { rawBouquetName.trim() }
         } else {
             ""
         }
         val qualityBadge = StreamMetadataParser.extractQualityBadge(stream.name)
             ?: StreamMetadataParser.extractCompactQualityBadge(stream.name)
+        val streamRegion = StreamMetadataParser.resolveChannelRegionKey(
+            rawChannelName = stream.name,
+            rawBouquetName = rawBouquetName,
+            epgChannelId = stream.epgChannelId
+        )
         ResolvedChannelSource(
             stream = stream,
             bouquetId = stream.categoryId,
@@ -208,9 +223,111 @@ internal fun buildResolvedChannelSources(
             qualityBadge = qualityBadge,
             codecBadge = extractChannelCodecBadge(stream.name),
             isCurrent = stream.streamId == current.streamId,
-            isSameBouquet = stream.categoryId.isNotBlank() && stream.categoryId == current.categoryId
+            isSameBouquet = stream.categoryId.isNotBlank() && stream.categoryId == current.categoryId,
+            regionKey = streamRegion,
+            regionLabel = streamRegion.shortLabel
         )
     }
+}
+
+/**
+ * Partitions matched multi-source streams into primary (same-region) vs secondary (other-region)
+ * lists without deleting or merging any IPTV stream (PH-21 Phase 1).
+ */
+internal fun partitionResolvedChannelSourcesByRegion(
+    current: StreamEntity,
+    matchedStreams: List<StreamEntity>,
+    categoryMap: Map<String, String>
+): PartitionedChannelSources {
+    val currentRawBouquet = categoryMap[current.categoryId].orEmpty()
+    val currentRegion = StreamMetadataParser.resolveChannelRegionKey(
+        rawChannelName = current.name,
+        rawBouquetName = currentRawBouquet,
+        epgChannelId = current.epgChannelId
+    )
+    val currentEpg = current.epgChannelId.trim()
+
+    val primary = mutableListOf<ResolvedChannelSource>()
+    val otherRegion = mutableListOf<ResolvedChannelSource>()
+
+    matchedStreams
+        .distinctBy { it.streamId }
+        .forEach { stream ->
+            val rawBouquet = categoryMap[stream.categoryId].orEmpty()
+            val streamRegion = StreamMetadataParser.resolveChannelRegionKey(
+                rawChannelName = stream.name,
+                rawBouquetName = rawBouquet,
+                epgChannelId = stream.epgChannelId
+            )
+            val identity = StreamMetadataParser.classifyBouquetIdentity(rawBouquet)
+            val bouquetName = if (rawBouquet.isNotBlank()) {
+                StreamMetadataParser.cleanBouquetTitle(rawBouquet).ifBlank { rawBouquet.trim() }
+            } else {
+                ""
+            }
+            val qualityBadge = StreamMetadataParser.extractQualityBadge(stream.name)
+                ?: StreamMetadataParser.extractCompactQualityBadge(stream.name)
+            val isCurrentStream = if (current.id > 0L && stream.id > 0L) {
+                stream.id == current.id
+            } else {
+                stream.streamId == current.streamId
+            }
+            val isSameBouquet = stream.categoryId.isNotBlank() && stream.categoryId == current.categoryId
+
+            val resolved = ResolvedChannelSource(
+                stream = stream,
+                bouquetId = stream.categoryId,
+                bouquetName = bouquetName,
+                archetype = identity.archetype,
+                qualityBadge = qualityBadge,
+                codecBadge = extractChannelCodecBadge(stream.name),
+                isCurrent = isCurrentStream,
+                isSameBouquet = isSameBouquet,
+                regionKey = streamRegion,
+                regionLabel = streamRegion.shortLabel
+            )
+
+            val belongsToPrimary = when {
+                isCurrentStream -> true
+                currentRegion != StreamMetadataParser.ChannelRegionKey.UNKNOWN -> {
+                    streamRegion == currentRegion ||
+                        (
+                            streamRegion == StreamMetadataParser.ChannelRegionKey.UNKNOWN &&
+                                (
+                                    stream.categoryId == current.categoryId ||
+                                        (currentEpg.isNotBlank() && stream.epgChannelId.trim().equals(currentEpg, ignoreCase = true))
+                                    )
+                            )
+                }
+                else -> {
+                    stream.categoryId == current.categoryId ||
+                        streamRegion == StreamMetadataParser.ChannelRegionKey.UNKNOWN
+                }
+            }
+
+            if (belongsToPrimary) {
+                primary.add(resolved)
+            } else {
+                otherRegion.add(resolved)
+            }
+        }
+
+    val rankedPrimary = primary.sortedWith(
+        compareByDescending<ResolvedChannelSource> { channelQualityRank(it.stream.name) }
+            .thenByDescending { it.isSameBouquet }
+            .thenByDescending { it.stream.isFavorite }
+            .thenBy { it.stream.name }
+    )
+    val rankedOther = otherRegion.sortedWith(
+        compareBy<ResolvedChannelSource> { it.regionLabel }
+            .thenByDescending { channelQualityRank(it.stream.name) }
+            .thenBy { it.stream.name }
+    )
+
+    return PartitionedChannelSources(
+        primarySources = rankedPrimary,
+        otherRegionSources = rankedOther
+    )
 }
 
 data class PlayerUiState(
@@ -219,6 +336,7 @@ data class PlayerUiState(
     val siblingChannels: List<StreamEntity> = emptyList(),
     val alternateQualityFeeds: List<StreamEntity> = emptyList(),
     val resolvedChannelSources: List<ResolvedChannelSource> = emptyList(),
+    val otherRegionChannelSources: List<ResolvedChannelSource> = emptyList(),
     val isPlaying: Boolean = false,
     val isBuffering: Boolean = false,
     val currentPositionMs: Long = 0L,
@@ -627,6 +745,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             src.stream.categoryId == fallbackFeed.categoryId
                     )
                 },
+                otherRegionChannelSources = state.otherRegionChannelSources.map { src ->
+                    src.copy(
+                        isCurrent = src.stream.streamId == fallbackFeed.streamId,
+                        isSameBouquet = src.stream.categoryId.isNotBlank() &&
+                            src.stream.categoryId == fallbackFeed.categoryId
+                    )
+                },
                 reconnectStage = 3,
                 isBuffering = true,
                 error = null,
@@ -1026,6 +1151,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             } else {
                 emptyList()
             },
+            otherRegionChannelSources = emptyList(),
             currentPositionMs = initialPosMs,
             durationMs = resolvedDurationMs,
             playbackSpeed = if (isLiveStream) 1.0f else _uiState.value.playbackSpeed,
@@ -1148,15 +1274,15 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     else -> emptyList()
                 }
                 if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
-                // Tier 3: Shared identity normalization + cached bouquet name resolution
+                // Tier 3: Shared identity normalization + cached bouquet name resolution + regional partitioning
                 val liveCategoryMap = getOrLoadLiveCategoryMap(playlist.id)
-                val feeds = resolveAlternateQualityFeeds(
+                val matchedFeeds = resolveAlternateQualityFeeds(
                     current = effectiveStream,
                     candidates = (combinedSiblings + epgMatches + tokenMatches)
                 )
-                val resolvedSources = buildResolvedChannelSources(
+                val partitioned = partitionResolvedChannelSourcesByRegion(
                     current = effectiveStream,
-                    feeds = feeds,
+                    matchedStreams = matchedFeeds,
                     categoryMap = liveCategoryMap
                 )
                 if (!loadGenerationGuard.isCurrent(expectedLoadId)) return@launch
@@ -1164,8 +1290,9 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 _zapperChannelList.value = combinedSiblings
                 _uiState.value = _uiState.value.copy(
                     siblingChannels = combinedSiblings,
-                    alternateQualityFeeds = feeds,
-                    resolvedChannelSources = resolvedSources,
+                    alternateQualityFeeds = partitioned.primarySources.map { it.stream },
+                    resolvedChannelSources = partitioned.primarySources,
+                    otherRegionChannelSources = partitioned.otherRegionSources,
                     catchupPrograms = catchupList
                 )
             } else {
@@ -1254,6 +1381,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             currentStream = null,
             alternateQualityFeeds = emptyList(),
             resolvedChannelSources = emptyList(),
+            otherRegionChannelSources = emptyList(),
             isPlaying = false,
             isBuffering = false,
             error = null,
@@ -1315,7 +1443,8 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         _uiState.value = _uiState.value.copy(
             alternateQualityFeeds = feeds,
-            resolvedChannelSources = resolved
+            resolvedChannelSources = resolved,
+            otherRegionChannelSources = emptyList()
         )
     }
 

@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -78,6 +79,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -90,6 +92,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -99,6 +103,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -118,7 +123,7 @@ import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
 import com.example.data.sync.VaultSyncPayload
 import com.example.ui.components.SetPlayOutlinedTextField
-import com.example.ui.components.TvRightSideDrawer
+import com.example.ui.components.TvModalHost
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.ArenaFloodlightLime
 import com.example.ui.theme.Champagne
@@ -131,6 +136,7 @@ import com.example.ui.theme.LiveRed
 import com.example.ui.theme.MetalCharcoal
 import com.example.ui.theme.PaleGold
 import com.example.ui.theme.TabularNumeralTextStyle
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
 import com.example.util.SetPlayEdition
@@ -664,56 +670,36 @@ fun TvSyncModalSheet(
     }
 
     if (effectiveEdition == SetPlayEdition.TV) {
+        val rotateCodeFocusRequester = remember { FocusRequester() }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("tv_sync_modal_sheet")
         ) {
-            TvRightSideDrawer(
+            TvModalHost(
                 visible = true,
                 title = "Phone-to-TV Sync",
-                subtitle = "Scan QR or enter pairing code on your phone",
-                widthDp = 480.dp,
+                subtitle = "Scan QR or enter pairing code inside the SetPlay Phone app",
+                maxWidthFraction = 0.88f,
+                maxWidthDp = 820.dp,
+                allowVerticalScroll = false,
+                initialFocusRequester = rotateCodeFocusRequester,
+                modalTestTag = "tv_sync_modal_host",
                 onDismiss = onDismiss
             ) {
-                TvSyncSheetContent(
+                TvHostWidescreenSyncContent(
                     syncState = syncState,
                     qrPayload = qrPayload,
-                    hasSavedTvHost = hasSavedTvHost,
-                    savedTvHostName = savedTvHostName,
-                    savedTvHostSummary = savedTvHostSummary,
-                    statusErrorMessage = statusErrorMessage,
-                    activeEdition = effectiveEdition,
-                    isHomeLanConnected = isHomeLanConnected,
-                    ipInput = ipInput,
-                    onIpInputChange = { ipInput = it },
-                    pinInput = pinInput,
-                    onPinInputChange = { pinInput = it },
-                    showCameraScanner = showCameraScanner,
-                    onToggleCameraScanner = { showCameraScanner = !showCameraScanner },
-                    onConnectToTv = onConnectToTv,
-                    onReconnectLastTv = onReconnectLastTv,
-                    onLeaveSyncMode = onLeaveSyncMode,
-                    onDismiss = onDismiss,
-                    tvStateSnapshot = tvStateSnapshot,
-                    lifecycleState = lifecycleState,
                     activePairingSession = activePairingSession,
                     pairedDevices = pairedDevices,
-                    currentPhoneScreenName = currentPhoneScreenName,
-                    onControlTvPlayback = onControlTvPlayback,
-                    onStopTvPlayback = onStopTvPlayback,
-                    onSendCurrentPageToTv = onSendCurrentPageToTv,
-                    onRollbackPreviousOnTv = onRollbackPreviousOnTv,
-                    onRequestTakeControlLease = onRequestTakeControlLease,
-                    onDisconnectAndForgetTv = onDisconnectAndForgetTv,
-                    onRevokePairedDevice = onRevokePairedDevice,
-                    onRotatePairingSession = onRotatePairingSession,
                     isV2WebSocketActive = isV2WebSocketActive,
-                    onRotatePin = onRotatePin,
                     pendingIncomingAccountImport = pendingIncomingAccountImport,
+                    rotateCodeFocusRequester = rotateCodeFocusRequester,
+                    onRotatePairingSession = onRotatePairingSession,
+                    onRotatePin = onRotatePin,
+                    onRevokePairedDevice = onRevokePairedDevice,
                     onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
-                    onDismissIncomingAccountImport = onDismissIncomingAccountImport,
-                    enableInternalScroll = false
+                    onDismissIncomingAccountImport = onDismissIncomingAccountImport
                 )
             }
         }
@@ -762,6 +748,512 @@ fun TvSyncModalSheet(
                 onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
                 onDismissIncomingAccountImport = onDismissIncomingAccountImport
             )
+        }
+    }
+}
+
+/**
+ * Strictly Android TV (`SetPlayEdition.TV`) widescreen 2-column Sync Host layout (PH-20 Phase 2):
+ * Keeps 100% of the scannable QR code immediately visible and unclipped on the left while
+ * placing the Pairing Code, New Code/Rotate PIN control, and Paired Phones management on the right.
+ */
+@Composable
+private fun TvHostWidescreenSyncContent(
+    syncState: TvSyncSessionState,
+    qrPayload: String,
+    activePairingSession: EphemeralPairingSession?,
+    pairedDevices: List<PairedDeviceRecord>,
+    isV2WebSocketActive: Boolean,
+    pendingIncomingAccountImport: VaultSyncPayload?,
+    rotateCodeFocusRequester: FocusRequester,
+    onRotatePairingSession: () -> Unit,
+    onRotatePin: () -> Unit,
+    onRevokePairedDevice: (String) -> Unit,
+    onConfirmIncomingAccountImport: () -> Unit,
+    onDismissIncomingAccountImport: () -> Unit
+) {
+    val currentV2Session = activePairingSession
+    val isV2SessionActive = (isV2WebSocketActive || syncState.v2WsPort > 0) && currentV2Session != null
+    var remainingSeconds by remember(isV2SessionActive, currentV2Session?.expiresAtMs) {
+        mutableLongStateOf(
+            if (isV2SessionActive && currentV2Session != null) {
+                ((currentV2Session.expiresAtMs - System.currentTimeMillis()) / 1000L).coerceIn(0L, 90L)
+            } else {
+                0L
+            }
+        )
+    }
+
+    LaunchedEffect(isV2SessionActive, currentV2Session?.expiresAtMs) {
+        if (isV2SessionActive && currentV2Session != null) {
+            while (isActive) {
+                val rem = ((currentV2Session.expiresAtMs - System.currentTimeMillis()) / 1000L)
+                    .coerceAtLeast(0L)
+                remainingSeconds = rem
+                if (rem <= 0L) {
+                    onRotatePairingSession()
+                    break
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    val rawAuthoritativePin = syncState.pairingPin.trim()
+    val formattedHttpPin = if (rawAuthoritativePin.length == 6) {
+        "${rawAuthoritativePin.substring(0, 3)}-${rawAuthoritativePin.substring(3)}"
+    } else {
+        rawAuthoritativePin.ifBlank { "------" }
+    }
+    val displayFormattedCode = if (isV2SessionActive && currentV2Session != null) {
+        currentV2Session.formattedCode
+    } else {
+        formattedHttpPin
+    }
+    val qrPinOverride = if (isV2SessionActive && currentV2Session != null) {
+        currentV2Session.code
+    } else {
+        rawAuthoritativePin
+    }
+    val displayFingerprint = if (isV2SessionActive && currentV2Session != null) {
+        currentV2Session.fingerprint
+    } else {
+        ""
+    }
+    val hostIpDisplay = syncState.localIpAddress.ifBlank { "Connecting…" }
+    val displayedDevices = pairedDevices.take(SyncPairingController.MAX_PAIRED_DEVICES)
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Optional compact top banner when a paired phone pushes an account import
+        if (pendingIncomingAccountImport != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = KickoffOceanElevated),
+                shape = RoundedCornerShape(14.dp),
+                border = BorderStroke(1.2.dp, AmberGold),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_incoming_account_import_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = "Confirm Account Import",
+                            tint = AmberGold,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "Accept account from paired phone?",
+                                color = PaleGold,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "${pendingIncomingAccountImport.playlistName.ifBlank { "Xtream Account" }} • ${pendingIncomingAccountImport.serverUrl}",
+                                color = Champagne,
+                                fontSize = 11.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.width(12.dp))
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Surface(
+                            color = KickoffTropicalTeal.copy(alpha = 0.22f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, KickoffTropicalTeal),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .tvFocusableAction(
+                                    accentColor = KickoffTropicalTeal,
+                                    shape = RoundedCornerShape(10.dp),
+                                    onClick = onConfirmIncomingAccountImport
+                                )
+                                .testTag("tv_confirm_account_import_btn")
+                        ) {
+                            Text(
+                                text = "Approve",
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                        Surface(
+                            color = Color.White.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(RoundedCornerShape(10.dp))
+                                .tvFocusableAction(
+                                    accentColor = AmberGold,
+                                    shape = RoundedCornerShape(10.dp),
+                                    onClick = onDismissIncomingAccountImport
+                                )
+                                .testTag("tv_dismiss_account_import_btn")
+                        ) {
+                            Text(
+                                text = "Dismiss",
+                                color = Champagne,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Widescreen 2-Column TV Layout: Unclipped QR on left (40%), Pairing & Paired Phones on right (60%)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(20.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            // LEFT COLUMN (40%): White quiet-zone QR card + concise 2-line SetPlay Phone app instruction
+            Column(
+                modifier = Modifier.weight(0.40f),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    color = Color.White,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(1.5.dp, AmberGold.copy(alpha = 0.85f)),
+                    shadowElevation = 6.dp
+                ) {
+                    Box(
+                        modifier = Modifier.padding(12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        TvQrCodeCanvas(
+                            payload = qrPayload,
+                            ipOverride = syncState.localIpAddress,
+                            portOverride = syncState.serverPort,
+                            pinOverride = qrPinOverride,
+                            modifier = Modifier
+                                .size(196.dp)
+                                .testTag("tv_sync_qr_canvas")
+                        )
+                    }
+                }
+
+                Text(
+                    text = "Open SetPlay on your phone → Tap TV Sync → Scan this QR code (not a web browser)",
+                    color = Champagne,
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    textAlign = TextAlign.Center,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            // RIGHT COLUMN (60%): Pairing Code Card + Paired Phones Card
+            Column(
+                modifier = Modifier.weight(0.60f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. Pairing Code Card
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.2.dp, AmberGold.copy(alpha = 0.65f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isV2SessionActive) "EPHEMERAL PAIRING CODE" else "TV PAIRING PIN",
+                                color = Champagne,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 1.sp
+                            )
+                            if (isV2SessionActive) {
+                                Surface(
+                                    color = KickoffTropicalTeal.copy(alpha = 0.18f),
+                                    shape = RoundedCornerShape(50),
+                                    border = BorderStroke(0.8.dp, KickoffTropicalTeal),
+                                    modifier = Modifier.testTag("tv_sync_countdown_label")
+                                ) {
+                                    Text(
+                                        text = "Rotates in ${remainingSeconds}s",
+                                        color = KickoffTropicalTeal,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.ExtraBold,
+                                        style = TabularNumeralTextStyle,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        Text(
+                            text = displayFormattedCode,
+                            color = AmberGold,
+                            fontSize = 28.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            letterSpacing = 2.sp,
+                            style = TabularNumeralTextStyle,
+                            modifier = Modifier.testTag("tv_sync_crockford_code")
+                        )
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (isV2SessionActive && displayFingerprint.isNotEmpty()) {
+                                Surface(
+                                    color = KickoffOceanElevated,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(0.9.dp, PaleGold.copy(alpha = 0.6f)),
+                                    modifier = Modifier.testTag("tv_sync_fingerprint_badge")
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Security,
+                                            contentDescription = "Visual Key Fingerprint",
+                                            tint = ArenaFloodlightLime,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                        Text(
+                                            text = "Fingerprint: $displayFingerprint",
+                                            color = PaleGold,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.ExtraBold,
+                                            style = TabularNumeralTextStyle
+                                        )
+                                    }
+                                }
+                            }
+
+                            Surface(
+                                color = Color.White.copy(alpha = 0.09f),
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .focusRequester(rotateCodeFocusRequester)
+                                    .tvFocusableAction(
+                                        accentColor = AmberGold,
+                                        shape = RoundedCornerShape(10.dp),
+                                        onClick = if (isV2SessionActive) onRotatePairingSession else onRotatePin
+                                    )
+                                    .testTag("tv_sync_rotate_code_btn")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = if (isV2SessionActive) "New Code" else "Rotate PIN",
+                                        tint = PaleGold,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                    Text(
+                                        text = if (isV2SessionActive) "New Code" else "Rotate PIN",
+                                        color = PaleGold,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                            }
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                        Text(
+                            text = "SetPlay App IP: $hostIpDisplay:${syncState.serverPort}",
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = TabularNumeralTextStyle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                // 2. Paired Phones Card (internally scrollable ONLY when >2 devices paired)
+                Card(
+                    colors = CardDefaults.cardColors(containerColor = MetalCharcoal),
+                    shape = RoundedCornerShape(16.dp),
+                    border = BorderStroke(1.dp, KickoffTropicalTeal.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("tv_sync_paired_phones_section")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Devices,
+                                contentDescription = null,
+                                tint = KickoffTropicalTeal,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Text(
+                                text = "Paired Phones (${pairedDevices.size.coerceAtMost(5)}/5)",
+                                color = PaleGold,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                        }
+
+                        if (displayedDevices.isEmpty()) {
+                            Text(
+                                text = "No paired phones yet. Scan the QR or enter the code inside the SetPlay Phone app.",
+                                color = Champagne,
+                                fontSize = 11.5.sp,
+                                lineHeight = 15.sp
+                            )
+                        } else {
+                            val listModifier = if (displayedDevices.size > 2) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 132.dp)
+                                    .verticalScroll(rememberScrollState())
+                            } else {
+                                Modifier.fillMaxWidth()
+                            }
+                            Column(
+                                modifier = listModifier,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                displayedDevices.forEach { device ->
+                                    Surface(
+                                        color = DarkGraphite,
+                                        shape = RoundedCornerShape(12.dp),
+                                        border = BorderStroke(0.9.dp, Color.White.copy(alpha = 0.14f)),
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Smartphone,
+                                                    contentDescription = null,
+                                                    tint = ArenaFloodlightLime,
+                                                    modifier = Modifier.size(17.dp)
+                                                )
+                                                Column {
+                                                    Text(
+                                                        text = device.deviceName.ifBlank { "SetPlay Phone" },
+                                                        color = Color.White,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.Bold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                    Text(
+                                                        text = "Trusted • ID ${device.deviceId.take(10)}",
+                                                        color = Champagne,
+                                                        fontSize = 10.5.sp
+                                                    )
+                                                }
+                                            }
+
+                                            Surface(
+                                                color = LiveRed.copy(alpha = 0.22f),
+                                                shape = RoundedCornerShape(50),
+                                                border = BorderStroke(1.dp, LiveRed),
+                                                modifier = Modifier
+                                                    .minimumInteractiveComponentSize()
+                                                    .clip(RoundedCornerShape(50))
+                                                    .tvFocusableAction(
+                                                        accentColor = LiveRed,
+                                                        shape = RoundedCornerShape(50),
+                                                        onClick = { onRevokePairedDevice(device.deviceId) }
+                                                    )
+                                                    .testTag("tv_sync_revoke_device_${device.deviceId}")
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.Delete,
+                                                        contentDescription = "Revoke ${device.deviceName}",
+                                                        tint = Color(0xFFFFB4B4),
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Revoke",
+                                                        color = Color(0xFFFFB4B4),
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.ExtraBold
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

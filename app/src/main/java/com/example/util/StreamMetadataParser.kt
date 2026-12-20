@@ -603,4 +603,206 @@ object StreamMetadataParser {
         }
         return primaryToken to secondaryToken
     }
+
+    /**
+     * Canonical regional broadcast market identity for multi-source channel partitioning (PH-21).
+     * Prevents cross-regional broadcast feeds (e.g. Arabic/MENA vs Turkey vs France vs Singapore)
+     * from mixing in primary source lists while preserving every distinct IPTV stream.
+     */
+    enum class ChannelRegionKey(val shortLabel: String) {
+        AR_MENA("AR"),
+        TR("TR"),
+        FR("FR"),
+        US("US"),
+        UK("UK"),
+        CA("CA"),
+        ES("ES"),
+        DE("DE"),
+        IT("IT"),
+        PT("PT"),
+        BR("BR"),
+        NL("NL"),
+        AU("AU"),
+        SG("SG"),
+        PH("PH"),
+        MY("MY"),
+        TH("TH"),
+        ID("ID"),
+        AF("AF"),
+        LATAM("LATAM"),
+        UNKNOWN("")
+    }
+
+    private val REGION_KW_TR_REGEX = Regex("""\b(TURK\w*|TURKEY|TURKIYE|TR\s+SPORTS?)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_FR_REGEX = Regex("""\b(FRANCE|FRENCH|FRANCAIS|FRANÇAIS)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_SG_REGEX = Regex("""\bSINGAPORE\b|(?:^|[\s|┃¦:/\-])SG(?:\s|$|[|┃¦:/\-])""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_AU_REGEX = Regex("""\b(AUSTRALIA|AUSSIE)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_PH_REGEX = Regex("""\bPHILIPPINES?\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_MY_REGEX = Regex("""\bMALAYSIA\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_TH_REGEX = Regex("""\bTHAILAND\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_ID_REGEX = Regex("""\bINDONESIA\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_AR_REGEX = Regex(
+        """\b(ARAB\w*|ARABE|MENA|TOD|KSA|SAUDI|QATAR|UAE|EGYPT|MAROC|MOROCCO|ALGERIA|TUNISIA)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REGION_KW_AR_BEIN_REGEX = Regex(
+        """\bBEIN[\s\-]+SPORTS?\s+(?:PREMIUM|FHD)\b""",
+        RegexOption.IGNORE_CASE
+    )
+    private val REGION_KW_US_REGEX = Regex("""\b(USA|UNITED STATES|AMERICAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_UK_REGEX = Regex("""\b(UNITED KINGDOM|BRITISH)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_CA_REGEX = Regex("""\b(CANADA|CANADIAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_ES_REGEX = Regex("""\b(SPAIN|ESPANA|ESPAÑA|SPANISH)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_DE_REGEX = Regex("""\b(GERMANY|DEUTSCH|GERMAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_IT_REGEX = Regex("""\b(ITALY|ITALIA|ITALIAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_PT_REGEX = Regex("""\b(PORTUGAL|PORTUGUESE)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_BR_REGEX = Regex("""\b(BRAZIL|BRASIL|BRAZILIAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_NL_REGEX = Regex("""\b(NETHERLANDS|HOLLAND|DUTCH)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_AF_REGEX = Regex("""\b(AFRICA|AFRIQUE|AFRICAN)\b""", RegexOption.IGNORE_CASE)
+    private val REGION_KW_LATAM_REGEX = Regex("""\b(LATAM|LATINO|LATIN AMERICA)\b""", RegexOption.IGNORE_CASE)
+
+    private val CHANNEL_MENA_MARKER_REGEX = Regex(
+        """\(\s*TOD\s*\)|\bTOD\b|\bMENA\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val REGION_LEADING_DELIMITED_REGEX = Regex(
+        """^\s*(?:[✦●★◆▪►•❖✪]+\s*)*(?:(?:\[|\(|\||┃|¦)\s*([A-Za-z0-9/]{2,6})\s*(?:\]|\)|\||┃|¦)|([A-Za-z0-9/]{2,6})\s*(?:\||┃|¦|:| - | – | — ))"""
+    )
+    private val REGION_LEADING_SPACE_REGEX = Regex(
+        """^\s*(?:[✦●★◆▪►•❖✪]+\s*)*([A-Za-z0-9/]{2,6})\s+"""
+    )
+
+    private val GENERIC_CONTINENT_OR_TIER_PREFIXES = setOf("EU", "AS", "ASIA", "INT", "VIP", "24/7")
+
+    private fun mapRegionCodeToKey(code: String): ChannelRegionKey? {
+        val upper = code.trim().uppercase(Locale.ROOT)
+        if (upper in GENERIC_CONTINENT_OR_TIER_PREFIXES) return null
+        return when (upper) {
+            "AR", "MA", "DZ", "TN", "EG", "KSA", "SA", "QA", "AE", "KW" -> ChannelRegionKey.AR_MENA
+            "TR" -> ChannelRegionKey.TR
+            "FR" -> ChannelRegionKey.FR
+            "US", "USA" -> ChannelRegionKey.US
+            "UK", "GB" -> ChannelRegionKey.UK
+            "CA" -> ChannelRegionKey.CA
+            "ES" -> ChannelRegionKey.ES
+            "DE" -> ChannelRegionKey.DE
+            "IT" -> ChannelRegionKey.IT
+            "PT" -> ChannelRegionKey.PT
+            "BR" -> ChannelRegionKey.BR
+            "NL" -> ChannelRegionKey.NL
+            "AU" -> ChannelRegionKey.AU
+            "SG" -> ChannelRegionKey.SG
+            "PH" -> ChannelRegionKey.PH
+            "MY" -> ChannelRegionKey.MY
+            "TH" -> ChannelRegionKey.TH
+            "ID" -> ChannelRegionKey.ID
+            "AF", "AFR" -> ChannelRegionKey.AF
+            "LAT", "LATAM" -> ChannelRegionKey.LATAM
+            else -> null
+        }
+    }
+
+    private fun extractLeadingRegionKey(raw: String): ChannelRegionKey? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+
+        val delimitedMatch = REGION_LEADING_DELIMITED_REGEX.find(trimmed)
+        if (delimitedMatch != null) {
+            val token = delimitedMatch.groupValues[1].ifBlank { delimitedMatch.groupValues[2] }
+            mapRegionCodeToKey(token)?.let { return it }
+        }
+
+        val spaceMatch = REGION_LEADING_SPACE_REGEX.find(trimmed)
+        if (spaceMatch != null) {
+            val token = spaceMatch.groupValues[1]
+            // For space-separated prefixes without an explicit delimiter, require uppercase to avoid
+            // false positives on normal words (e.g. "It", "My", "Us").
+            if (token == token.uppercase(Locale.ROOT)) {
+                mapRegionCodeToKey(token)?.let { return it }
+            }
+        }
+        return null
+    }
+
+    private fun containsArabicScript(text: String): Boolean =
+        text.any { ch -> ch in '\u0600'..'\u06FF' }
+
+    /**
+     * Deterministically resolves the regional broadcast identity for a live channel using:
+     * 1) Specific country/language keywords in [rawBouquetName] (handling compound prefixes like `EU | TURK SPOR`, `AS | SINGAPORE`),
+     * 2) Leading region prefix in [rawBouquetName], then leading prefix or MENA markers in [rawChannelName],
+     * 3) EPG channel ID TLD suffix in [epgChannelId],
+     * 4) Otherwise [ChannelRegionKey.UNKNOWN].
+     */
+    fun resolveChannelRegionKey(
+        rawChannelName: String,
+        rawBouquetName: String = "",
+        epgChannelId: String = ""
+    ): ChannelRegionKey {
+        // 1. Specific country/language keywords in rawBouquetName FIRST
+        val bouquet = rawBouquetName.trim()
+        if (bouquet.isNotEmpty()) {
+            when {
+                REGION_KW_TR_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.TR
+                REGION_KW_FR_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.FR
+                REGION_KW_SG_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.SG
+                REGION_KW_AU_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.AU
+                REGION_KW_PH_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.PH
+                REGION_KW_MY_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.MY
+                REGION_KW_TH_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.TH
+                REGION_KW_ID_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.ID
+                REGION_KW_AR_REGEX.containsMatchIn(bouquet) ||
+                    containsArabicScript(bouquet) ||
+                    (
+                        REGION_KW_AR_BEIN_REGEX.containsMatchIn(bouquet) &&
+                            extractLeadingRegionKey(bouquet).let { it == null || it == ChannelRegionKey.AR_MENA }
+                        ) -> return ChannelRegionKey.AR_MENA
+                REGION_KW_US_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.US
+                REGION_KW_UK_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.UK
+                REGION_KW_CA_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.CA
+                REGION_KW_ES_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.ES
+                REGION_KW_DE_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.DE
+                REGION_KW_IT_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.IT
+                REGION_KW_PT_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.PT
+                REGION_KW_BR_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.BR
+                REGION_KW_NL_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.NL
+                REGION_KW_AF_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.AF
+                REGION_KW_LATAM_REGEX.containsMatchIn(bouquet) -> return ChannelRegionKey.LATAM
+            }
+        }
+
+        // 2. Leading region prefix in rawBouquetName, then leading prefix or MENA markers in rawChannelName
+        extractLeadingRegionKey(bouquet)?.let { return it }
+
+        val channel = rawChannelName.trim()
+        if (channel.isNotEmpty()) {
+            extractLeadingRegionKey(channel)?.let { return it }
+            if (CHANNEL_MENA_MARKER_REGEX.containsMatchIn(channel) || containsArabicScript(channel)) {
+                return ChannelRegionKey.AR_MENA
+            }
+        }
+
+        // 3. EPG Channel ID TLD suffix
+        val epg = epgChannelId.trim().lowercase(Locale.ROOT)
+        if (epg.contains('.')) {
+            when (epg.substringAfterLast('.')) {
+                "tr" -> return ChannelRegionKey.TR
+                "fr" -> return ChannelRegionKey.FR
+                "us" -> return ChannelRegionKey.US
+                "uk" -> return ChannelRegionKey.UK
+                "au" -> return ChannelRegionKey.AU
+                "sg" -> return ChannelRegionKey.SG
+                "ph" -> return ChannelRegionKey.PH
+                "ae", "qa", "sa", "eg", "ma" -> return ChannelRegionKey.AR_MENA
+                "es" -> return ChannelRegionKey.ES
+                "de" -> return ChannelRegionKey.DE
+                "it" -> return ChannelRegionKey.IT
+                "ca" -> return ChannelRegionKey.CA
+                "br" -> return ChannelRegionKey.BR
+            }
+        }
+
+        return ChannelRegionKey.UNKNOWN
+    }
 }

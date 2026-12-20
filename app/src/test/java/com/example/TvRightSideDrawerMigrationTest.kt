@@ -173,9 +173,9 @@ class TvRightSideDrawerMigrationTest {
         }
         composeRule.waitForIdle()
 
-        // Existing testTag preserved AND hosted inside TvRightSideDrawer on TV edition
+        // Existing testTag preserved AND hosted inside widescreen TvModalHost on TV edition
         composeRule.onNodeWithTag("tv_sync_modal_sheet").assertIsDisplayed()
-        composeRule.onNodeWithTag("tv_right_side_drawer").assertIsDisplayed()
+        composeRule.onNodeWithTag("tv_sync_modal_host").assertIsDisplayed()
         composeRule.onNodeWithText("Phone-to-TV Sync").assertIsDisplayed()
 
         // Pressing Back dismisses the TV right-side drawer cleanly
