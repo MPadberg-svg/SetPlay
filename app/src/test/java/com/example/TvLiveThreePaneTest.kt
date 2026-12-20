@@ -188,7 +188,7 @@ class TvLiveThreePaneTest {
         // Pane 3 live channel info preview metadata & remote hints
         composeRule.onNodeWithText("HEVC").assertIsDisplayed()
         composeRule.onNodeWithText("7d Archive").assertIsDisplayed()
-        composeRule.onNodeWithText("OK: Watch  ·  Hold OK: Options  ·  0-9: Jump").assertIsDisplayed()
+        composeRule.onNodeWithText("OK: Watch · Hold OK: Options · 0-9: Jump · Search: Bouquets").assertIsDisplayed()
     }
 
     @Test

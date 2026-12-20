@@ -3314,7 +3314,7 @@ private fun TvLiveChannelInfoPreviewPane(
             modifier = Modifier.fillMaxWidth()
         ) {
             Text(
-                text = "OK: Watch · Hold OK: Options · Search: Bouquets",
+                text = "OK: Watch · Hold OK: Options · 0-9: Jump · Search: Bouquets",
                 color = Champagne.copy(alpha = 0.90f),
                 fontSize = TV_MIN_BADGE_SP.sp,
                 fontWeight = FontWeight.SemiBold,
