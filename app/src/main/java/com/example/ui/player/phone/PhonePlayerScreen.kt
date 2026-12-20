@@ -3,10 +3,12 @@ package com.example.ui.player.phone
 import android.app.Activity
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +29,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -75,17 +78,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +112,10 @@ import com.example.ui.theme.Champagne
 import com.example.ui.theme.PaleGold
 import com.example.util.StreamMetadataParser
 import kotlinx.coroutines.delay
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.roundToInt
+import kotlin.math.sin
 
 /**
  * Restores the Activity window's original `screenBrightness` when leaving the Phone player
@@ -257,8 +273,192 @@ fun Modifier.phoneSafeDragGestures(
 }
 
 /**
- * Edge-anchored vertical level bar HUD (%) for Phone Brightness (Left edge) and Volume (Right edge)
- * that fades out after drag release (ADR-016).
+ * 3-state visual level buckets for the Phone Brightness & Volume edge HUDs (PH-22 Stage 2).
+ */
+enum class BrightnessHudLevel { DIM, MEDIUM, BRIGHT }
+
+enum class VolumeHudLevel { MUTED, LOW, HIGH }
+
+fun resolveBrightnessHudLevel(percent: Int): BrightnessHudLevel = when {
+    percent < 30 -> BrightnessHudLevel.DIM
+    percent <= 70 -> BrightnessHudLevel.MEDIUM
+    else -> BrightnessHudLevel.BRIGHT
+}
+
+fun resolveVolumeHudLevel(percent: Int): VolumeHudLevel = when {
+    percent <= 0 -> VolumeHudLevel.MUTED
+    percent <= 45 -> VolumeHudLevel.LOW
+    else -> VolumeHudLevel.HIGH
+}
+
+/**
+ * Minimalist thin-stroke 3-state Sun icon (`18.dp` Canvas, `1.5.dp` rounded stroke)
+ * scaling ray length and luminance across [BrightnessHudLevel.DIM], [BrightnessHudLevel.MEDIUM],
+ * and [BrightnessHudLevel.BRIGHT].
+ */
+@Composable
+fun MinimalSunHudIcon(
+    level: BrightnessHudLevel,
+    tint: Color = Color.White,
+    modifier: Modifier = Modifier
+) {
+    val rayStartFraction = when (level) {
+        BrightnessHudLevel.DIM -> 0.34f
+        BrightnessHudLevel.MEDIUM -> 0.33f
+        BrightnessHudLevel.BRIGHT -> 0.31f
+    }
+    val rayEndFraction = when (level) {
+        BrightnessHudLevel.DIM -> 0.40f
+        BrightnessHudLevel.MEDIUM -> 0.44f
+        BrightnessHudLevel.BRIGHT -> 0.48f
+    }
+    val rayAlpha = when (level) {
+        BrightnessHudLevel.DIM -> 0.48f
+        BrightnessHudLevel.MEDIUM -> 0.82f
+        BrightnessHudLevel.BRIGHT -> 1.0f
+    }
+    val coreAlpha = when (level) {
+        BrightnessHudLevel.DIM -> 0.78f
+        BrightnessHudLevel.MEDIUM -> 0.94f
+        BrightnessHudLevel.BRIGHT -> 1.0f
+    }
+
+    Canvas(
+        modifier = modifier
+            .size(18.dp)
+            .semantics { contentDescription = "Brightness" }
+    ) {
+        val strokePx = 1.5.dp.toPx()
+        val dim = size.minDimension
+        val center = Offset(size.width / 2f, size.height / 2f)
+        val coreRadius = dim * 0.19f
+
+        drawCircle(
+            color = tint.copy(alpha = coreAlpha),
+            radius = coreRadius,
+            center = center,
+            style = Stroke(width = strokePx, cap = StrokeCap.Round)
+        )
+
+        val rayColor = tint.copy(alpha = rayAlpha)
+        val innerR = dim * rayStartFraction
+        val outerR = dim * rayEndFraction
+        for (i in 0 until 8) {
+            val angleRad = (i * 45.0) * (PI / 180.0)
+            val cosA = cos(angleRad).toFloat()
+            val sinA = sin(angleRad).toFloat()
+            drawLine(
+                color = rayColor,
+                start = Offset(center.x + innerR * cosA, center.y + innerR * sinA),
+                end = Offset(center.x + outerR * cosA, center.y + outerR * sinA),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round
+            )
+        }
+    }
+}
+
+/**
+ * Minimalist thin-stroke 3-state Volume icon (`18.dp` Canvas, `1.5.dp` rounded stroke)
+ * showing a diagonal mute slash ([VolumeHudLevel.MUTED]), single acoustic arc ([VolumeHudLevel.LOW]),
+ * or nested dual acoustic arcs ([VolumeHudLevel.HIGH]).
+ */
+@Composable
+fun MinimalVolumeHudIcon(
+    level: VolumeHudLevel,
+    tint: Color = Color.White,
+    modifier: Modifier = Modifier
+) {
+    Canvas(
+        modifier = modifier
+            .size(18.dp)
+            .semantics { contentDescription = "Volume" }
+    ) {
+        val strokePx = 1.5.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val speakerAlpha = if (level == VolumeHudLevel.MUTED) 0.65f else 1.0f
+        val strokeStyle = Stroke(
+            width = strokePx,
+            cap = StrokeCap.Round,
+            join = StrokeJoin.Round
+        )
+
+        // Clean speaker cone outline
+        val speakerPath = Path().apply {
+            moveTo(w * 0.12f, h * 0.38f)
+            lineTo(w * 0.28f, h * 0.38f)
+            lineTo(w * 0.48f, h * 0.22f)
+            lineTo(w * 0.48f, h * 0.78f)
+            lineTo(w * 0.28f, h * 0.62f)
+            lineTo(w * 0.12f, h * 0.62f)
+            close()
+        }
+        drawPath(
+            path = speakerPath,
+            color = tint.copy(alpha = speakerAlpha),
+            style = strokeStyle
+        )
+
+        when (level) {
+            VolumeHudLevel.MUTED -> {
+                drawLine(
+                    color = tint.copy(alpha = 0.90f),
+                    start = Offset(w * 0.62f, h * 0.36f),
+                    end = Offset(w * 0.88f, h * 0.64f),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = tint.copy(alpha = 0.90f),
+                    start = Offset(w * 0.88f, h * 0.36f),
+                    end = Offset(w * 0.62f, h * 0.64f),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+            }
+            VolumeHudLevel.LOW -> {
+                val r1 = w * 0.18f
+                drawArc(
+                    color = tint,
+                    startAngle = -44f,
+                    sweepAngle = 88f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.50f - r1, h * 0.50f - r1),
+                    size = Size(r1 * 2f, r1 * 2f),
+                    style = strokeStyle
+                )
+            }
+            VolumeHudLevel.HIGH -> {
+                val r1 = w * 0.17f
+                drawArc(
+                    color = tint,
+                    startAngle = -42f,
+                    sweepAngle = 84f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.50f - r1, h * 0.50f - r1),
+                    size = Size(r1 * 2f, r1 * 2f),
+                    style = strokeStyle
+                )
+                val r2 = w * 0.32f
+                drawArc(
+                    color = tint,
+                    startAngle = -46f,
+                    sweepAngle = 92f,
+                    useCenter = false,
+                    topLeft = Offset(w * 0.52f - r2, h * 0.50f - r2),
+                    size = Size(r2 * 2f, r2 * 2f),
+                    style = strokeStyle
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Slim 36.dp-wide floating frosted vertical level bar HUD (%) for Phone Brightness (Left edge)
+ * and Volume (Right edge) with tabular numerals, animated track fill, and 0/50/100 milestone haptics
+ * (PH-22 Stage 2 / ADR-016).
  */
 @Composable
 fun PhoneEdgeLevelBarHud(
@@ -267,58 +467,104 @@ fun PhoneEdgeLevelBarHud(
     label: String,
     progressFraction: Float,
     isLeftEdge: Boolean,
+    isMuted: Boolean = false,
+    customIcon: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val haptic = LocalHapticFeedback.current
+    val clampedFraction = progressFraction.coerceIn(0f, 1f)
+    val currentPercent = (clampedFraction * 100f).roundToInt()
+    var lastObservedPercent by remember { mutableIntStateOf(-1) }
+
+    LaunchedEffect(visible, currentPercent) {
+        if (!visible) {
+            lastObservedPercent = -1
+        } else {
+            if (lastObservedPercent != -1 &&
+                currentPercent != lastObservedPercent &&
+                (currentPercent == 0 || currentPercent == 50 || currentPercent == 100)
+            ) {
+                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            }
+            lastObservedPercent = currentPercent
+        }
+    }
+
+    val animatedFraction by animateFloatAsState(
+        targetValue = clampedFraction,
+        animationSpec = tween(durationMillis = 85),
+        label = "phone_edge_level_fraction"
+    )
+
     AnimatedVisibility(
         visible = visible,
-        enter = fadeIn(tween(120)),
-        exit = fadeOut(tween(220)),
+        enter = fadeIn(tween(110)),
+        exit = fadeOut(tween(180)),
         modifier = modifier
     ) {
         Surface(
-            color = Color(0xD90A101A),
-            shape = RoundedCornerShape(22.dp),
+            color = Color(0x8C0C1018),
+            shape = RoundedCornerShape(18.dp),
             border = BorderStroke(
-                width = 1.dp,
-                color = Color.White.copy(alpha = 0.22f)
+                width = 0.5.dp,
+                color = Color.White.copy(alpha = 0.14f)
             ),
-            shadowElevation = 10.dp
+            shadowElevation = 0.dp,
+            modifier = Modifier.widthIn(min = 36.dp)
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp)
+                modifier = Modifier.padding(horizontal = 6.dp, vertical = 12.dp)
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = if (isLeftEdge) "Brightness" else "Volume",
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
-                )
+                if (customIcon != null) {
+                    customIcon()
+                } else {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = if (isLeftEdge) "Brightness" else "Volume",
+                        tint = if (isMuted) Color.White.copy(alpha = 0.65f) else Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
 
-                // Vertical level bar
+                // Slim 4.dp x 96.dp vertical level track
                 Box(
                     modifier = Modifier
-                        .width(8.dp)
-                        .height(110.dp)
-                        .clip(RoundedCornerShape(4.dp))
-                        .background(Color.White.copy(alpha = 0.18f)),
+                        .width(4.dp)
+                        .height(96.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color.White.copy(alpha = 0.16f)),
                     contentAlignment = Alignment.BottomCenter
                 ) {
+                    val fillModifier = if (isMuted) {
+                        Modifier.background(Color.White.copy(alpha = 0.35f))
+                    } else {
+                        Modifier.background(
+                            Brush.verticalGradient(
+                                colors = listOf(Champagne, AmberGold)
+                            )
+                        )
+                    }
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .fillMaxHeight(progressFraction.coerceIn(0f, 1f))
-                            .clip(RoundedCornerShape(4.dp))
-                            .background(Champagne)
+                            .fillMaxHeight(animatedFraction)
+                            .clip(RoundedCornerShape(2.dp))
+                            .then(fillModifier)
                     )
                 }
 
                 Text(
                     text = label,
-                    color = Color.White,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.ExtraBold
+                    color = if (isMuted) Color.White.copy(alpha = 0.55f) else Color.White.copy(alpha = 0.92f),
+                    style = TextStyle(
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        fontFeatureSettings = "tnum"
+                    ),
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
@@ -445,7 +691,7 @@ fun PhoneTouchLockOverlay(
 }
 
 /**
- * Top vertical gradient scrim (`Color.Black.copy(alpha = 0.65f) -> Color.Transparent`)
+ * Top vertical gradient scrim (`Color.Black.copy(alpha = 0.52f) -> Color.Transparent`)
  * rendered behind the Phone player top bar so HUD controls remain readable over bright video frames.
  */
 @Composable
@@ -459,7 +705,7 @@ fun PhonePlayerTopScrim(
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
-                        Color.Black.copy(alpha = 0.65f),
+                        Color.Black.copy(alpha = 0.52f),
                         Color.Transparent
                     )
                 )
@@ -469,7 +715,7 @@ fun PhonePlayerTopScrim(
 }
 
 /**
- * Bottom vertical gradient scrim (`Color.Transparent -> Color.Black.copy(alpha = 0.75f)`)
+ * Bottom vertical gradient scrim (`Color.Transparent -> Color.Black.copy(alpha = 0.58f)`)
  * rendered behind the Phone player bottom bar so HUD controls remain readable over bright video frames.
  */
 @Composable
@@ -484,7 +730,7 @@ fun PhonePlayerBottomScrim(
                 Brush.verticalGradient(
                     colors = listOf(
                         Color.Transparent,
-                        Color.Black.copy(alpha = 0.75f)
+                        Color.Black.copy(alpha = 0.58f)
                     )
                 )
             )
@@ -599,7 +845,7 @@ fun PhonePlayerBottomActionBar(
                     }
                     PhoneBottomChip.LOCK -> {
                         PhoneBottomActionChip(
-                            icon = Icons.Default.LockOpen,
+                            icon = Icons.Default.Lock,
                             label = "Lock",
                             isActive = false,
                             onClick = onEngageTouchLock,
@@ -614,11 +860,11 @@ fun PhonePlayerBottomActionBar(
 
         // Trailing More / Settings icon button (minimum 48dp touch target, gold dot when Sleep timer active)
         Surface(
-            color = Color.White.copy(alpha = 0.12f),
+            color = Color(0x520B0E14),
             shape = RoundedCornerShape(50),
             border = BorderStroke(
-                width = 1.dp,
-                color = if (isSleepTimerActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f)
+                width = 0.75.dp,
+                color = if (isSleepTimerActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
             ),
             modifier = Modifier
                 .size(48.dp)
@@ -657,11 +903,11 @@ private fun PhoneBottomActionChip(
 ) {
     val contentTint = if (isActive) AmberGold else Color.White
     Surface(
-        color = if (isActive) AmberGold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.12f),
+        color = if (isActive) AmberGold.copy(alpha = 0.16f) else Color(0x520B0E14),
         shape = RoundedCornerShape(50),
         border = BorderStroke(
-            width = 1.dp,
-            color = if (isActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.16f)
+            width = 0.75.dp,
+            color = if (isActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
         ),
         modifier = modifier
             .heightIn(min = 48.dp)

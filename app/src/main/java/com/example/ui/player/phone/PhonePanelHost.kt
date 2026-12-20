@@ -1,10 +1,17 @@
 package com.example.ui.player.phone
 
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,19 +38,21 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
@@ -162,16 +171,15 @@ fun resolvePhoneBottomChips(
 }
 
 /**
- * Orientation-aware Phone overlay panel container (PH-13 Phase 2 / T-049):
- * - When `activePanel == PhonePanel.NONE`, renders nothing.
- * - Renders a full-screen dismissible scrim (`Color.Black.copy(alpha = 0.42f)`, clickable without ripple).
- * - Landscape: right-side panel (`Alignment.CenterEnd`, width `360..400dp`, `fillMaxHeight()`,
- *   dark translucent surface `Color(0xF0111318)` with 1.dp left border `Color.White.copy(alpha = 0.12f)`,
- *   `displayCutoutPadding()` and `navigationBarsPadding()`) keeping video visible on the left.
- * - Portrait: docked bottom panel (`Alignment.BottomCenter`, `fillMaxWidth()`,
- *   `heightIn(max = (maxHeightDp * 0.62f).dp)`, `RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)`,
- *   `navigationBarsPadding()`).
- * - Includes a clean header row (`title` + 48dp Close `IconButton` with `contentDescription = "Close"`).
+ * Orientation-aware floating translucent Phone overlay panel container (PH-22 Stage 1 / T-079):
+ * - Uses smooth 200ms ease-out `AnimatedVisibility` transitions while retaining the last non-NONE
+ *   title during exit so the panel never flashes empty.
+ * - Landscape: subtle directional scrim (transparent left -> 16% black right) with a detached
+ *   floating translucent glass card (`Color(0xB80E121A)` + vertical luminance sheen, 12.dp edge
+ *   inset, `RoundedCornerShape(20.dp)` clipped before background, `0.75.dp` hairline border,
+ *   width `360..400dp`).
+ * - Portrait: 24% scrim with docked translucent sheet (`Color(0xCC0E121A)`, `RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)`,
+ *   centered `32.dp x 4.dp` drag-handle pill, `0.75.dp` rim, max height 62%).
  */
 @Composable
 fun PhonePanelHost(
@@ -182,99 +190,188 @@ fun PhonePanelHost(
     modifier: Modifier = Modifier,
     content: @Composable ColumnScope.() -> Unit
 ) {
-    if (activePanel == PhonePanel.NONE) return
+    val isVisible = activePanel != PhonePanel.NONE
+    var retainedTitle by remember { mutableStateOf(title) }
+    if (isVisible && title.isNotBlank()) {
+        retainedTitle = title
+    }
 
     val scrimInteraction = remember { MutableInteractionSource() }
     val panelInteraction = remember { MutableInteractionSource() }
 
-    BoxWithConstraints(
-        modifier = modifier
-            .fillMaxSize()
-            .testTag("phone_panel_host")
+    AnimatedVisibility(
+        visible = isVisible,
+        enter = fadeIn(animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+        exit = fadeOut(animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing)),
+        modifier = modifier.fillMaxSize()
     ) {
-        val maxWidthDp = maxWidth.value.roundToInt().coerceAtLeast(320)
-        val maxHeightDp = maxHeight.value.roundToInt().coerceAtLeast(320)
-
-        // Full-screen dismissible scrim (no ripple)
-        Box(
+        val animScope = this
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.42f))
-                .clickable(
-                    interactionSource = scrimInteraction,
-                    indication = null,
-                    onClick = onDismiss
-                )
-                .testTag("phone_panel_scrim")
-        )
+                .testTag("phone_panel_host")
+        ) {
+            val maxWidthDp = maxWidth.value.roundToInt().coerceAtLeast(320)
+            val maxHeightDp = maxHeight.value.roundToInt().coerceAtLeast(320)
 
-        if (isLandscape) {
-            val panelWidthDp = resolvePhoneLandscapePanelWidthDp(maxWidthDp).dp
-            Box(
-                modifier = Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(panelWidthDp)
-                    .fillMaxHeight()
-                    .background(Color(0xF0111318))
-                    .border(
-                        width = 1.dp,
-                        color = Color.White.copy(alpha = 0.12f),
-                        shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp)
+            // Full-screen dismissible scrim (no ripple)
+            val scrimModifier = if (isLandscape) {
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.horizontalGradient(
+                            colors = listOf(
+                                Color.Transparent,
+                                Color.Black.copy(alpha = 0.16f)
+                            )
+                        )
                     )
-                    .clickable(
-                        interactionSource = panelInteraction,
-                        indication = null,
-                        onClick = {}
-                    )
-                    .displayCutoutPadding()
-                    .navigationBarsPadding()
-                    .padding(horizontal = 16.dp, vertical = 12.dp)
-                    .testTag("phone_landscape_right_panel")
-            ) {
-                Column(modifier = Modifier.fillMaxSize()) {
-                    PhonePanelHeaderRow(
-                        title = title,
-                        onDismiss = onDismiss
-                    )
-                    HorizontalDivider(
-                        color = Color.White.copy(alpha = 0.10f),
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
-                    content()
-                }
+            } else {
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.24f))
             }
-        } else {
-            val maxSheetHeightDp = (maxHeightDp * 0.62f).dp
-            Surface(
-                color = Color(0xF0111318),
-                shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth()
-                    .heightIn(max = maxSheetHeightDp)
+            Box(
+                modifier = scrimModifier
                     .clickable(
-                        interactionSource = panelInteraction,
+                        interactionSource = scrimInteraction,
                         indication = null,
-                        onClick = {}
+                        onClick = onDismiss
                     )
-                    .navigationBarsPadding()
-                    .testTag("phone_portrait_bottom_panel")
-            ) {
-                Column(
+                    .testTag("phone_panel_scrim")
+            )
+
+            if (isLandscape) {
+                val panelWidthDp = resolvePhoneLandscapePanelWidthDp(maxWidthDp).dp
+                val floatingShape = RoundedCornerShape(20.dp)
+                val panelEnterExitModifier = with(animScope) {
+                    Modifier.animateEnterExit(
+                        enter = slideInHorizontally(
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                            initialOffsetX = { fullWidth -> (fullWidth * 0.45f).roundToInt() }
+                        ) + fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+                        exit = slideOutHorizontally(
+                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                            targetOffsetX = { fullWidth -> (fullWidth * 0.45f).roundToInt() }
+                        ) + fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing))
+                    )
+                }
+
+                Box(
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .align(Alignment.CenterEnd)
+                        .then(panelEnterExitModifier)
+                        .displayCutoutPadding()
+                        .navigationBarsPadding()
+                        .padding(12.dp)
+                        .width(panelWidthDp)
+                        .fillMaxHeight()
+                        .clip(floatingShape)
+                        .background(Color(0xB80E121A))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.06f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                        .border(
+                            width = 0.75.dp,
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = floatingShape
+                        )
+                        .clickable(
+                            interactionSource = panelInteraction,
+                            indication = null,
+                            onClick = {}
+                        )
                         .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .testTag("phone_landscape_right_panel")
                 ) {
-                    PhonePanelHeaderRow(
-                        title = title,
-                        onDismiss = onDismiss
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        PhonePanelHeaderRow(
+                            title = retainedTitle,
+                            onDismiss = onDismiss
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                        content()
+                    }
+                }
+            } else {
+                val maxSheetHeightDp = (maxHeightDp * 0.62f).dp
+                val sheetShape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+                val sheetEnterExitModifier = with(animScope) {
+                    Modifier.animateEnterExit(
+                        enter = slideInVertically(
+                            animationSpec = tween(durationMillis = 200, easing = FastOutSlowInEasing),
+                            initialOffsetY = { fullHeight -> (fullHeight * 0.45f).roundToInt() }
+                        ) + fadeIn(tween(durationMillis = 200, easing = FastOutSlowInEasing)),
+                        exit = slideOutVertically(
+                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                            targetOffsetY = { fullHeight -> (fullHeight * 0.45f).roundToInt() }
+                        ) + fadeOut(tween(durationMillis = 180, easing = FastOutSlowInEasing))
                     )
-                    HorizontalDivider(
-                        color = Color.White.copy(alpha = 0.10f),
-                        modifier = Modifier.padding(bottom = 10.dp)
-                    )
-                    content()
+                }
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .then(sheetEnterExitModifier)
+                        .fillMaxWidth()
+                        .heightIn(max = maxSheetHeightDp)
+                        .clip(sheetShape)
+                        .background(Color(0xCC0E121A))
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.06f),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                        .border(
+                            width = 0.75.dp,
+                            color = Color.White.copy(alpha = 0.14f),
+                            shape = sheetShape
+                        )
+                        .clickable(
+                            interactionSource = panelInteraction,
+                            indication = null,
+                            onClick = {}
+                        )
+                        .navigationBarsPadding()
+                        .testTag("phone_portrait_bottom_panel")
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.CenterHorizontally)
+                                .padding(bottom = 6.dp)
+                                .width(32.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color.White.copy(alpha = 0.24f))
+                        )
+                        PhonePanelHeaderRow(
+                            title = retainedTitle,
+                            onDismiss = onDismiss
+                        )
+                        HorizontalDivider(
+                            thickness = 0.5.dp,
+                            color = Color.White.copy(alpha = 0.10f),
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                        content()
+                    }
                 }
             }
         }
@@ -319,12 +416,11 @@ private fun PhonePanelHeaderRow(
 
 /**
  * Unified Phone Player Settings Panel (`PhonePanel.SETTINGS`) combining secondary controls
- * cleanly in a single scrollable Column with >=48dp minimum touch targets and restrained gold semantics:
- * - Playback Speed (VOD only): 0.5x, 0.75x, 1x, 1.25x, 1.5x, 2x (`testTag("player_speed_button")`)
- * - Sleep Timer: Off, 15m, 30m, 45m, 60m, 90m + active remaining readout (`testTag("player_sleep_timer_button")`)
- * - Aspect Ratio: Fit, Fill, 16:9, Zoom (`testTag("player_aspect_ratio_button")`)
- * - Screen Rotation: Lock Landscape / Auto Rotate (`testTag("player_rotate_button")`)
- * - Touch Lock: "Lock screen controls" (`testTag("player_touch_lock_button")`)
+ * in equal-width segmented tracks with >=48dp touch targets and zero horizontal overflow:
+ * - Playback Speed (VOD only): 2 equal-width rows of 3 (`0.5x | 0.75x | 1x` and `1.25x | 1.5x | 2x`) (`testTag("player_speed_button")`)
+ * - Sleep Timer: 2 equal-width rows of 3 (`Off | 15m | 30m` and `45m | 60m | 90m`) (`testTag("player_sleep_timer_button")`)
+ * - Aspect Ratio: 1 full-width segmented row (`Fit | Fill | 16:9 | Zoom`) (`testTag("player_aspect_ratio_button")`)
+ * - Screen Rotation: frameless translucent row (`Lock Landscape` / `Auto Rotate`) (`testTag("player_rotate_button")`)
  */
 @Composable
 fun PhoneSettingsPanel(
@@ -337,16 +433,20 @@ fun PhoneSettingsPanel(
     onSelectSleepTimerMinutes: (Int?) -> Unit,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onToggleOrientation: () -> Unit,
-    onActivateTouchLock: () -> Unit,
+    onActivateTouchLock: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    // Kept as optional defaulted parameter for call-site compatibility (Touch Lock lives on bottom bar)
+    @Suppress("UNUSED_EXPRESSION")
+    onActivateTouchLock
+
     Column(
         modifier = modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 1. Playback Speed (VOD only)
+        // 1. Playback Speed (VOD only) — 2 equal-width rows of 3
         if (!isLive) {
             Column(
                 modifier = Modifier
@@ -357,29 +457,27 @@ fun PhoneSettingsPanel(
                 PhoneSettingsSectionLabel(
                     icon = Icons.Default.Speed,
                     title = "Playback speed",
-                    activeValueLabel = if (playbackSpeed != 1.0f) "${formatSpeedChipLabel(playbackSpeed)}" else null
+                    activeValueLabel = if (playbackSpeed != 1.0f) formatSpeedChipLabel(playbackSpeed) else null
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val speeds = listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
-                    speeds.forEach { speed ->
-                        val isSelected = playbackSpeed == speed
-                        PhoneSettingsChoiceChip(
-                            label = formatSpeedChipLabel(speed),
-                            selected = isSelected,
-                            onClick = { onSelectPlaybackSpeed(speed) }
-                        )
-                    }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    PhoneSegmentedPillRow(
+                        items = listOf(0.5f, 0.75f, 1.0f),
+                        selectedItem = playbackSpeed,
+                        labelOf = ::formatSpeedChipLabel,
+                        onSelect = onSelectPlaybackSpeed
+                    )
+                    PhoneSegmentedPillRow(
+                        items = listOf(1.25f, 1.5f, 2.0f),
+                        selectedItem = playbackSpeed,
+                        labelOf = ::formatSpeedChipLabel,
+                        onSelect = onSelectPlaybackSpeed
+                    )
                 }
             }
-            HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+            HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
         }
 
-        // 2. Sleep Timer
+        // 2. Sleep Timer — 2 equal-width rows of 3 (zero right-edge clipping)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -391,27 +489,25 @@ fun PhoneSettingsPanel(
                 title = "Sleep timer",
                 activeValueLabel = sleepTimerRemainingMinutes?.let { "${it}m remaining" }
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val sleepOptions = listOf<Int?>(null, 15, 30, 45, 60, 90)
-                sleepOptions.forEach { mins ->
-                    val isSelected = sleepTimerRemainingMinutes == mins
-                    PhoneSettingsChoiceChip(
-                        label = if (mins == null) "Off" else "${mins}m",
-                        selected = isSelected,
-                        onClick = { onSelectSleepTimerMinutes(mins) }
-                    )
-                }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                PhoneSegmentedPillRow(
+                    items = listOf<Int?>(null, 15, 30),
+                    selectedItem = sleepTimerRemainingMinutes,
+                    labelOf = { mins -> if (mins == null) "Off" else "${mins}m" },
+                    onSelect = onSelectSleepTimerMinutes
+                )
+                PhoneSegmentedPillRow(
+                    items = listOf<Int?>(45, 60, 90),
+                    selectedItem = sleepTimerRemainingMinutes,
+                    labelOf = { mins -> if (mins == null) "Off" else "${mins}m" },
+                    onSelect = onSelectSleepTimerMinutes
+                )
             }
         }
 
-        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
 
-        // 3. Aspect Ratio
+        // 3. Aspect Ratio — single full-width equal-width segmented pill track
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -423,32 +519,30 @@ fun PhoneSettingsPanel(
                 title = "Aspect ratio",
                 activeValueLabel = null
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val modes = listOf(
-                    AspectRatioMode.FIT to "Fit",
-                    AspectRatioMode.FILL to "Fill",
-                    AspectRatioMode.RATIO_16_9 to "16:9",
-                    AspectRatioMode.ZOOM to "Zoom"
-                )
-                modes.forEach { (mode, label) ->
-                    val isSelected = aspectRatioMode == mode
-                    PhoneSettingsChoiceChip(
-                        label = label,
-                        selected = isSelected,
-                        onClick = { onSelectAspectRatio(mode) }
-                    )
-                }
-            }
+            val modes = listOf(
+                AspectRatioMode.FIT,
+                AspectRatioMode.FILL,
+                AspectRatioMode.RATIO_16_9,
+                AspectRatioMode.ZOOM
+            )
+            PhoneSegmentedPillRow(
+                items = modes,
+                selectedItem = aspectRatioMode,
+                labelOf = { mode ->
+                    when (mode) {
+                        AspectRatioMode.FIT -> "Fit"
+                        AspectRatioMode.FILL -> "Fill"
+                        AspectRatioMode.RATIO_16_9 -> "16:9"
+                        AspectRatioMode.ZOOM -> "Zoom"
+                    }
+                },
+                onSelect = onSelectAspectRatio
+            )
         }
 
-        HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+        HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
 
-        // 4. Screen Rotation toggle row
+        // 4. Screen Rotation toggle row (clean frameless translucent style)
         PhoneSettingsActionRow(
             icon = Icons.Default.ScreenRotation,
             title = if (isLandscapeLocked) "Lock Landscape" else "Auto Rotate",
@@ -456,16 +550,6 @@ fun PhoneSettingsPanel(
             isActive = isLandscapeLocked,
             onClick = onToggleOrientation,
             modifier = Modifier.testTag("player_rotate_button")
-        )
-
-        // 5. Touch Lock action row
-        PhoneSettingsActionRow(
-            icon = Icons.Default.LockOpen,
-            title = "Lock screen controls",
-            subtitle = "Prevent accidental touches while watching",
-            isActive = false,
-            onClick = onActivateTouchLock,
-            modifier = Modifier.testTag("player_touch_lock_button")
         )
 
         Spacer(modifier = Modifier.height(6.dp))
@@ -518,45 +602,61 @@ private fun PhoneSettingsSectionLabel(
 }
 
 @Composable
-private fun PhoneSettingsChoiceChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit,
+private fun <T> PhoneSegmentedPillRow(
+    items: List<T>,
+    selectedItem: T,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        color = if (selected) AmberGold.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) AmberGold else Color.White.copy(alpha = 0.14f)
-        ),
+    val trackShape = RoundedCornerShape(12.dp)
+    Row(
         modifier = modifier
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .fillMaxWidth()
+            .clip(trackShape)
+            .background(Color.White.copy(alpha = 0.06f))
+            .border(
+                width = 0.75.dp,
+                color = Color.White.copy(alpha = 0.10f),
+                shape = trackShape
+            )
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            if (selected) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = null,
-                    tint = AmberGold,
-                    modifier = Modifier.size(15.dp)
+        items.forEach { item ->
+            val selected = item == selectedItem
+            val pillShape = RoundedCornerShape(9.dp)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 48.dp)
+                    .clip(pillShape)
+                    .background(if (selected) AmberGold.copy(alpha = 0.20f) else Color.Transparent)
+                    .then(
+                        if (selected) {
+                            Modifier.border(
+                                width = 0.75.dp,
+                                color = AmberGold.copy(alpha = 0.70f),
+                                shape = pillShape
+                            )
+                        } else {
+                            Modifier
+                        }
+                    )
+                    .clickable { onSelect(item) },
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = labelOf(item),
+                    color = if (selected) AmberGold else Color.White.copy(alpha = 0.88f),
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = label,
-                color = if (selected) AmberGold else Color.White,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                maxLines = 1,
-                softWrap = false
-            )
         }
     }
 }
@@ -570,57 +670,59 @@ private fun PhoneSettingsActionRow(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Surface(
-        color = if (isActive) AmberGold.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.06f),
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (isActive) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.12f)
-        ),
+    val rowShape = RoundedCornerShape(12.dp)
+    Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = 52.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = title,
-                tint = if (isActive) AmberGold else Color.White.copy(alpha = 0.88f),
-                modifier = Modifier.size(20.dp)
+            .clip(rowShape)
+            .background(if (isActive) AmberGold.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f))
+            .then(
+                if (isActive) {
+                    Modifier.border(
+                        width = 0.75.dp,
+                        color = AmberGold.copy(alpha = 0.55f),
+                        shape = rowShape
+                    )
+                } else {
+                    Modifier
+                }
             )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    color = if (isActive) AmberGold else Color.White,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = subtitle,
-                    color = Color.White.copy(alpha = 0.65f),
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-            if (isActive) {
-                Icon(
-                    imageVector = Icons.Default.Check,
-                    contentDescription = "Active",
-                    tint = AmberGold,
-                    modifier = Modifier.size(18.dp)
-                )
-            }
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = title,
+            tint = if (isActive) AmberGold else Color.White.copy(alpha = 0.88f),
+            modifier = Modifier.size(20.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = if (isActive) AmberGold else Color.White,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = subtitle,
+                color = Color.White.copy(alpha = 0.62f),
+                fontSize = 12.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (isActive) {
+            Icon(
+                imageVector = Icons.Default.Check,
+                contentDescription = "Active",
+                tint = AmberGold,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }

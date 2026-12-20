@@ -1,0 +1,63 @@
+package com.example
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.File
+
+/**
+ * Pure JVM release verification for PH-22 Stage 3 (T-081 — AND v2.18.0 / versionCode 44):
+ * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=44` and `SETPLAY_VERSION_NAME=2.18.0`.
+ * - Confirms `TvPlayerScreen.kt` aligns all 5 TV player drawers to the translucent hairline
+ *   rhythm (`0.05f` / `0.10f` / `0.14f`) while preserving PH-20 focus restoration, `tvFocusRegion`,
+ *   `executeThreeStepTvBack`, and feed switcher / Other Regions tags.
+ */
+class PlayerPolishReleaseV218Test {
+
+    private fun readProjectFile(relativeFromApp: String, relativeFromRoot: String): String {
+        val candidates = listOf(File(relativeFromApp), File(relativeFromRoot))
+        val file = candidates.firstOrNull { it.exists() }
+            ?: error("Unable to locate $relativeFromRoot from ${File(".").absolutePath}")
+        return file.readText()
+    }
+
+    @Test
+    fun gradleProperties_declaresAndV2180ReleaseCut() {
+        val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
+        assertTrue(
+            "Expected SETPLAY_VERSION_CODE=44 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=44")
+        )
+        assertTrue(
+            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
+        )
+    }
+
+    @Test
+    fun tvPlayerScreen_appliesTranslucentDrawerRhythmAndPreservesFocusContracts() {
+        val tvSrc = readProjectFile(
+            "src/main/java/com/example/ui/player/tv/TvPlayerScreen.kt",
+            "app/src/main/java/com/example/ui/player/tv/TvPlayerScreen.kt"
+        )
+        assertTrue(
+            "Expected refined translucent resting fill (0.05f) and hairline border (0.10f) in TvPlayerScreen.kt",
+            tvSrc.contains("Color.White.copy(alpha = 0.05f)") &&
+                tvSrc.contains("Color.White.copy(alpha = 0.10f)") &&
+                tvSrc.contains("AmberGold.copy(alpha = 0.14f)")
+        )
+        assertFalse(
+            "Expected redundant Sources drawer boilerplate subtitle removed from TvPlayerScreen.kt",
+            tvSrc.contains("Switch bouquet, quality, or backup source without exiting")
+        )
+        listOf(
+            "restoreFocusRequester",
+            "tvFocusRegion",
+            "executeThreeStepTvBack",
+            "player_feed_switcher_sheet",
+            "player_other_regions_toggle"
+        ).forEach { token ->
+            assertTrue("Expected '$token' preserved in TvPlayerScreen.kt", tvSrc.contains(token))
+        }
+    }
+}

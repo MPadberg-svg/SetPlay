@@ -29,17 +29,17 @@ class TvSyncSheetUxAndReleaseTest {
     }
 
     @Test
-    fun `gradle properties declares SETPLAY_VERSION_CODE 43 and SETPLAY_VERSION_NAME 2_17_1`() {
+    fun `gradle properties declares SETPLAY_VERSION_CODE 44 and SETPLAY_VERSION_NAME 2_18_0`() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         val codeMatch = Regex("""SETPLAY_VERSION_CODE=(\d+)""").find(gradleProps)
         val versionCode = codeMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE >= 43 in gradle.properties, found $versionCode",
-            versionCode >= 43
+            "Expected SETPLAY_VERSION_CODE >= 44 in gradle.properties, found $versionCode",
+            versionCode >= 44
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.17.1 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.17.1")
+            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
         )
     }
 

@@ -1262,7 +1262,6 @@ fun TvPlayerScreen(
         TvRightSideDrawer(
             visible = activeDrawer == TvDrawerKind.FEEDS,
             title = "Sources (${primarySourceCount.coerceAtLeast(1)})",
-            subtitle = "Switch bouquet, quality, or backup source without exiting",
             restoreFocusRequester = drawerRestoreFocusRequester,
             onDismiss = { activeDrawer = TvDrawerKind.NONE }
         ) {
@@ -1287,9 +1286,9 @@ fun TvPlayerScreen(
 
                 if (otherRegionSources.isNotEmpty()) {
                     Surface(
-                        color = Color(0xFF101C2D),
+                        color = Color.White.copy(alpha = 0.05f),
                         shape = RoundedCornerShape(12.dp),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f)),
+                        border = BorderStroke(0.75.dp, Color.White.copy(alpha = 0.10f)),
                         modifier = Modifier
                             .fillMaxWidth()
                             .tvFocusableAction(
@@ -1805,11 +1804,11 @@ private fun TvDrawerOptionRow(
     onClick: () -> Unit
 ) {
     Surface(
-        color = if (selected) AmberGold.copy(alpha = 0.22f) else Color(0xFF101C2D),
+        color = if (selected) AmberGold.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f),
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) AmberGold else Color.White.copy(alpha = 0.10f)
+            width = if (selected) 1.dp else 0.75.dp,
+            color = if (selected) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.10f)
         ),
         modifier = Modifier
             .fillMaxWidth()
@@ -1873,15 +1872,15 @@ private fun TvChannelSourceRow(
         baseBouquet
     }
     Surface(
-        color = if (isCurrent) AmberGold.copy(alpha = 0.16f) else Color(0xFF131D2E),
+        color = if (isCurrent) AmberGold.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.05f),
         shape = RoundedCornerShape(12.dp),
         border = BorderStroke(
-            width = if (isCurrent) 1.5.dp else 1.dp,
-            color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f)
+            width = if (isCurrent) 1.dp else 0.75.dp,
+            color = if (isCurrent) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.10f)
         ),
         modifier = Modifier
             .fillMaxWidth()
-            .tvFocusableControl(
+            .tvFocusableAction(
                 accentColor = AmberGold,
                 shape = RoundedCornerShape(12.dp),
                 onClick = onClick

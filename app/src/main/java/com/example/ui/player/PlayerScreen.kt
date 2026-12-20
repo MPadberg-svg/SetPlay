@@ -159,7 +159,10 @@ import com.example.data.remote.WyzieSubtitleOption
 import com.example.data.repository.FootballMatch
 import androidx.compose.ui.platform.LocalDensity
 import com.example.ui.components.TvRightSideDrawer
+import com.example.ui.player.common.buildChannelPanelItems
 import com.example.ui.player.phone.DoubleTapSeekAccumulator
+import com.example.ui.player.phone.MinimalSunHudIcon
+import com.example.ui.player.phone.MinimalVolumeHudIcon
 import com.example.ui.player.phone.PhoneBackAction
 import com.example.ui.player.phone.PhoneChannelPanel
 import com.example.ui.player.phone.PhoneEdgeLevelBarHud
@@ -174,8 +177,10 @@ import com.example.ui.player.phone.PhoneSubtitlePanel
 import com.example.ui.player.phone.PhoneTouchLockOverlay
 import com.example.ui.player.phone.RememberAndRestoreWindowBrightnessEffect
 import com.example.ui.player.phone.phoneSafeDragGestures
+import com.example.ui.player.phone.resolveBrightnessHudLevel
 import com.example.ui.player.phone.resolvePhoneBackAction
 import com.example.ui.player.phone.resolvePhoneBottomChips
+import com.example.ui.player.phone.resolveVolumeHudLevel
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.DarkGraphite
 import com.example.ui.theme.LiveRed
@@ -981,6 +986,7 @@ fun PlayerScreen(
             label = "${uiState.brightnessPercent}%",
             progressFraction = (uiState.brightnessPercent / 100f).coerceIn(0f, 1f),
             isLeftEdge = true,
+            customIcon = { MinimalSunHudIcon(resolveBrightnessHudLevel(uiState.brightnessPercent)) },
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .padding(start = 24.dp)
@@ -994,6 +1000,8 @@ fun PlayerScreen(
             label = "$volPct%",
             progressFraction = (volPct / 100f).coerceIn(0f, 1f),
             isLeftEdge = false,
+            isMuted = (volPct == 0),
+            customIcon = { MinimalVolumeHudIcon(resolveVolumeHudLevel(volPct)) },
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 24.dp)
@@ -1141,7 +1149,7 @@ fun PlayerScreen(
 
         // 8. Clean, Simple, Professional Cinema Player Controls Overlay
         AnimatedVisibility(
-            visible = uiState.isControlsVisible && !uiState.isTouchLocked,
+            visible = uiState.isControlsVisible && !uiState.isTouchLocked && effectiveActivePanel == PhonePanel.NONE,
             enter = fadeIn(tween(180)),
             exit = fadeOut(tween(180)),
             modifier = Modifier.fillMaxSize()
@@ -1324,23 +1332,20 @@ fun PlayerScreen(
                             }
                         }
 
-                        // Channel List Drawer (Live TV only — opens Live Channel browser via PhonePanelHost)
-                        if (uiState.isLive && (zapperChannelList.isNotEmpty() || uiState.siblingChannels.isNotEmpty())) {
-                            val isChannelsOpen = activePhonePanel == PhonePanel.CHANNELS || uiState.isChannelZapperOpen
-                            IconButton(
-                                onClick = {
-                                    if (isChannelsOpen) {
-                                        activePhonePanel = PhonePanel.NONE
-                                        viewModel.toggleChannelZapper(false)
-                                    } else {
-                                        activePhonePanel = PhonePanel.CHANNELS
-                                    }
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .tvFocusableControl(
-                                        accentColor = AmberGold,
-                                        shape = CircleShape,
+                        // Top-Right Utility Micro-Backdrop (Channels, Favorite, PiP) for legibility over bright watermarks
+                        Surface(
+                            color = Color(0x470B0E14),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.12f))
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 2.dp)
+                            ) {
+                                // Channel List Drawer (Live TV only — opens Live Channel browser via PhonePanelHost)
+                                if (uiState.isLive && (zapperChannelList.isNotEmpty() || uiState.siblingChannels.isNotEmpty())) {
+                                    val isChannelsOpen = activePhonePanel == PhonePanel.CHANNELS || uiState.isChannelZapperOpen
+                                    IconButton(
                                         onClick = {
                                             if (isChannelsOpen) {
                                                 activePhonePanel = PhonePanel.NONE
@@ -1348,59 +1353,74 @@ fun PlayerScreen(
                                             } else {
                                                 activePhonePanel = PhonePanel.CHANNELS
                                             }
-                                        }
-                                    )
-                                    .testTag("player_zapper_drawer_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
-                                    contentDescription = "Channels",
-                                    tint = if (isChannelsOpen) AmberGold else PlayerTextPrimary,
-                                    modifier = Modifier.size(21.dp)
-                                )
-                            }
-                        }
+                                        },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .tvFocusableControl(
+                                                accentColor = AmberGold,
+                                                shape = CircleShape,
+                                                onClick = {
+                                                    if (isChannelsOpen) {
+                                                        activePhonePanel = PhonePanel.NONE
+                                                        viewModel.toggleChannelZapper(false)
+                                                    } else {
+                                                        activePhonePanel = PhonePanel.CHANNELS
+                                                    }
+                                                }
+                                            )
+                                            .testTag("player_zapper_drawer_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.FormatListBulleted,
+                                            contentDescription = "Channels",
+                                            tint = if (isChannelsOpen) AmberGold else PlayerTextPrimary,
+                                            modifier = Modifier.size(21.dp)
+                                        )
+                                    }
+                                }
 
-                        // Favorite Toggle
-                        val isFav = uiState.currentStream?.isFavorite == true
-                        IconButton(
-                            onClick = { uiState.currentStream?.let { onToggleFavorite(it) } },
-                            modifier = Modifier
-                                .size(48.dp)
-                                .tvFocusableControl(
-                                    accentColor = AmberGold,
-                                    shape = CircleShape,
-                                    onClick = { uiState.currentStream?.let { onToggleFavorite(it) } }
-                                )
-                                .testTag("player_favorite_button")
-                        ) {
-                            Icon(
-                                imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
-                                contentDescription = "Favorite",
-                                tint = if (isFav) AmberGold else PlayerTextPrimary,
-                                modifier = Modifier.size(21.dp)
-                            )
-                        }
-
-                        // In-App Picture-in-Picture (Phone & Tablet touch edition only)
-                        if (shouldShowMobilePlayerControls(activeEdition)) {
-                            IconButton(
-                                onClick = { onEnterInAppPip() },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .tvFocusableControl(
-                                        accentColor = AmberGold,
-                                        shape = CircleShape,
-                                        onClick = { onEnterInAppPip() }
+                                // Favorite Toggle
+                                val isFav = uiState.currentStream?.isFavorite == true
+                                IconButton(
+                                    onClick = { uiState.currentStream?.let { onToggleFavorite(it) } },
+                                    modifier = Modifier
+                                        .size(48.dp)
+                                        .tvFocusableControl(
+                                            accentColor = AmberGold,
+                                            shape = CircleShape,
+                                            onClick = { uiState.currentStream?.let { onToggleFavorite(it) } }
+                                        )
+                                        .testTag("player_favorite_button")
+                                ) {
+                                    Icon(
+                                        imageVector = if (isFav) Icons.Default.Star else Icons.Default.StarBorder,
+                                        contentDescription = "Favorite",
+                                        tint = if (isFav) AmberGold else PlayerTextPrimary,
+                                        modifier = Modifier.size(21.dp)
                                     )
-                                    .testTag("player_pip_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.PictureInPictureAlt,
-                                    contentDescription = "Picture in Picture",
-                                    tint = PlayerTextPrimary,
-                                    modifier = Modifier.size(20.dp)
-                                )
+                                }
+
+                                // In-App Picture-in-Picture (Phone & Tablet touch edition only)
+                                if (shouldShowMobilePlayerControls(activeEdition)) {
+                                    IconButton(
+                                        onClick = { onEnterInAppPip() },
+                                        modifier = Modifier
+                                            .size(48.dp)
+                                            .tvFocusableControl(
+                                                accentColor = AmberGold,
+                                                shape = CircleShape,
+                                                onClick = { onEnterInAppPip() }
+                                            )
+                                            .testTag("player_pip_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.PictureInPictureAlt,
+                                            contentDescription = "Picture in Picture",
+                                            tint = PlayerTextPrimary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                     }
@@ -1587,10 +1607,28 @@ fun PlayerScreen(
             }
         }
 
-        // 9. Unified Orientation-Aware PhonePanelHost (360-400dp Landscape Right Panel / 62% Portrait Bottom Sheet)
+        // 9. Unified Orientation-Aware PhonePanelHost (Floating Translucent Glass Landscape / Portrait Bottom Sheet)
+        val liveChannelsFallback = if (zapperChannelList.isNotEmpty()) zapperChannelList else uiState.siblingChannels
+        val liveChannelsCount = remember(
+            tvBrowserState.channels,
+            liveChannelsFallback,
+            uiState.currentStream?.streamId,
+            tvBrowserState.searchQuery
+        ) {
+            buildChannelPanelItems(
+                channels = tvBrowserState.channels,
+                fallbackChannels = liveChannelsFallback,
+                currentStream = uiState.currentStream,
+                searchQuery = tvBrowserState.searchQuery
+            ).count { !StreamMetadataParser.isProviderSeparatorRow(it.name) }
+        }
+        var retainedPhonePanel by remember { mutableStateOf(effectiveActivePanel) }
+        if (effectiveActivePanel != PhonePanel.NONE) {
+            retainedPhonePanel = effectiveActivePanel
+        }
         val panelTitle = when (effectiveActivePanel) {
             PhonePanel.NONE -> ""
-            PhonePanel.CHANNELS -> "Live Channels"
+            PhonePanel.CHANNELS -> if (liveChannelsCount > 0) "Live Channels · $liveChannelsCount" else "Live Channels"
             PhonePanel.EPISODES -> "Episodes (${seriesEpisodes.size})"
             PhonePanel.SUBTITLES -> "Subtitles"
             PhonePanel.AUDIO -> "Audio"
@@ -1616,13 +1654,13 @@ fun PlayerScreen(
                 }
             }
         ) {
-            when (effectiveActivePanel) {
+            when (retainedPhonePanel) {
                 PhonePanel.NONE -> Unit
 
                 PhonePanel.CHANNELS -> {
                     PhoneChannelPanel(
                         browserState = tvBrowserState,
-                        siblingFallbackChannels = if (zapperChannelList.isNotEmpty()) zapperChannelList else uiState.siblingChannels,
+                        siblingFallbackChannels = liveChannelsFallback,
                         currentStream = uiState.currentStream,
                         onSelectCategory = { catId ->
                             viewModel.onTvBrowserCategoryFocused(playlist.id, catId, debounceMs = 0L)
@@ -1764,19 +1802,15 @@ fun PlayerScreen(
                             .fillMaxWidth()
                             .testTag("player_feed_switcher_sheet")
                     ) {
-                        Text(
-                            text = "Switch between bouquets, qualities, and backup sources for this channel.",
-                            color = PlayerTextSecondary,
-                            fontSize = 12.sp
-                        )
-                        Spacer(modifier = Modifier.height(10.dp))
                         LazyColumn(
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(max = 360.dp)
+                                .heightIn(max = 380.dp)
                         ) {
-                            items(resolvedSources, key = { "primary_${it.stream.streamId}" }) { source ->
+                            itemsIndexed(
+                                items = resolvedSources,
+                                key = { _, src -> "primary_${src.stream.streamId}" }
+                            ) { index, source ->
                                 val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
                                 PhoneChannelSourceRow(
                                     source = source,
@@ -1787,23 +1821,31 @@ fun PlayerScreen(
                                         activePhonePanel = PhonePanel.NONE
                                     }
                                 )
+                                if (index < resolvedSources.lastIndex) {
+                                    HorizontalDivider(
+                                        thickness = 0.5.dp,
+                                        color = Color.White.copy(alpha = 0.08f)
+                                    )
+                                }
                             }
                             if (otherRegionSources.isNotEmpty()) {
                                 item(key = "other_regions_toggle") {
+                                    if (resolvedSources.isNotEmpty()) {
+                                        HorizontalDivider(
+                                            thickness = 0.5.dp,
+                                            color = Color.White.copy(alpha = 0.10f),
+                                            modifier = Modifier.padding(top = 6.dp, bottom = 6.dp)
+                                        )
+                                    }
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .heightIn(min = 48.dp)
-                                            .clip(RoundedCornerShape(10.dp))
-                                            .background(Color.White.copy(alpha = 0.06f))
-                                            .border(
-                                                width = 1.dp,
-                                                color = Color.White.copy(alpha = 0.14f),
-                                                shape = RoundedCornerShape(10.dp)
-                                            )
+                                            .clip(RoundedCornerShape(12.dp))
+                                            .background(Color.White.copy(alpha = 0.05f))
                                             .tvFocusableControl(
                                                 accentColor = AmberGold,
-                                                shape = RoundedCornerShape(10.dp),
+                                                shape = RoundedCornerShape(12.dp),
                                                 onClick = { showOtherRegions = !showOtherRegions }
                                             )
                                             .padding(horizontal = 12.dp, vertical = 10.dp)
@@ -1832,7 +1874,10 @@ fun PlayerScreen(
                                     }
                                 }
                                 if (showOtherRegions) {
-                                    items(otherRegionSources, key = { "other_${it.stream.streamId}" }) { source ->
+                                    itemsIndexed(
+                                        items = otherRegionSources,
+                                        key = { _, src -> "other_${src.stream.streamId}" }
+                                    ) { index, source ->
                                         val isCurrent = source.isCurrent || source.stream.streamId == uiState.currentStream?.streamId
                                         PhoneChannelSourceRow(
                                             source = source,
@@ -1843,6 +1888,12 @@ fun PlayerScreen(
                                                 activePhonePanel = PhonePanel.NONE
                                             }
                                         )
+                                        if (index < otherRegionSources.lastIndex) {
+                                            HorizontalDivider(
+                                                thickness = 0.5.dp,
+                                                color = Color.White.copy(alpha = 0.08f)
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -2134,11 +2185,11 @@ private fun CleanCenterCircleButton(
     modifier: Modifier = Modifier
 ) {
     Surface(
-        color = Color.Black.copy(alpha = if (isPrimary) 0.52f else 0.42f),
+        color = Color.Black.copy(alpha = if (isPrimary) 0.44f else 0.28f),
         shape = CircleShape,
         border = BorderStroke(
             width = 1.dp,
-            color = Color.White.copy(alpha = if (isPrimary) 0.32f else 0.20f)
+            color = Color.White.copy(alpha = if (isPrimary) 0.24f else 0.14f)
         ),
         modifier = modifier
             .size(sizeDp.dp)
@@ -3023,23 +3074,30 @@ private fun PhoneChannelSourceRow(
     } else {
         baseBouquet
     }
+    val rowShape = RoundedCornerShape(12.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 60.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(if (isCurrent) AmberGold.copy(alpha = 0.14f) else PlayerSheetCardBg)
-            .border(
-                width = 1.dp,
-                color = if (isCurrent) AmberGold.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.10f),
-                shape = RoundedCornerShape(10.dp)
+            .heightIn(min = 52.dp)
+            .clip(rowShape)
+            .background(if (isCurrent) AmberGold.copy(alpha = 0.14f) else Color.Transparent)
+            .then(
+                if (isCurrent) {
+                    Modifier.border(
+                        width = 0.75.dp,
+                        color = AmberGold.copy(alpha = 0.55f),
+                        shape = rowShape
+                    )
+                } else {
+                    Modifier
+                }
             )
             .tvFocusableControl(
                 accentColor = AmberGold,
-                shape = RoundedCornerShape(10.dp),
+                shape = rowShape,
                 onClick = onClick
             )
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         FramelessChannelLogo(

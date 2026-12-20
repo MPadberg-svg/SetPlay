@@ -134,12 +134,12 @@ class ContinueWatchingAndMiniCloseTest {
 
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=43 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=43")
+            "Expected SETPLAY_VERSION_CODE=44 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=44")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.17.1 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.17.1")
+            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
         )
     }
 }
