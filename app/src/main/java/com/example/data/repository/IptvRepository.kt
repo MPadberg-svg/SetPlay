@@ -477,6 +477,43 @@ class IptvRepository(
         )
     }
 
+    suspend fun updateXtreamAccountMeta(
+        id: Long,
+        status: String,
+        expDate: String,
+        maxConnections: String
+    ) {
+        playlistDao.updateXtreamAccountMeta(
+            id = id,
+            status = status,
+            expDate = expDate,
+            maxConnections = maxConnections
+        )
+    }
+
+    suspend fun refreshXtreamAccountMeta(playlist: PlaylistEntity): Result<XtreamAuthResponse> {
+        val plainPassword = SecurityManager.decryptCredential(playlist.password.trim())
+        val authResult = xtreamClient.authenticate(
+            serverUrl = playlist.serverUrl.trim(),
+            username = playlist.username.trim(),
+            password = plainPassword
+        )
+        authResult.onSuccess { auth ->
+            val info = auth.userInfo
+            playlistDao.updateXtreamAccountMeta(
+                id = playlist.id,
+                status = info?.status?.takeIf { it.isNotBlank() } ?: "Active",
+                expDate = info?.expDate.orEmpty(),
+                maxConnections = info?.maxConnections?.takeIf { it.isNotBlank() } ?: "1"
+            )
+        }
+        return authResult
+    }
+
+    suspend fun findProviderAccountInfoStream(playlistId: Long): StreamEntity? {
+        return streamDao.findProviderAccountInfoStream(playlistId)
+    }
+
     suspend fun setActivePlaylist(id: Long) {
         playlistDao.setActivePlaylist(id)
     }
@@ -3051,6 +3088,9 @@ class IptvRepository(
         val laneMutex = if (isVodSection) catalogLock else liveLock
         try {
         laneMutex.withLock {
+        if (catType == "LIVE" && IptvSourceType.fromWireValue(playlist.sourceType) == IptvSourceType.XTREAM) {
+            runCatching { refreshXtreamAccountMeta(playlist) }
+        }
         val cleanCategoryId = categoryId?.trim()?.takeIf { it.isNotEmpty() }
         val isCategoryScoped = cleanCategoryId != null
         val existingSyncState = syncSectionStateDao?.getSectionOnce(playlist.id, catType)

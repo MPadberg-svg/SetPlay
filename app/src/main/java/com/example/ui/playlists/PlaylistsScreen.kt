@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -95,6 +96,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
+import com.example.data.model.StreamEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.repository.IptvRepository
 import com.example.data.source.IptvCapabilities
@@ -208,12 +210,14 @@ fun PlaylistsScreen(
     viewModel: MainViewModel,
     modifier: Modifier = Modifier,
     onOpenPhoneSync: (() -> Unit)? = null,
+    onPlayAccountInfoStream: ((StreamEntity) -> Unit)? = null,
     activeEdition: SetPlayEdition = EditionResolver.resolveEdition(LocalContext.current)
 ) {
     val context = LocalContext.current
     val isTvEdition = activeEdition == SetPlayEdition.TV
     val playlists by viewModel.allPlaylists.collectAsStateWithLifecycle()
     val activePlaylist by viewModel.activePlaylist.collectAsStateWithLifecycle()
+    val activeAccountInfoStream by viewModel.activeAccountInfoStream.collectAsStateWithLifecycle()
     val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
     val preferredVodLanguage by IptvRepository.preferredVodLanguageFlow.collectAsStateWithLifecycle()
@@ -515,14 +519,21 @@ fun PlaylistsScreen(
                                         localFilePath = active.localFilePath
                                     )
                                 } else {
-                                    viewModel.testConnection(active.serverUrl, active.username, active.password)
+                                    viewModel.testConnection(
+                                        serverUrl = active.serverUrl,
+                                        username = active.username,
+                                        password = active.password,
+                                        playlistId = active.id
+                                    )
                                 }
                             },
                             onEdit = {
                                 viewModel.clearConnectionTestState()
                                 editingPlaylist = active
                             },
-                            onDelete = { deletingPlaylist = active }
+                            onDelete = { deletingPlaylist = active },
+                            accountInfoStream = activeAccountInfoStream,
+                            onPlayAccountInfoStream = onPlayAccountInfoStream
                         )
                     }
                 }
@@ -868,13 +879,21 @@ fun ActiveAccountHeroDashboard(
     onSync: () -> Unit,
     onTestServer: () -> Unit,
     onEdit: () -> Unit,
-    onDelete: (() -> Unit)? = null
+    onDelete: (() -> Unit)? = null,
+    accountInfoStream: StreamEntity? = null,
+    onPlayAccountInfoStream: ((StreamEntity) -> Unit)? = null
 ) {
     val isHttps = playlist.serverUrl.startsWith("https", ignoreCase = true)
     val capabilities = remember(playlist) { IptvCapabilities.forPlaylist(playlist) }
     val sourceBadge = remember(playlist.sourceType) { formatSourceBadgeLabel(playlist.sourceType) }
     val capabilitySummary = remember(playlist) { formatPlaylistCapabilitySummary(playlist) }
-    val formattedExp = remember(playlist.expDate) { formatExpirationDate(playlist.expDate) }
+    val expirationDisplay = remember(playlist.expDate) { formatExpirationDisplay(playlist.expDate) }
+    val expirationColor = when (expirationDisplay.urgency) {
+        ExpirationUrgency.NORMAL -> Color.White
+        ExpirationUrgency.WARNING -> AmberGold
+        ExpirationUrgency.CRITICAL -> Color(0xFFFF6B6B)
+        ExpirationUrgency.UNKNOWN -> TextMuted
+    }
     val formattedSync = remember(playlist.lastSyncTimestamp) { formatLastSync(playlist.lastSyncTimestamp) }
 
     Card(
@@ -1007,7 +1026,11 @@ fun ActiveAccountHeroDashboard(
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
                 if (capabilities.supportsAccountExpiryInfo) {
-                    AccountMetaColumn(label = "Expiration", value = formattedExp)
+                    AccountMetaColumn(
+                        label = "Expiration",
+                        value = expirationDisplay.label,
+                        valueColor = expirationColor
+                    )
                     AccountMetaColumn(label = "Max Connections", value = playlist.maxConnections.ifBlank { "1" })
                     AccountMetaColumn(label = "Last Synced", value = formattedSync)
                 } else {
@@ -1120,16 +1143,54 @@ fun ActiveAccountHeroDashboard(
                     }
                 }
             }
+
+            if (capabilities.supportsAccountExpiryInfo &&
+                accountInfoStream != null &&
+                onPlayAccountInfoStream != null
+            ) {
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = { onPlayAccountInfoStream(accountInfoStream) },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.45f)),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .testTag("active_account_info_stream_btn")
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.PlayCircle,
+                        contentDescription = null,
+                        tint = NeonCyan,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Account Info Stream",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun AccountMetaColumn(label: String, value: String) {
+private fun AccountMetaColumn(
+    label: String,
+    value: String,
+    valueColor: Color = TextPrimary
+) {
     Column {
         Text(text = label, color = TextMuted, fontSize = 10.sp)
         Spacer(modifier = Modifier.height(2.dp))
-        Text(text = value, color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(text = value, color = valueColor, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -1177,7 +1238,13 @@ fun SavedAccountCard(
     val capabilities = remember(playlist) { IptvCapabilities.forPlaylist(playlist) }
     val sourceBadge = remember(playlist.sourceType) { formatSourceBadgeLabel(playlist.sourceType) }
     val capabilitySummary = remember(playlist) { formatPlaylistCapabilitySummary(playlist) }
-    val formattedExp = remember(playlist.expDate) { formatExpirationDate(playlist.expDate) }
+    val expirationDisplay = remember(playlist.expDate) { formatExpirationDisplay(playlist.expDate) }
+    val expirationColor = when (expirationDisplay.urgency) {
+        ExpirationUrgency.NORMAL -> TextMuted
+        ExpirationUrgency.WARNING -> AmberGold
+        ExpirationUrgency.CRITICAL -> Color(0xFFFF6B6B)
+        ExpirationUrgency.UNKNOWN -> TextMuted
+    }
 
     Card(
         shape = RoundedCornerShape(12.dp),
@@ -1319,12 +1386,14 @@ fun SavedAccountCard(
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (capabilities.supportsAccountExpiryInfo) {
-                        Icon(Icons.Default.Schedule, contentDescription = null, tint = TextMuted, modifier = Modifier.size(12.dp))
+                        Icon(Icons.Default.Schedule, contentDescription = null, tint = expirationColor, modifier = Modifier.size(12.dp))
                         Spacer(modifier = Modifier.width(3.dp))
                         Text(
-                            text = "Exp: $formattedExp",
-                            color = TextMuted,
-                            fontSize = 11.sp
+                            text = "Exp: ${expirationDisplay.label}",
+                            color = expirationColor,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     } else {
                         Text(
@@ -2518,6 +2587,39 @@ fun formatExpirationDate(expEpochSeconds: String): String {
         sdf.format(Date(seconds * 1000L))
     } catch (_: Exception) {
         expEpochSeconds
+    }
+}
+
+enum class ExpirationUrgency { NORMAL, WARNING, CRITICAL, UNKNOWN }
+
+data class ExpirationDisplay(val label: String, val urgency: ExpirationUrgency)
+
+fun formatExpirationDisplay(
+    expEpochSeconds: String,
+    nowMs: Long = System.currentTimeMillis()
+): ExpirationDisplay {
+    val trimmed = expEpochSeconds.trim()
+    if (trimmed.isBlank() || trimmed.equals("null", ignoreCase = true)) {
+        return ExpirationDisplay("Not provided", ExpirationUrgency.UNKNOWN)
+    }
+    val seconds = trimmed.toLongOrNull()
+        ?: return ExpirationDisplay(trimmed, ExpirationUrgency.NORMAL)
+    if (seconds <= 0L) {
+        return ExpirationDisplay("Not provided", ExpirationUrgency.UNKNOWN)
+    }
+    val dateStr = try {
+        val sdf = SimpleDateFormat("MMM dd, yyyy", Locale.getDefault())
+        sdf.format(Date(seconds * 1000L))
+    } catch (_: Exception) {
+        trimmed
+    }
+    val daysLeft = (seconds * 1000L - nowMs) / 86_400_000L
+    return when {
+        daysLeft < 0L -> ExpirationDisplay("Expired ($dateStr)", ExpirationUrgency.CRITICAL)
+        daysLeft == 0L -> ExpirationDisplay("$dateStr (Today)", ExpirationUrgency.CRITICAL)
+        daysLeft <= 3L -> ExpirationDisplay("$dateStr (${daysLeft}d left)", ExpirationUrgency.CRITICAL)
+        daysLeft <= 14L -> ExpirationDisplay("$dateStr (${daysLeft}d left)", ExpirationUrgency.WARNING)
+        else -> ExpirationDisplay("$dateStr (${daysLeft}d left)", ExpirationUrgency.NORMAL)
     }
 }
 

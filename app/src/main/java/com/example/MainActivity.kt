@@ -1104,7 +1104,8 @@ fun MainAppContent(
                                 mainViewModel.startTvHostMode()
                                 openTvSyncSheetOnHostTab = true
                                 showTvSyncSheet = true
-                            }
+                            },
+                            onPlayAccountInfoStream = requestPlayStream
                         )
                         AppScreen.PARENTAL_SETTINGS -> ParentalControlsScreen(
                             viewModel = mainViewModel,
@@ -1381,7 +1382,7 @@ fun MainAppContent(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 DrawerMenuOptionRow(
-                    title = "Xtream Accounts & Servers",
+                    title = "IPTV Sources & Servers",
                     subtitle = "AES-256-GCM encrypted credentials & catalog sync",
                     icon = Icons.Default.Dns,
                     onClick = {
@@ -1869,7 +1870,7 @@ fun TopStreamingBar(
                     )
                 } else {
                     val utilityTitle = when (currentScreen) {
-                        AppScreen.PLAYLISTS -> "Xtream Accounts"
+                        AppScreen.PLAYLISTS -> "IPTV Sources"
                         AppScreen.PARENTAL_SETTINGS -> "Parental Controls"
                         else -> sectionBadgeTitle
                     }
@@ -1915,7 +1916,7 @@ fun TopStreamingBar(
 
                     GhostTopBarIconButton(
                         icon = Icons.Default.Dns,
-                        contentDescription = "Xtream Accounts & Servers",
+                        contentDescription = "IPTV Sources & Servers",
                         iconTint = if (activePlaylist != null) AmberGold else Color.White.copy(alpha = 0.88f),
                         accentColor = sectionPrimaryAccent,
                         showStatusDot = activePlaylist != null,

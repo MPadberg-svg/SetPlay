@@ -79,6 +79,20 @@ interface PlaylistDao {
         autoRefreshHours: Int
     )
 
+    @Query("""
+        UPDATE playlists
+        SET status = :status,
+            expDate = :expDate,
+            maxConnections = :maxConnections
+        WHERE id = :id
+    """)
+    suspend fun updateXtreamAccountMeta(
+        id: Long,
+        status: String,
+        expDate: String,
+        maxConnections: String
+    )
+
     @Query("UPDATE playlists SET isActive = CASE WHEN id = :playlistId THEN 1 ELSE 0 END")
     suspend fun setActivePlaylist(playlistId: Long)
 
@@ -367,6 +381,23 @@ interface StreamDao {
 
     @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamType = 'series' AND seriesParentKey = :seriesParentKey ORDER BY seasonNumber ASC, episodeNumber ASC, name ASC")
     suspend fun getSeriesEpisodesByParentKey(playlistId: Long, seriesParentKey: String): List<StreamEntity>
+
+    @Query("""
+        SELECT * FROM streams
+        WHERE playlistId = :playlistId
+          AND streamType = 'live'
+          AND (
+              LOWER(name) LIKE '%account info%'
+              OR LOWER(name) LIKE '%accout info%'
+              OR LOWER(name) LIKE '%my account%'
+              OR LOWER(name) LIKE '%subscription info%'
+              OR LOWER(name) LIKE '%expire%'
+              OR LOWER(name) LIKE '%expiry%'
+          )
+        ORDER BY id ASC
+        LIMIT 1
+    """)
+    suspend fun findProviderAccountInfoStream(playlistId: Long): StreamEntity?
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStreamsBatch(streams: List<StreamEntity>)

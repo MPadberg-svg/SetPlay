@@ -222,7 +222,7 @@ fun PhonePanelHost(
                         Brush.horizontalGradient(
                             colors = listOf(
                                 Color.Transparent,
-                                Color.Black.copy(alpha = 0.16f)
+                                Color.Black.copy(alpha = 0.58f)
                             )
                         )
                     )

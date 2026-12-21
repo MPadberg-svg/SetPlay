@@ -59,7 +59,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
@@ -147,6 +149,20 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val activePlaylist: StateFlow<PlaylistEntity?> = repository.activePlaylist.stateIn(
         viewModelScope,
         SharingStarted.Eagerly,
+        null
+    )
+
+    val activeAccountInfoStream: StateFlow<StreamEntity?> = activePlaylist.flatMapLatest { playlist ->
+        if (playlist == null || IptvSourceType.fromWireValue(playlist.sourceType) != IptvSourceType.XTREAM) {
+            flowOf(null)
+        } else {
+            flow {
+                emit(repository.findProviderAccountInfoStream(playlist.id))
+            }.flowOn(Dispatchers.IO)
+        }
+    }.stateIn(
+        viewModelScope,
+        SharingStarted.WhileSubscribed(5_000),
         null
     )
 
@@ -2357,7 +2373,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _connectionTestState.value = ConnectionTestState.Idle
     }
 
-    fun testConnection(serverUrl: String, username: String, password: String) {
+    fun testConnection(
+        serverUrl: String,
+        username: String,
+        password: String,
+        playlistId: Long? = null
+    ) {
         if (serverUrl.isBlank() || username.isBlank() || password.isBlank()) {
             _connectionTestState.value = ConnectionTestState.Error("Please fill in Server URL, Username, and Password.")
             return
@@ -2369,11 +2390,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val auth = result.getOrNull()
                 val userInfo = auth?.userInfo
                 val serverInfo = auth?.serverInfo
+                val resolvedStatus = userInfo?.status?.takeIf { it.isNotBlank() } ?: "Active"
+                val resolvedExpDate = userInfo?.expDate.orEmpty()
+                val resolvedMaxCons = userInfo?.maxConnections?.takeIf { it.isNotBlank() } ?: "1"
+                val trimmedUrl = serverUrl.trim().trimEnd('/')
+                val trimmedUser = username.trim()
+                val candidates = allPlaylists.value.ifEmpty {
+                    runCatching { repository.allPlaylists.first() }.getOrDefault(emptyList())
+                }
+                val targetPlaylistId = playlistId ?: candidates.firstOrNull { candidate ->
+                    IptvSourceType.fromWireValue(candidate.sourceType) == IptvSourceType.XTREAM &&
+                        candidate.serverUrl.trim().trimEnd('/').equals(trimmedUrl, ignoreCase = true) &&
+                        candidate.username.trim() == trimmedUser
+                }?.id
+                if (targetPlaylistId != null) {
+                    runCatching {
+                        repository.updateXtreamAccountMeta(
+                            id = targetPlaylistId,
+                            status = resolvedStatus,
+                            expDate = resolvedExpDate,
+                            maxConnections = resolvedMaxCons
+                        )
+                    }
+                }
                 _connectionTestState.value = ConnectionTestState.Success(
-                    status = userInfo?.status ?: "Active",
-                    expDate = userInfo?.expDate ?: "",
+                    status = resolvedStatus,
+                    expDate = resolvedExpDate,
                     activeCons = userInfo?.activeCons ?: "0",
-                    maxConnections = userInfo?.maxConnections ?: "1",
+                    maxConnections = resolvedMaxCons,
                     serverProtocol = (serverInfo?.serverProtocol ?: if (serverUrl.startsWith("https", true)) "https" else "http").uppercase()
                 )
             } else {

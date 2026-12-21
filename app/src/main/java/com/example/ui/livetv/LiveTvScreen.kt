@@ -431,10 +431,14 @@ fun LiveTvScreen(
                                         color = Champagne.copy(alpha = 0.45f),
                                         fontSize = 10.sp
                                     )
+                                    val channelLabel = if (activePlaylist.channelCount == 1) "Channel" else "Channels"
+                                    val bouquetLabel = if (categories.size == 1) "Bouquet" else "Bouquets"
                                     Text(
-                                        text = "%,d Channels • %,d Bouquets".format(
+                                        text = "%,d %s • %,d %s".format(
                                             activePlaylist.channelCount,
-                                            categories.size
+                                            channelLabel,
+                                            categories.size,
+                                            bouquetLabel
                                         ),
                                         color = Color.White,
                                         fontSize = 11.sp,
@@ -801,7 +805,10 @@ fun LiveTvScreen(
                             )
                             Text(
                                 text = if (playableChannelCount > 0) {
-                                    "%,d live channels".format(playableChannelCount)
+                                    "%,d %s".format(
+                                        playableChannelCount,
+                                        if (playableChannelCount == 1) "live channel" else "live channels"
+                                    )
                                 } else {
                                     "Browse channels"
                                 },
@@ -1625,10 +1632,11 @@ fun LiveCategoryDirectoryCard(
         if (isAllChannelsCard) category.categoryName else identity.cleanedTitle
     }
     val contextualSubtitle = remember(identity.subtitlePrefix, category.streamCount, isAllChannelsCard) {
+        val unit = if (category.streamCount == 1) "channel" else "channels"
         if (isAllChannelsCard) {
-            "Full Live Broadcast Lineup • %,d channels".format(category.streamCount)
+            "Full Live Broadcast Lineup • %,d %s".format(category.streamCount, unit)
         } else {
-            "${identity.subtitlePrefix} • %,d channels".format(category.streamCount)
+            "${identity.subtitlePrefix} • %,d %s".format(category.streamCount, unit)
         }
     }
 
@@ -2579,7 +2587,10 @@ fun TvLiveThreePaneLayout(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "%,d channels loaded".format(playableChannels.size),
+                            text = "%,d %s loaded".format(
+                                playableChannels.size,
+                                if (playableChannels.size == 1) "channel" else "channels"
+                            ),
                             color = Champagne.copy(alpha = 0.80f),
                             fontSize = TV_MIN_BODY_SP.sp,
                             fontWeight = FontWeight.Medium
