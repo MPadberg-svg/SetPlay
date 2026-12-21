@@ -274,6 +274,7 @@ fun PlayerScreen(
         }
 
         view.keepScreenOn = true
+        viewModel.applyPlayerOrientationPolicy(activity)
         if (window != null) {
             WindowCompat.setDecorFitsSystemWindows(window, false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -304,6 +305,7 @@ fun PlayerScreen(
     LaunchedEffect(
         uiState.isControlsVisible,
         uiState.isTouchLocked,
+        uiState.isAutoRotateEnabled,
         uiState.isLandscapeLocked,
         uiState.isPlaying
     ) {
@@ -1976,6 +1978,7 @@ fun PlayerScreen(
                         sleepTimerRemainingMinutes = uiState.sleepTimerRemainingMinutes,
                         aspectRatioMode = uiState.aspectRatioMode,
                         isLandscapeLocked = uiState.isLandscapeLocked,
+                        isAutoRotateEnabled = uiState.isAutoRotateEnabled,
                         onSelectPlaybackSpeed = { speed ->
                             viewModel.setPlaybackSpeed(speed)
                         },

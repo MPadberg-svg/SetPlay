@@ -366,12 +366,12 @@ class RoomSchemaAndMigrationSafetyTest {
         assertTrue("matchLevel" in memberCols)
         assertTrue("editionTag" in memberCols)
 
-        // Verify StreamVaultDatabase opens cleanly at version 14
+        // Verify StreamVaultDatabase opens cleanly at version 15
         val app = ApplicationProvider.getApplicationContext<Application>()
         resetDatabaseAndRepositorySingletons()
         try {
             val db = StreamVaultDatabase.getInstance(app)
-            assertEquals(14, db.openHelper.readableDatabase.version)
+            assertEquals(15, db.openHelper.readableDatabase.version)
         } finally {
             resetDatabaseAndRepositorySingletons()
         }
@@ -379,7 +379,7 @@ class RoomSchemaAndMigrationSafetyTest {
 
     @Test
     fun t038_migration13To14PreservesAllExistingRowsBackfillsLiveLaneAndPassesRoomValidation() = runBlocking {
-        // Verify full unbroken chain 3 -> 14
+        // Verify full unbroken chain 3 -> 15
         val migrations = listOf(
             StreamVaultDatabase.MIGRATION_3_4,
             StreamVaultDatabase.MIGRATION_4_5,
@@ -391,11 +391,12 @@ class RoomSchemaAndMigrationSafetyTest {
             StreamVaultDatabase.MIGRATION_10_11,
             StreamVaultDatabase.MIGRATION_11_12,
             StreamVaultDatabase.MIGRATION_12_13,
-            StreamVaultDatabase.MIGRATION_13_14
+            StreamVaultDatabase.MIGRATION_13_14,
+            StreamVaultDatabase.MIGRATION_14_15
         )
-        assertEquals(11, migrations.size)
+        assertEquals(12, migrations.size)
         assertEquals(3, migrations.first().startVersion)
-        assertEquals(14, migrations.last().endVersion)
+        assertEquals(15, migrations.last().endVersion)
         for (i in 1 until migrations.size) {
             assertEquals(migrations[i - 1].endVersion, migrations[i].startVersion)
         }
@@ -458,18 +459,22 @@ class RoomSchemaAndMigrationSafetyTest {
             v13Helper.close()
         }
 
-        // 2. Open with Room at v14 using MIGRATION_13_14 (triggers full Room schema verification)
+        // 2. Open with Room at v15 using MIGRATION_13_14 + MIGRATION_14_15 (triggers full Room schema verification)
         val migratedDb = Room.databaseBuilder(app, StreamVaultDatabase::class.java, dbName)
-            .addMigrations(StreamVaultDatabase.MIGRATION_13_14)
+            .addMigrations(
+                StreamVaultDatabase.MIGRATION_13_14,
+                StreamVaultDatabase.MIGRATION_14_15
+            )
             .allowMainThreadQueries()
             .build()
         try {
-            assertEquals(14, migratedDb.openHelper.writableDatabase.version)
+            assertEquals(15, migratedDb.openHelper.writableDatabase.version)
 
-            // Playlists survived
+            // Playlists survived with XTREAM default sourceType
             val playlist = migratedDb.playlistDao().getPlaylistById(1L)
             assertNotNull(playlist)
             assertEquals("Primary Xtream", playlist!!.name)
+            assertEquals("XTREAM", playlist.sourceType)
 
             // Streams survived with isFavorite & lastPositionMs intact
             val stream = migratedDb.streamDao().getStreamByDbId(101L)

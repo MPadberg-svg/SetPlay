@@ -95,7 +95,10 @@ data class VaultSyncPayload(
     val favoriteStreamIds: List<String> = emptyList(),
     val countryZoneCode: String = "MA",
     val preferredSubtitleLang: String = "",
-    val episodeResumeMap: Map<String, Long> = emptyMap()
+    val episodeResumeMap: Map<String, Long> = emptyMap(),
+    val epgUrl: String = "",
+    val customUserAgent: String = "",
+    val autoRefreshHours: Int = 24
 ) {
     fun toJson(): JSONObject {
         return JSONObject().apply {
@@ -110,6 +113,9 @@ data class VaultSyncPayload(
             val resumeObj = JSONObject()
             episodeResumeMap.forEach { (k, v) -> resumeObj.put(k, v) }
             put("episodeResumeMap", resumeObj)
+            put("epgUrl", epgUrl)
+            put("customUserAgent", customUserAgent)
+            put("autoRefreshHours", autoRefreshHours)
         }
     }
 
@@ -151,7 +157,10 @@ data class VaultSyncPayload(
                 favoriteStreamIds = favs,
                 countryZoneCode = obj.optString("countryZoneCode", "MA"),
                 preferredSubtitleLang = obj.optString("preferredSubtitleLang", ""),
-                episodeResumeMap = resumes
+                episodeResumeMap = resumes,
+                epgUrl = obj.optString("epgUrl", ""),
+                customUserAgent = obj.optString("customUserAgent", ""),
+                autoRefreshHours = obj.optInt("autoRefreshHours", 24)
             )
         }
     }

@@ -26,6 +26,7 @@ import com.example.data.repository.SyncProgress
 import com.example.data.repository.UserCountryZone
 import com.example.data.repository.UserZoneRegistry
 import com.example.data.model.SyncDeltaRecordEntity
+import com.example.data.source.IptvSourceType
 import com.example.data.sync.CatalogTaskOrchestrator
 import com.example.data.sync.EphemeralPairingSession
 import com.example.data.sync.HybridLogicalClock
@@ -1903,11 +1904,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             serverUrl = playlist?.serverUrl.orEmpty(),
             username = playlist?.username.orEmpty(),
             password = playlist?.password.orEmpty(),
-            playlistType = "XTREAM",
+            playlistType = playlist?.sourceType?.ifBlank { "XTREAM" } ?: "XTREAM",
             favoriteStreamIds = favIds,
             countryZoneCode = _selectedCountryZone.value.countryCode,
             preferredSubtitleLang = prefSubLang,
-            episodeResumeMap = resumeMap
+            episodeResumeMap = resumeMap,
+            epgUrl = playlist?.epgUrl.orEmpty(),
+            customUserAgent = playlist?.customUserAgent.orEmpty(),
+            autoRefreshHours = playlist?.autoRefreshHours ?: 24
         )
     }
 
@@ -1930,7 +1934,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         var targetPlaylist = activePlaylist.value ?: repository.getActivePlaylistOnce()
         val previousActiveId = targetPlaylist?.id
-        if (payload.serverUrl.isNotBlank() && payload.username.isNotBlank()) {
+        val incomingType = IptvSourceType.fromWireValue(payload.playlistType)
+        if (incomingType == IptvSourceType.M3U_URL && payload.serverUrl.isNotBlank()) {
+            val incomingUrl = payload.serverUrl.trim()
+            val knownPlaylists = allPlaylists.value.ifEmpty {
+                database.playlistDao().getAllPlaylists().first()
+            }
+            val existing = knownPlaylists.find {
+                it.serverUrl.equals(incomingUrl, ignoreCase = true) &&
+                    IptvSourceType.fromWireValue(it.sourceType) == IptvSourceType.M3U_URL
+            }
+            if (existing != null) {
+                if (previousActiveId != null && previousActiveId != existing.id) {
+                    CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+                }
+                repository.setActivePlaylist(existing.id)
+                targetPlaylist = existing
+            } else {
+                // Require explicit on-TV user confirmation before importing a foreign M3U URL
+                _pendingIncomingAccountImport.value = payload
+                return
+            }
+        } else if (payload.serverUrl.isNotBlank() && payload.username.isNotBlank()) {
             val incomingUrl = payload.serverUrl.trim()
             val incomingUser = payload.username.trim()
             val knownPlaylists = allPlaylists.value.ifEmpty {
@@ -1982,12 +2007,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         payload: VaultSyncPayload,
         previousActiveId: Long?
     ): PlaylistEntity? {
+        val resolvedType = IptvSourceType.fromWireValue(payload.playlistType)
         val newPlaylist = PlaylistEntity(
-            name = payload.playlistName.ifBlank { "Synced Xtream Account" },
+            name = payload.playlistName.ifBlank {
+                if (resolvedType.isM3u) "Synced M3U Playlist" else "Synced Xtream Account"
+            },
             serverUrl = payload.serverUrl.trim(),
             username = payload.username.trim(),
             password = payload.password.trim(),
-            isActive = true
+            isActive = true,
+            sourceType = resolvedType.wireValue,
+            epgUrl = payload.epgUrl.trim(),
+            customUserAgent = payload.customUserAgent.trim(),
+            autoRefreshHours = payload.autoRefreshHours.coerceAtLeast(1)
         )
         val newId = repository.addOrUpdatePlaylist(newPlaylist)
         if (previousActiveId != null && previousActiveId != newId) {
@@ -2370,6 +2402,125 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (repository.getPlaylistById(id) != null) {
                     CatalogTaskOrchestrator.enqueueAccountSync(getApplication(), id)
                 }
+            }
+        }
+    }
+
+    fun addM3uPlaylist(
+        name: String,
+        playlistUrl: String,
+        epgUrl: String = "",
+        customUserAgent: String = "",
+        localFilePath: String = "",
+        autoRefreshHours: Int = 24
+    ) {
+        viewModelScope.launch {
+            val previousActiveId = repository.getActivePlaylistOnce()?.id
+            val cleanLocalPath = localFilePath.trim()
+            val sourceType = if (cleanLocalPath.isNotBlank()) {
+                IptvSourceType.M3U_LOCAL.wireValue
+            } else {
+                IptvSourceType.M3U_URL.wireValue
+            }
+            val newPlaylist = PlaylistEntity(
+                name = name.trim().ifBlank { "M3U Playlist" },
+                serverUrl = playlistUrl.trim(),
+                username = "",
+                password = "",
+                isActive = true,
+                sourceType = sourceType,
+                epgUrl = epgUrl.trim(),
+                customUserAgent = customUserAgent.trim(),
+                localFilePath = cleanLocalPath,
+                autoRefreshHours = autoRefreshHours.coerceAtLeast(1)
+            )
+            val id = repository.addOrUpdatePlaylist(newPlaylist)
+            if (previousActiveId != null && previousActiveId != id) {
+                CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+            }
+            repository.setActivePlaylist(id)
+            _connectionTestState.value = ConnectionTestState.Idle
+            if (repository.getPlaylistById(id) != null) {
+                CatalogTaskOrchestrator.enqueueAccountSync(getApplication(), id)
+            }
+        }
+    }
+
+    fun updateM3uPlaylist(
+        id: Long,
+        name: String,
+        playlistUrl: String,
+        epgUrl: String,
+        customUserAgent: String,
+        localFilePath: String,
+        autoRefreshHours: Int,
+        syncAfterUpdate: Boolean
+    ) {
+        viewModelScope.launch {
+            val existing = repository.getPlaylistById(id) ?: return@launch
+            val cleanLocalPath = localFilePath.trim()
+            val resolvedType = if (cleanLocalPath.isNotBlank()) {
+                IptvSourceType.M3U_LOCAL.wireValue
+            } else {
+                IptvSourceType.M3U_URL.wireValue
+            }
+            val updated = existing.copy(
+                name = name.trim().ifBlank { existing.name.ifBlank { "M3U Playlist" } },
+                serverUrl = playlistUrl.trim(),
+                epgUrl = epgUrl.trim(),
+                customUserAgent = customUserAgent.trim(),
+                localFilePath = cleanLocalPath,
+                autoRefreshHours = autoRefreshHours.coerceAtLeast(1),
+                sourceType = resolvedType
+            )
+            database.playlistDao().updatePlaylist(updated)
+            _connectionTestState.value = ConnectionTestState.Idle
+            if (syncAfterUpdate) {
+                val previousActiveId = repository.getActivePlaylistOnce()?.id
+                if (previousActiveId != null && previousActiveId != id) {
+                    CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+                }
+                CatalogTaskOrchestrator.enqueueAccountSync(getApplication(), id)
+            }
+        }
+    }
+
+    fun testM3uConnection(
+        playlistUrl: String,
+        customUserAgent: String = "",
+        localFilePath: String = ""
+    ) {
+        viewModelScope.launch {
+            _connectionTestState.value = ConnectionTestState.Testing
+            val cleanLocalPath = localFilePath.trim()
+            val sourceType = if (cleanLocalPath.isNotBlank()) {
+                IptvSourceType.M3U_LOCAL
+            } else {
+                IptvSourceType.M3U_URL
+            }
+            val probePlaylist = PlaylistEntity(
+                name = "M3U Probe",
+                serverUrl = playlistUrl.trim(),
+                username = "",
+                password = "",
+                sourceType = sourceType.wireValue,
+                customUserAgent = customUserAgent.trim(),
+                localFilePath = cleanLocalPath
+            )
+            val result = repository.validateM3uSource(probePlaylist)
+            _connectionTestState.value = if (result.isValid) {
+                val epgLabel = if (result.detectedEpgUrl.isNotBlank()) "EPG detected" else "No embedded EPG"
+                ConnectionTestState.Success(
+                    status = "Valid M3U (${result.sampleEntryCount}+ entries, $epgLabel)",
+                    expDate = "",
+                    activeCons = result.sampleEntryCount.toString(),
+                    maxConnections = "",
+                    serverProtocol = if (sourceType == IptvSourceType.M3U_LOCAL) "LOCAL" else "M3U"
+                )
+            } else {
+                ConnectionTestState.Error(
+                    result.statusMessage.ifBlank { "Unable to validate M3U playlist" }
+                )
             }
         }
     }

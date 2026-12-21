@@ -1,7 +1,6 @@
 package com.example.ui.player.phone
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -16,12 +15,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -47,11 +48,34 @@ import com.example.ui.theme.Champagne
 import java.util.Locale
 
 /**
+ * Normalizes episode row titles within a season so providers that only supply the repeated
+ * series name (e.g. `"Narcos S01E01"` -> `"Narcos"` on every row) display `"Episode 1"`,
+ * `"Episode 2"`, etc. instead of repeating the same series title on every row.
+ */
+internal fun resolveDistinctEpisodeDisplayTitle(
+    cleanedTitle: String,
+    allSeasonCleanedTitles: List<String>,
+    episodeNumber: Int
+): String {
+    if (cleanedTitle.isBlank()) return "Episode $episodeNumber"
+    if (allSeasonCleanedTitles.size >= 2) {
+        val normalizedNonBlank = allSeasonCleanedTitles
+            .map { it.trim().lowercase(Locale.US) }
+            .filter { it.isNotBlank() }
+        if (normalizedNonBlank.size >= 2 && normalizedNonBlank.distinct().size == 1) {
+            return "Episode $episodeNumber"
+        }
+    }
+    return cleanedTitle
+}
+
+/**
  * Dense Phone Series Episode Picker Panel rendered directly inside [PhonePanelHost] (`PhonePanel.EPISODES`).
  * - Groups episodes via [EpisodeResolver.parseEpisode].
- * - Renders Season [FilterChip]s with per-season episode counts (e.g. `"Season 1 (12)"`).
- * - Renders dense `>=56.dp` episode rows with clean `"S01E01"` badge + [cleanEpisodeDisplayTitle]
- *   (zero duplicate `S1E1 - S01E01`), `"Now playing"` accent, and resume progress bar when `lastPositionMs > 0L`.
+ * - Renders Season [FilterChip]s with per-season episode counts (e.g. `"Season 1 (12)"`)
+ *   separated from the scrolling episode list by a crisp hairline [HorizontalDivider].
+ * - Renders frameless `>=56.dp` translucent hairline rows with `"S01E01"` badge, deduplicated
+ *   [resolveDistinctEpisodeDisplayTitle], `"Now playing"` accent, and resume progress bar when `lastPositionMs > 0L`.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,6 +106,29 @@ fun PhoneEpisodePanel(
 
     val filteredEpisodes = remember(parsedEpisodes, selectedSeason) {
         parsedEpisodes.filter { it.second.seasonNumber.coerceAtLeast(1) == selectedSeason }
+    }
+
+    val seasonEpisodeDisplayItems = remember(filteredEpisodes) {
+        val cleanedItems = filteredEpisodes.map { (ep, parsed) ->
+            val safeSeason = parsed.seasonNumber.coerceAtLeast(1)
+            val safeEpisode = if (parsed.episodeNumber in 1..9999) parsed.episodeNumber else 1
+            val cleaned = cleanEpisodeDisplayTitle(
+                rawName = ep.name,
+                seasonNumber = safeSeason,
+                episodeNumber = safeEpisode
+            )
+            Triple(ep, safeSeason to safeEpisode, cleaned)
+        }
+        val allSeasonCleanedTitles = cleanedItems.map { it.third }
+        cleanedItems.map { (ep, seasonEp, cleaned) ->
+            val (safeSeason, safeEpisode) = seasonEp
+            val displayTitle = resolveDistinctEpisodeDisplayTitle(
+                cleanedTitle = cleaned,
+                allSeasonCleanedTitles = allSeasonCleanedTitles,
+                episodeNumber = safeEpisode
+            )
+            Triple(ep, safeSeason to safeEpisode, displayTitle)
+        }
     }
 
     Column(
@@ -124,28 +171,25 @@ fun PhoneEpisodePanel(
                     )
                 }
             }
+            HorizontalDivider(
+                thickness = 0.5.dp,
+                color = Color.White.copy(alpha = 0.10f)
+            )
         }
 
         LazyColumn(
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-            contentPadding = PaddingValues(bottom = 12.dp),
+            contentPadding = PaddingValues(top = 4.dp, bottom = 12.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f, fill = false)
         ) {
-            items(
-                items = filteredEpisodes,
-                key = { "${it.first.id}_${it.first.streamId}" }
-            ) { (ep, parsed) ->
+            itemsIndexed(
+                items = seasonEpisodeDisplayItems,
+                key = { _, item -> "${item.first.id}_${item.first.streamId}" }
+            ) { index, (ep, seasonEp, displayTitle) ->
                 val isCurrent = ep.streamId == currentStream?.streamId
-                val safeSeason = parsed.seasonNumber.coerceAtLeast(1)
-                val safeEpisode = if (parsed.episodeNumber in 1..9999) parsed.episodeNumber else 1
+                val (safeSeason, safeEpisode) = seasonEp
                 val badgeText = String.format(Locale.US, "S%02dE%02d", safeSeason, safeEpisode)
-                val cleanTitle = cleanEpisodeDisplayTitle(
-                    rawName = ep.name,
-                    seasonNumber = safeSeason,
-                    episodeNumber = safeEpisode
-                )
                 val hasResumeProgress = ep.lastPositionMs > 0L
                 val resumeMinutes = (ep.lastPositionMs / 60_000L).coerceAtLeast(1L)
                 // Estimate normalized progress against a standard 45-minute episode window
@@ -155,14 +199,9 @@ fun PhoneEpisodePanel(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 56.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(RoundedCornerShape(10.dp))
                         .background(
-                            if (isCurrent) AmberGold.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f)
-                        )
-                        .border(
-                            width = 1.dp,
-                            color = if (isCurrent) AmberGold.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.09f),
-                            shape = RoundedCornerShape(12.dp)
+                            if (isCurrent) AmberGold.copy(alpha = 0.14f) else Color.Transparent
                         )
                         .clickable { onSelectEpisode(ep) }
                         .testTag("phone_episode_item_${ep.streamId}")
@@ -189,7 +228,7 @@ fun PhoneEpisodePanel(
 
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = cleanTitle,
+                                text = displayTitle,
                                 color = if (isCurrent) AmberGold else Champagne,
                                 fontSize = 13.5.sp,
                                 fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
@@ -243,6 +282,13 @@ fun PhoneEpisodePanel(
                             )
                         }
                     }
+                }
+
+                if (index < seasonEpisodeDisplayItems.lastIndex) {
+                    HorizontalDivider(
+                        thickness = 0.5.dp,
+                        color = Color.White.copy(alpha = 0.08f)
+                    )
                 }
             }
         }

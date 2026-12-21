@@ -42,7 +42,7 @@ import com.example.data.model.VodGroupMemberEntity
         PlaybackProgressEntity::class,
         TitleUserStateEntity::class
     ],
-    version = 14,
+    version = 15,
     exportSchema = true
 )
 abstract class StreamVaultDatabase : RoomDatabase() {
@@ -357,6 +357,25 @@ abstract class StreamVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_14_15: Migration = object : Migration(14, 15) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE playlists ADD COLUMN sourceType TEXT NOT NULL DEFAULT 'XTREAM'")
+                db.execSQL("ALTER TABLE playlists ADD COLUMN epgUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE playlists ADD COLUMN customUserAgent TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE playlists ADD COLUMN localFilePath TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE playlists ADD COLUMN autoRefreshHours INTEGER NOT NULL DEFAULT 24")
+                db.execSQL("ALTER TABLE streams ADD COLUMN directStreamUrl TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE streams ADD COLUMN httpHeadersJson TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE streams ADD COLUMN seriesParentKey TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE streams ADD COLUMN seasonNumber INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE streams ADD COLUMN episodeNumber INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE streams ADD COLUMN catchupSourceTemplate TEXT NOT NULL DEFAULT ''")
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_streams_playlistId_seriesParentKey` ON `streams` (`playlistId`, `seriesParentKey`)"
+                )
+            }
+        }
+
         private val walHardeningCallback = object : RoomDatabase.Callback() {
             override fun onOpen(db: SupportSQLiteDatabase) {
                 super.onOpen(db)
@@ -388,7 +407,8 @@ abstract class StreamVaultDatabase : RoomDatabase() {
                             MIGRATION_10_11,
                             MIGRATION_11_12,
                             MIGRATION_12_13,
-                            MIGRATION_13_14
+                            MIGRATION_13_14,
+                            MIGRATION_14_15
                         )
                         .fallbackToDestructiveMigrationFrom(1, 2)
                         .build()

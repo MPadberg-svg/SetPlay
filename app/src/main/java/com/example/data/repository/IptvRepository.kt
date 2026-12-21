@@ -21,14 +21,22 @@ import com.example.data.model.ParentalSettingsEntity
 import com.example.data.model.PlaybackProgressEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.data.model.SyncSectionStateEntity
 import com.example.data.model.TitleUserStateEntity
 import com.example.data.model.VodCatalogGroupEntity
 import com.example.data.model.VodCollectionEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.remote.GlobalCollectionsIndexManager
 import com.example.data.remote.GlobalPopularityIndexManager
+import com.example.data.remote.SeriesDetails
+import com.example.data.remote.SeriesEpisode
+import com.example.data.remote.SeriesSeason
 import com.example.data.remote.XtreamAuthResponse
 import com.example.data.remote.XtreamClient
+import com.example.data.source.IptvSourcePolicy
+import com.example.data.source.IptvSourceType
+import com.example.data.source.M3uSourceAdapter
+import com.example.data.source.SourceValidationResult
 import com.example.data.sync.CatalogDiffEngine
 import com.example.data.sync.CatalogSyncScheduler
 import com.example.data.sync.CatalogSyncYieldedException
@@ -44,6 +52,7 @@ import com.example.data.sync.TaskPriority
 import com.example.data.sync.TitleIdentityEngine
 import com.example.data.sync.toSyncTelemetry
 import com.example.util.SecurityManager
+import java.io.File
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -70,6 +79,7 @@ import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import java.util.Locale
 import java.util.UUID
@@ -148,6 +158,7 @@ class IptvRepository(
     private val catalogLock = Mutex()
     private val indexingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val activeIndexJobs = ConcurrentHashMap<String, AtomicBoolean>()
+    private val m3uSourceAdapter: M3uSourceAdapter = M3uSourceAdapter(syncOkHttpClient)
 
     init {
         appContext?.let {
@@ -2424,6 +2435,7 @@ class IptvRepository(
     }
 
     suspend fun refreshEpgForStream(playlist: PlaylistEntity, streamId: Long) {
+        if (IptvSourcePolicy.isM3uPlaylist(playlist)) return
         val epgList = xtreamClient.fetchShortEpg(
             serverUrl = playlist.serverUrl,
             username = playlist.username,
@@ -2439,7 +2451,50 @@ class IptvRepository(
     suspend fun fetchSeriesDetails(
         playlist: PlaylistEntity,
         seriesStream: StreamEntity
-    ): com.example.data.remote.SeriesDetails {
+    ): SeriesDetails {
+        if (IptvSourcePolicy.isM3uPlaylist(playlist)) {
+            return withContext(Dispatchers.IO) {
+                val rawEpisodes = if (seriesStream.seriesParentKey.isNotBlank()) {
+                    streamDao.getSeriesEpisodesByParentKey(playlist.id, seriesStream.seriesParentKey)
+                } else {
+                    emptyList()
+                }.ifEmpty { listOf(seriesStream) }
+
+                val grouped = rawEpisodes.groupBy { ep -> ep.seasonNumber.takeIf { it > 0 } ?: 1 }
+                val seasons = grouped.entries
+                    .sortedBy { it.key }
+                    .map { (seasonNum, seasonStreams) ->
+                        val episodes = seasonStreams.mapIndexed { idx, ep ->
+                            SeriesEpisode(
+                                episodeId = ep.streamId,
+                                seasonNumber = seasonNum,
+                                episodeNumber = ep.episodeNumber.takeIf { it > 0 } ?: (idx + 1),
+                                title = ep.name,
+                                containerExtension = ep.containerExtension.ifBlank { "mp4" },
+                                thumbnail = ep.streamIcon,
+                                rating = ep.rating
+                            )
+                        }
+                        SeriesSeason(
+                            seasonNumber = seasonNum,
+                            name = "Season $seasonNum",
+                            episodes = episodes
+                        )
+                    }
+
+                SeriesDetails(
+                    seriesId = seriesStream.streamId,
+                    title = seriesStream.name,
+                    coverUrl = seriesStream.streamIcon,
+                    plot = "",
+                    genre = seriesStream.genres,
+                    cast = "",
+                    releaseDate = if (seriesStream.releaseYear > 0) seriesStream.releaseYear.toString() else "",
+                    rating = seriesStream.rating,
+                    seasons = seasons
+                )
+            }
+        }
         return xtreamClient.fetchSeriesDetails(
             serverUrl = playlist.serverUrl,
             username = playlist.username,
@@ -2450,6 +2505,172 @@ class IptvRepository(
             fallbackRating = seriesStream.rating
         )
     }
+
+    suspend fun validateM3uSource(playlist: PlaylistEntity): SourceValidationResult =
+        m3uSourceAdapter.validateSource(playlist)
+
+    suspend fun syncM3uPlaylist(playlist: PlaylistEntity): Result<Unit> =
+        withContext(PlaybackResourceGovernor.syncDispatcher) {
+            val db = database
+                ?: return@withContext Result.failure(IllegalStateException("Database not initialized"))
+
+            _syncProgress.value = SyncProgress(isSyncing = true, phase = "Syncing M3U playlist…")
+
+            try {
+                var capturedEtag = ""
+                var capturedLastModified = ""
+                var capturedContentLength = -1L
+
+                val syncResult = when (IptvSourceType.fromWireValue(playlist.sourceType)) {
+                    IptvSourceType.M3U_LOCAL -> {
+                        val localPath = playlist.localFilePath.trim()
+                        val localFile = File(localPath)
+                        if (localPath.isBlank() || !localFile.exists() || !localFile.canRead()) {
+                            val err = "Local M3U file is unavailable"
+                            _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                            return@withContext Result.failure(IOException(err))
+                        }
+                        capturedContentLength = localFile.length()
+                        m3uSourceAdapter.syncM3uCatalog(
+                            playlist = playlist,
+                            database = db,
+                            inputStreamProvider = { localFile.inputStream() }
+                        )
+                    }
+                    IptvSourceType.M3U_URL -> {
+                        val url = playlist.serverUrl.trim()
+                        if (url.isBlank()) {
+                            val err = "M3U playlist URL is empty"
+                            _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                            return@withContext Result.failure(IllegalArgumentException(err))
+                        }
+                        val reqBuilder = Request.Builder().url(url).get()
+                        if (playlist.customUserAgent.isNotBlank()) {
+                            reqBuilder.header("User-Agent", playlist.customUserAgent.trim())
+                        }
+                        syncOkHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                            if (!response.isSuccessful) {
+                                val err = "M3U HTTP ${response.code}"
+                                _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                                return@withContext Result.failure(IOException(err))
+                            }
+                            val body = response.body
+                                ?: run {
+                                    val err = "Empty M3U response body"
+                                    _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                                    return@withContext Result.failure(IOException(err))
+                                }
+                            capturedEtag = response.header("ETag")?.trim().orEmpty()
+                            capturedLastModified = response.header("Last-Modified")?.trim().orEmpty()
+                            capturedContentLength = response.header("Content-Length")?.trim()?.toLongOrNull()
+                                ?: body.contentLength()
+                            m3uSourceAdapter.syncM3uCatalog(
+                                playlist = playlist,
+                                database = db,
+                                inputStreamProvider = { body.byteStream() }
+                            )
+                        }
+                    }
+                    IptvSourceType.XTREAM -> {
+                        val err = "Playlist is not an M3U source"
+                        _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                        return@withContext Result.failure(IllegalArgumentException(err))
+                    }
+                }
+
+                if (!syncResult.success) {
+                    val err = syncResult.errorMessage ?: "M3U synchronization failed"
+                    _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                    return@withContext Result.failure(Exception(err))
+                }
+
+                val nowMs = System.currentTimeMillis()
+                syncSectionStateDao?.upsert(
+                    SyncSectionStateEntity(
+                        playlistId = playlist.id,
+                        sectionType = "LIVE",
+                        status = "COMPLETED",
+                        stage = "COMPLETED",
+                        progressPercent = 100,
+                        totalDiscovered = syncResult.channelCount,
+                        itemsDownloaded = syncResult.channelCount,
+                        itemsProcessed = syncResult.channelCount,
+                        itemsPersisted = syncResult.channelCount,
+                        lastSuccessfulSyncMs = nowMs,
+                        lastAttemptedSyncMs = nowMs,
+                        pendingUpdateAvailable = false,
+                        pendingUpdateSummary = "",
+                        etag = capturedEtag,
+                        lastModified = capturedLastModified,
+                        lastContentLength = capturedContentLength,
+                        lane = "LIVE",
+                        checkpointStage = "PUBLISHED"
+                    )
+                )
+
+                val resolvedEpgUrl = playlist.epgUrl.ifBlank { syncResult.detectedEpgUrl }
+                if (resolvedEpgUrl.isNotBlank()) {
+                    runCatching {
+                        syncXmltvEpgForPlaylist(playlist.copy(epgUrl = resolvedEpgUrl))
+                    }.onFailure { err ->
+                        Log.w("IptvRepository", "Non-fatal XMLTV EPG sync failure: ${err.message}")
+                    }
+                }
+
+                val totalSynced = syncResult.channelCount + syncResult.vodCount + syncResult.seriesCount
+                _syncProgress.value = SyncProgress(
+                    isSyncing = false,
+                    phase = "Complete! Synced ${syncResult.channelCount} Live, ${syncResult.vodCount} Movies, ${syncResult.seriesCount} Series.",
+                    itemsProcessed = totalSynced
+                )
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                val err = e.message ?: "M3U synchronization failed"
+                Log.e("IptvRepository", "M3U sync failed: $err")
+                _syncProgress.value = SyncProgress(isSyncing = false, error = err)
+                Result.failure(e)
+            }
+        }
+
+    suspend fun syncXmltvEpgForPlaylist(playlist: PlaylistEntity): Result<Int> =
+        withContext(Dispatchers.IO) {
+            val epgUrl = playlist.epgUrl.trim()
+            val db = database
+            if (epgUrl.isBlank() || db == null) {
+                return@withContext Result.success(0)
+            }
+            val liveStreams = streamDao.getLiveStreamsOnce(playlist.id)
+            if (liveStreams.isEmpty()) {
+                return@withContext Result.success(0)
+            }
+
+            try {
+                val reqBuilder = Request.Builder().url(epgUrl).get()
+                if (playlist.customUserAgent.isNotBlank()) {
+                    reqBuilder.header("User-Agent", playlist.customUserAgent.trim())
+                }
+                syncOkHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        return@withContext Result.failure(IOException("XMLTV HTTP ${response.code}"))
+                    }
+                    val body = response.body ?: return@withContext Result.success(0)
+                    val parseResult = m3uSourceAdapter.syncXmltvEpg(
+                        playlist = playlist,
+                        database = db,
+                        liveStreams = liveStreams,
+                        inputStreamProvider = { body.byteStream() }
+                    )
+                    Result.success(parseResult.programsMatched)
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                Log.w("IptvRepository", "XMLTV EPG sync failed: ${e.message}")
+                Result.failure(e)
+            }
+        }
 
     suspend fun fetchVodMovieDetails(
         playlist: PlaylistEntity?,
@@ -2613,6 +2834,10 @@ class IptvRepository(
         val plainPassword = SecurityManager.decryptCredential(playlist.password)
 
         try {
+            if (IptvSourcePolicy.isM3uPlaylist(playlist)) {
+                return@withContext syncM3uPlaylist(playlist)
+            }
+
             // 1. Authenticate & refresh account metadata
             val authResult = xtreamClient.authenticate(
                 playlist.serverUrl,
@@ -2734,6 +2959,14 @@ class IptvRepository(
             "MOVIE", "MOVIES", "VOD" -> SectionSyncSpec("get_vod_categories", "MOVIE", "get_vod_streams", "movie", "Movies")
             "SERIES" -> SectionSyncSpec("get_series_categories", "SERIES", "get_series", "series", "Series")
             else -> return@withContext Result.failure(IllegalArgumentException("Unsupported sectionType: $sectionType"))
+        }
+
+        if (IptvSourcePolicy.isM3uPlaylist(playlist)) {
+            return@withContext if (normalizedSection == "LIVE" || normalizedSection == "LIVE_TV") {
+                syncM3uPlaylist(playlist)
+            } else {
+                Result.success(Unit)
+            }
         }
 
         val isVodSection = streamType == "movie" || streamType == "series"

@@ -6,8 +6,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Pure JVM release verification for PH-22 Stage 3 (T-081 — AND v2.18.0 / versionCode 44):
- * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=44` and `SETPLAY_VERSION_NAME=2.18.0`.
+ * Pure JVM release verification for PH-22 Stage 3 (updated for AND v2.19.0 / versionCode 45):
+ * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=45` and `SETPLAY_VERSION_NAME=2.19.0`.
  * - Confirms `TvPlayerScreen.kt` aligns all 5 TV player drawers to the translucent hairline
  *   rhythm (`0.05f` / `0.10f` / `0.14f`) while preserving PH-20 focus restoration, `tvFocusRegion`,
  *   `executeThreeStepTvBack`, and feed switcher / Other Regions tags.
@@ -22,15 +22,15 @@ class PlayerPolishReleaseV218Test {
     }
 
     @Test
-    fun gradleProperties_declaresAndV2180ReleaseCut() {
+    fun gradleProperties_declaresAndV2190ReleaseCut() {
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=44 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=44")
+            "Expected SETPLAY_VERSION_CODE=45 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=45")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
+            "Expected SETPLAY_VERSION_NAME=2.19.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
         )
     }
 

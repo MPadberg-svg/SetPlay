@@ -1324,46 +1324,6 @@ internal fun VodMobileDiscoveryHome(
                 )
             }
         }
-
-        // d) Subtle Footer CTA to Browse Full 3-Column Deduplicated Grid
-        if (fallbackGroupedItems.isNotEmpty()) {
-            item(key = "vod_browse_all_footer") {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 12.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Surface(
-                        color = sectionSurface.copy(alpha = 0.80f),
-                        shape = RoundedCornerShape(50),
-                        border = BorderStroke(0.9.dp, sectionPrimaryAccent.copy(alpha = 0.50f)),
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .clickable(onClick = onBrowseAllGrid)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.GridView,
-                                contentDescription = null,
-                                tint = sectionHighlight,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Text(
-                                text = if (isMovies) "Browse Full Movie Grid" else "Browse Full Series Grid",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1617,6 +1577,46 @@ private fun VodFeaturedHeroSpotlightCard(
     }
 }
 
+private val CONTINUE_WATCHING_EPISODE_REGEX = Regex("(?i)S(\\d{1,2})\\s*E(\\d{1,3})")
+
+/**
+ * Formats concise Continue Watching metadata (episode code for series when present + elapsed/remaining
+ * estimate against the standard 105m movie / 45m episode reference window).
+ */
+internal fun formatContinueWatchingMeta(
+    rawName: String,
+    lastPositionMs: Long,
+    isMovies: Boolean
+): String {
+    val elapsedMin = (lastPositionMs / 60_000L).toInt().coerceAtLeast(0)
+    val refDurationMin = if (isMovies) 105 else 45
+    val remainingMin = (refDurationMin - elapsedMin).coerceAtLeast(1)
+    val remainingLabel = when {
+        remainingMin >= 60 && remainingMin % 60 > 0 ->
+            "${remainingMin / 60}h ${remainingMin % 60}m left"
+        remainingMin >= 60 ->
+            "${remainingMin / 60}h left"
+        else ->
+            "${remainingMin}m left"
+    }
+
+    if (!isMovies) {
+        val match = CONTINUE_WATCHING_EPISODE_REGEX.find(rawName)
+        if (match != null) {
+            val season = match.groupValues[1].toIntOrNull() ?: 1
+            val episode = match.groupValues[2].toIntOrNull() ?: 1
+            val code = String.format(Locale.US, "S%02d · E%02d", season, episode)
+            return if (lastPositionMs > 0L) "$code · $remainingLabel" else "$code · Resume"
+        }
+    }
+
+    return if (lastPositionMs > 0L) {
+        "${elapsedMin.coerceAtLeast(1)}m in · $remainingLabel"
+    } else {
+        "Resume playback"
+    }
+}
+
 @Composable
 private fun MobileContinueWatchingRail(
     items: List<StreamEntity>,
@@ -1671,7 +1671,7 @@ private fun MobileContinueWatchingRail(
         ) {
             items(items, key = { "mobile_cw_${it.id}_${it.streamId}" }) { item ->
                 val cleanTitle = remember(item.name) { VodGroupingNormalizer.extractCleanDisplayTitle(item.name) }
-                val progressFraction = remember(item.lastPositionMs) {
+                val progressFraction = remember(item.lastPositionMs, isMovies) {
                     if (item.lastPositionMs > 0L) {
                         val refDurationMs = if (isMovies) 105 * 60_000f else 45 * 60_000f
                         (item.lastPositionMs.toFloat() / refDurationMs).coerceIn(0.08f, 0.94f)
@@ -1679,24 +1679,30 @@ private fun MobileContinueWatchingRail(
                         0.15f
                     }
                 }
-                val resumedMinutes = remember(item.lastPositionMs) {
-                    (item.lastPositionMs / 60_000L).toInt().coerceAtLeast(1)
+                val metaLabel = remember(item.name, item.lastPositionMs, isMovies) {
+                    formatContinueWatchingMeta(
+                        rawName = item.name,
+                        lastPositionMs = item.lastPositionMs,
+                        isMovies = isMovies
+                    )
                 }
 
-                Column(
+                Row(
                     modifier = Modifier
-                        .width(156.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .width(248.dp)
+                        .height(96.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(sectionSurface.copy(alpha = 0.80f))
+                        .border(0.75.dp, sectionHighlight.copy(alpha = 0.24f), RoundedCornerShape(14.dp))
                         .clickable { onItemClick(item) }
                         .testTag("continue_watching_card_${item.streamId}")
                 ) {
+                    // Left poster thumbnail (64dp x 96dp, exact 2:3 poster aspect ratio)
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(88.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .width(64.dp)
+                            .fillMaxHeight()
                             .background(sectionSurface)
-                            .border(0.8.dp, sectionHighlight.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
                     ) {
                         if (item.streamIcon.isNotBlank()) {
                             AsyncImage(
@@ -1711,18 +1717,18 @@ private fun MobileContinueWatchingRail(
                                     imageVector = if (isMovies) Icons.Default.Movie else Icons.Default.VideoLibrary,
                                     contentDescription = null,
                                     tint = sectionHighlight,
-                                    modifier = Modifier.size(26.dp)
+                                    modifier = Modifier.size(24.dp)
                                 )
                             }
                         }
 
-                        // Subtle dark gradient for play pill & progress contrast
+                        // Subtle bottom scrim for Play badge contrast
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .background(
                                     Brush.verticalGradient(
-                                        listOf(Color.Transparent, sectionBaseBg.copy(alpha = 0.78f))
+                                        listOf(Color.Transparent, sectionBaseBg.copy(alpha = 0.52f))
                                     )
                                 )
                         )
@@ -1730,56 +1736,69 @@ private fun MobileContinueWatchingRail(
                         Box(
                             modifier = Modifier
                                 .align(Alignment.Center)
-                                .size(30.dp)
+                                .size(26.dp)
                                 .clip(CircleShape)
                                 .background(sectionBaseBg.copy(alpha = 0.80f))
-                                .border(1.dp, sectionHighlight.copy(alpha = 0.85f), CircleShape),
+                                .border(0.9.dp, sectionHighlight.copy(alpha = 0.85f), CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.PlayArrow,
                                 contentDescription = "Resume",
                                 tint = sectionHighlight,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-
-                        // Playback progress bar along bottom edge
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.BottomStart)
-                                .fillMaxWidth()
-                                .height(3.5.dp)
-                                .background(Color.White.copy(alpha = 0.18f))
-                                .testTag("continue_watching_progress_${item.streamId}")
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth(progressFraction)
-                                    .fillMaxHeight()
-                                    .background(
-                                        Brush.horizontalGradient(listOf(sectionHighlight, AmberGold))
-                                    )
+                                modifier = Modifier.size(16.dp)
                             )
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(5.dp))
-                    Text(
-                        text = cleanTitle,
-                        color = Color.White,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = if (item.lastPositionMs > 0L) "Resume • ${resumedMinutes}m in" else "Resume Playback",
-                        color = sectionHighlight.copy(alpha = 0.82f),
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
+                    // Right info column: title + episode/remaining meta + rounded progress track
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = cleanTitle,
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 2,
+                            lineHeight = 16.sp,
+                            overflow = TextOverflow.Ellipsis
+                        )
+
+                        Column(modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                text = metaLabel,
+                                color = sectionHighlight.copy(alpha = 0.88f),
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(4.dp)
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.White.copy(alpha = 0.14f))
+                                    .testTag("continue_watching_progress_${item.streamId}")
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(progressFraction)
+                                        .fillMaxHeight()
+                                        .clip(RoundedCornerShape(50))
+                                        .background(
+                                            Brush.horizontalGradient(listOf(sectionHighlight, AmberGold))
+                                        )
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -3133,36 +3152,30 @@ internal fun VodMobileCollectionsShelfRow(
             items(collections, key = { "mobile_col_${it.collectionId}" }) { collection ->
                 Column(
                     modifier = Modifier
-                        .width(156.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .width(124.dp)
+                        .clip(RoundedCornerShape(12.dp))
                         .clickable { onOpenCollection(collection) }
                         .testTag("vod_collection_card_${collection.collectionId}"),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // Stacked box-set depth ledges above poster card
+                    // Single refined saga-stack top ledge
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(0.78f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
-                            .background(sectionPrimaryAccent.copy(alpha = 0.42f))
+                            .fillMaxWidth(0.84f)
+                            .height(2.5.dp)
+                            .clip(RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp))
+                            .background(sectionHighlight.copy(alpha = 0.38f))
                     )
                     Spacer(modifier = Modifier.height(2.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth(0.88f)
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(topStart = 6.dp, topEnd = 6.dp))
-                            .background(sectionHighlight.copy(alpha = 0.55f))
-                    )
 
+                    // True 2:3 saga poster card (124dp x 186dp)
                     Card(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(12.dp),
                         colors = CardDefaults.cardColors(containerColor = sectionSurface),
-                        border = BorderStroke(1.dp, sectionHighlight.copy(alpha = 0.42f)),
+                        border = BorderStroke(0.8.dp, sectionHighlight.copy(alpha = 0.35f)),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .height(168.dp)
+                            .width(124.dp)
+                            .height(186.dp)
                     ) {
                         Box(modifier = Modifier.fillMaxSize()) {
                             if (collection.posterUrl.isNotBlank()) {
@@ -3178,7 +3191,7 @@ internal fun VodMobileCollectionsShelfRow(
                                         .fillMaxSize()
                                         .background(
                                             Brush.linearGradient(
-                                                listOf(sectionSurface, sectionBaseBg)
+                                                listOf(sectionSurface, sectionPrimaryAccent.copy(alpha = 0.16f), sectionBaseBg)
                                             )
                                         ),
                                     contentAlignment = Alignment.Center
@@ -3187,21 +3200,22 @@ internal fun VodMobileCollectionsShelfRow(
                                         imageVector = Icons.Default.LocalMovies,
                                         contentDescription = null,
                                         tint = sectionHighlight.copy(alpha = 0.55f),
-                                        modifier = Modifier.size(36.dp)
+                                        modifier = Modifier.size(34.dp)
                                     )
                                 }
                             }
 
+                            // Subtle top-only vignette scrim strictly behind the count pill
                             Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .height(44.dp)
                                     .background(
                                         Brush.verticalGradient(
                                             colorStops = arrayOf(
-                                                0.0f to sectionBaseBg.copy(alpha = 0.25f),
-                                                0.45f to sectionBaseBg.copy(alpha = 0.50f),
-                                                0.82f to sectionBaseBg.copy(alpha = 0.92f),
-                                                1.0f to sectionBaseBg.copy(alpha = 0.98f)
+                                                0.0f to sectionBaseBg.copy(alpha = 0.45f),
+                                                1.0f to Color.Transparent
                                             )
                                         )
                                     )
@@ -3214,7 +3228,7 @@ internal fun VodMobileCollectionsShelfRow(
                                 border = BorderStroke(0.7.dp, AmberGold.copy(alpha = 0.65f)),
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(8.dp)
+                                    .padding(7.dp)
                             ) {
                                 Text(
                                     text = "${collection.movieCount} Movies",
@@ -3224,34 +3238,22 @@ internal fun VodMobileCollectionsShelfRow(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
                                 )
                             }
-
-                            // Bottom Franchise Title + Prompt
-                            Column(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .fillMaxWidth()
-                                    .padding(10.dp)
-                            ) {
-                                Text(
-                                    text = collection.name,
-                                    color = Color.White,
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.ExtraBold,
-                                    lineHeight = 15.5.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(modifier = Modifier.height(3.dp))
-                                Text(
-                                    text = "Explore Collection ›",
-                                    color = sectionHighlight,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1
-                                )
-                            }
                         }
                     }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = collection.name,
+                        color = Color.White,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        lineHeight = 15.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp)
+                    )
                 }
             }
         }

@@ -21,10 +21,12 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import com.example.MainActivity
 import com.example.data.local.StreamVaultDatabase
+import com.example.data.local.SyncSectionStateDao
 import com.example.data.model.PlaylistEntity
 import com.example.data.remote.GlobalPopularityIndexManager
 import com.example.data.remote.XtreamClient
 import com.example.data.repository.IptvRepository
+import com.example.data.source.IptvSourceType
 import com.example.util.SecurityManager
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -63,8 +65,35 @@ class CatalogUpdateCheckWorker(
         val playlist = repository.getActivePlaylistOnce()
             ?: return@withContext Result.success()
 
-        if (playlist.serverUrl.isBlank() || playlist.username.isBlank()) {
-            return@withContext Result.success()
+        val sourceType = IptvSourceType.fromWireValue(playlist.sourceType)
+        when (sourceType) {
+            IptvSourceType.M3U_LOCAL -> {
+                Log.d(TAG, "Skipping background update probe for local M3U playlist")
+                return@withContext Result.success()
+            }
+            IptvSourceType.M3U_URL -> {
+                if (playlist.serverUrl.isBlank()) {
+                    return@withContext Result.success()
+                }
+                val db = StreamVaultDatabase.getInstance(applicationContext)
+                val syncStateDao = db.syncSectionStateDao()
+                val changed = probeM3uConditionalHead(playlist, syncStateDao)
+                if (changed) {
+                    val summary = "Playlist update available"
+                    repository.markPendingUpdate(
+                        playlistId = playlist.id,
+                        sectionType = "LIVE",
+                        summary = summary
+                    )
+                    postUpdateNotification(applicationContext, listOf("Live TV: $summary"))
+                }
+                return@withContext Result.success()
+            }
+            IptvSourceType.XTREAM -> {
+                if (playlist.serverUrl.isBlank() || playlist.username.isBlank()) {
+                    return@withContext Result.success()
+                }
+            }
         }
 
         val db = StreamVaultDatabase.getInstance(applicationContext)
@@ -239,6 +268,53 @@ class CatalogUpdateCheckWorker(
         }
     }
 
+    /**
+     * Performs a lightweight conditional `HEAD` probe against an `M3U_URL` playlist using
+     * persisted `ETag`, `Last-Modified`, and `Content-Length` metadata in `sync_section_state`.
+     */
+    private suspend fun probeM3uConditionalHead(
+        playlist: PlaylistEntity,
+        syncStateDao: SyncSectionStateDao
+    ): Boolean {
+        val targetUrl = playlist.serverUrl.trim()
+        if (targetUrl.isBlank()) return false
+
+        val savedState = syncStateDao.getSectionOnce(playlist.id, "LIVE")
+        val savedEtag = savedState?.etag.orEmpty().trim()
+        val savedLastModified = savedState?.lastModified.orEmpty().trim()
+        val savedContentLength = savedState?.lastContentLength ?: -1L
+        if (savedEtag.isBlank() && savedLastModified.isBlank() && savedContentLength <= 0L) {
+            return false
+        }
+
+        val reqBuilder = Request.Builder()
+            .url(targetUrl)
+            .head()
+            .header("User-Agent", playlist.customUserAgent.ifBlank { PROBE_USER_AGENT })
+        if (savedEtag.isNotBlank()) {
+            reqBuilder.header("If-None-Match", savedEtag)
+        }
+        if (savedLastModified.isNotBlank()) {
+            reqBuilder.header("If-Modified-Since", savedLastModified)
+        }
+
+        return try {
+            IptvRepository.syncOkHttpClient.newCall(reqBuilder.build()).execute().use { response ->
+                evaluateM3uHeadChange(
+                    savedEtag = savedEtag,
+                    savedLastModified = savedLastModified,
+                    savedContentLength = savedContentLength,
+                    httpCode = response.code,
+                    remoteEtag = response.header("ETag").orEmpty(),
+                    remoteLastModified = response.header("Last-Modified").orEmpty(),
+                    remoteContentLength = response.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                )
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun postUpdateNotification(context: Context, sectionSummaries: List<String>) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
@@ -307,6 +383,37 @@ class CatalogUpdateCheckWorker(
         const val NOTIFICATION_ID = 5042
 
         val SUPPORTED_INTERVAL_HOURS = setOf(0L, 6L, 12L, 24L)
+
+        internal fun evaluateM3uHeadChange(
+            savedEtag: String,
+            savedLastModified: String,
+            savedContentLength: Long,
+            httpCode: Int,
+            remoteEtag: String,
+            remoteLastModified: String,
+            remoteContentLength: Long
+        ): Boolean {
+            if (httpCode == 304 || httpCode !in 200..299) {
+                return false
+            }
+            val normSavedEtag = savedEtag.trim()
+            val normRemoteEtag = remoteEtag.trim()
+            val etagChanged = normSavedEtag.isNotBlank() &&
+                normRemoteEtag.isNotBlank() &&
+                normRemoteEtag != normSavedEtag
+
+            val normSavedLastMod = savedLastModified.trim()
+            val normRemoteLastMod = remoteLastModified.trim()
+            val lastModChanged = normSavedLastMod.isNotBlank() &&
+                normRemoteLastMod.isNotBlank() &&
+                normRemoteLastMod != normSavedLastMod
+
+            val lengthChanged = savedContentLength > 0L &&
+                remoteContentLength > 0L &&
+                remoteContentLength != savedContentLength
+
+            return etagChanged || lastModChanged || lengthChanged
+        }
 
         fun normalizeIntervalHours(intervalHours: Long): Long {
             return when {

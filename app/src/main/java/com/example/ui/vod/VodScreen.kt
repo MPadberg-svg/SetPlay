@@ -1347,50 +1347,6 @@ internal fun TvVodCinemaScreen(
                     }
                 }
 
-                if (tvDisplayItems.isNotEmpty()) {
-                    item(key = "tv_browse_all_grid_footer") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(
-                                    start = 20.dp,
-                                    end = 20.dp,
-                                    top = 6.dp,
-                                    bottom = com.example.ui.theme.LocalBottomOverlayPadding.current + 12.dp
-                                ),
-                            contentAlignment = Alignment.CenterStart
-                        ) {
-                            Surface(
-                                color = sectionSurface.copy(alpha = 0.85f),
-                                shape = RoundedCornerShape(50),
-                                border = BorderStroke(1.dp, sectionHighlight.copy(alpha = 0.55f)),
-                                modifier = Modifier.tvFocusablePill(
-                                    accentColor = sectionHighlight,
-                                    onClick = { forceGridMode = true }
-                                )
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.GridView,
-                                        contentDescription = null,
-                                        tint = sectionHighlight,
-                                        modifier = Modifier.size(16.dp)
-                                    )
-                                    Text(
-                                        text = if (isMovies) "Browse Full Movie Grid" else "Browse Full Series Grid",
-                                        color = Color.White,
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.ExtraBold
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         } else {
             // 3. Category / Search / Full Grid Mode on TV (Crisp 5- or 6-Column Deduplicated Grid)
@@ -1673,6 +1629,9 @@ fun MovieCinemaPosterCard(
     modifier: Modifier = Modifier,
     versionCount: Int = 1
 ) {
+    // Preserved for call-site compatibility (tapping the card opens movie details/playback directly)
+    @Suppress("UNUSED_EXPRESSION")
+    onPlayImmediately
     val cleanTitle = remember(item.name) {
         VodGroupingNormalizer.extractCleanDisplayTitle(item.name)
     }
@@ -1685,8 +1644,12 @@ fun MovieCinemaPosterCard(
     val compactQualityBadge = remember(item.name) {
         StreamMetadataParser.extractCompactQualityBadge(item.name)
     }
-    val containerLabel = remember(item.containerExtension) {
-        item.containerExtension.ifBlank { "MP4" }.uppercase()
+    val movieMetadataSubtitle = remember(item.releaseYear, qualityBadge, item.containerExtension) {
+        listOfNotNull(
+            item.releaseYear.takeIf { it > 0 }?.toString(),
+            qualityBadge,
+            item.containerExtension.takeIf { it.isNotBlank() }?.uppercase()
+        ).joinToString(" · ")
     }
 
     Card(
@@ -1823,21 +1786,20 @@ fun MovieCinemaPosterCard(
                     }
                 }
 
-                // Top-End Frosted Glass Favorite Button
+                // Top-End Subtle Compact Favorite Button
                 IconButton(
                     onClick = onToggleFavorite,
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(6.dp)
-                        .size(28.dp)
-                        .background(MoviesSapphireNavy.copy(alpha = 0.78f), CircleShape)
-                        .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                        .padding(5.dp)
+                        .size(26.dp)
+                        .background(MoviesSapphireNavy.copy(alpha = 0.72f), CircleShape)
                 ) {
                     Icon(
                         imageVector = if (item.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
                         contentDescription = "Favorite",
                         tint = if (item.isFavorite) AmberGold else Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(14.dp)
                     )
                 }
 
@@ -1860,42 +1822,9 @@ fun MovieCinemaPosterCard(
                         )
                     }
                 }
-
-                // Bottom-End Sculpted Backlit IMAX Play Medallion (Plays Immediately)
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(8.dp)
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .background(
-                            Brush.linearGradient(
-                                listOf(MoviesMintSpring, MoviesCyanTeal)
-                            )
-                        )
-                        .border(1.dp, Color.White.copy(alpha = 0.55f), CircleShape)
-                        .clickable { onPlayImmediately() }
-                        .testTag("movie_poster_play_medallion_${item.streamId}"),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(MoviesSapphireNavy),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Default.PlayArrow,
-                            contentDescription = "Play Movie Immediately",
-                            tint = MoviesMintSpring,
-                            modifier = Modifier.size(15.dp)
-                        )
-                    }
-                }
             }
 
-            // Cleaned Movie Title & Authentic Format Footer (Falls back to "CINEMA" and containerExtension.uppercase())
+            // Cleaned Movie Title & Optional Authentic Metadata Footer
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1914,23 +1843,15 @@ fun MovieCinemaPosterCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                Spacer(modifier = Modifier.height(3.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
+                if (movieMetadataSubtitle.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(2.dp))
                     Text(
-                        text = qualityBadge ?: languageBadge ?: "CINEMA",
-                        color = MoviesMintSpring.copy(alpha = 0.90f),
+                        text = movieMetadataSubtitle,
+                        color = Champagne.copy(alpha = 0.72f),
                         fontSize = 9.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Text(
-                        text = containerLabel,
-                        color = Champagne.copy(alpha = 0.65f),
-                        fontSize = 9.sp,
-                        fontWeight = FontWeight.ExtraBold
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
             }
@@ -2615,18 +2536,20 @@ fun SeriesVaultCard(
                             }
                         }
 
-                        Surface(
-                            color = SeriesPineBase.copy(alpha = 0.82f),
-                            shape = RoundedCornerShape(5.dp),
-                            border = BorderStroke(0.6.dp, SeriesIceAqua.copy(alpha = 0.55f))
-                        ) {
-                            Text(
-                                text = compactQualityBadge ?: "SERIES",
-                                color = SeriesIceAqua,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.ExtraBold,
-                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
-                            )
+                        if (compactQualityBadge != null) {
+                            Surface(
+                                color = SeriesPineBase.copy(alpha = 0.82f),
+                                shape = RoundedCornerShape(5.dp),
+                                border = BorderStroke(0.6.dp, SeriesIceAqua.copy(alpha = 0.55f))
+                            ) {
+                                Text(
+                                    text = compactQualityBadge,
+                                    color = SeriesIceAqua,
+                                    fontSize = 8.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                                )
+                            }
                         }
 
                         if (regionBadge != null) {
@@ -2646,21 +2569,20 @@ fun SeriesVaultCard(
                         }
                     }
 
-                    // Top-End Frosted Glass Favorite Button
+                    // Top-End Subtle Compact Favorite Button
                     IconButton(
                         onClick = onToggleFavorite,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(6.dp)
-                            .size(28.dp)
-                            .background(SeriesPineBase.copy(alpha = 0.78f), CircleShape)
-                            .border(0.6.dp, Color.White.copy(alpha = 0.16f), CircleShape)
+                            .padding(5.dp)
+                            .size(26.dp)
+                            .background(SeriesPineBase.copy(alpha = 0.72f), CircleShape)
                     ) {
                         Icon(
                             imageVector = if (item.isFavorite) Icons.Default.Star else Icons.Default.StarBorder,
                             contentDescription = "Favorite",
                             tint = if (item.isFavorite) AmberGold else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(15.dp)
+                            modifier = Modifier.size(14.dp)
                         )
                     }
 
@@ -2683,40 +2605,15 @@ fun SeriesVaultCard(
                             )
                         }
                     }
-
-                    // Bottom-End Sculpted Backlit Ice-Aqua Play Medallion
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(8.dp)
-                            .size(34.dp)
-                            .clip(CircleShape)
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(SeriesIceAqua, SeriesMistTeal)
-                                )
-                            )
-                            .border(1.dp, Color.White.copy(alpha = 0.55f), CircleShape),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(SeriesPineBase),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                Icons.Default.PlayArrow,
-                                contentDescription = "Open Seasons",
-                                tint = SeriesIceAqua,
-                                modifier = Modifier.size(15.dp)
-                            )
-                        }
-                    }
                 }
 
-                // Cleaned Series Title & Seasons Footer
+                // Cleaned Series Title & Optional Authentic Metadata Footer
+                val seriesMetadataSubtitle = remember(item.releaseYear, regionBadge) {
+                    listOfNotNull(
+                        item.releaseYear.takeIf { it > 0 }?.toString(),
+                        regionBadge
+                    ).joinToString(" · ")
+                }
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -2735,16 +2632,13 @@ fun SeriesVaultCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Spacer(modifier = Modifier.height(3.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    if (seriesMetadataSubtitle.isNotEmpty()) {
+                        Spacer(modifier = Modifier.height(2.dp))
                         Text(
-                            text = "Explore Seasons ›",
-                            color = SeriesIceAqua,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
+                            text = seriesMetadataSubtitle,
+                            color = Champagne.copy(alpha = 0.72f),
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )

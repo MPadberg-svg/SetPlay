@@ -27,15 +27,15 @@ class TvConsoleAndV214ReleaseTest {
     }
 
     @Test
-    fun `gradle properties cuts AND v2_18_0 with versionCode 44`() {
+    fun `gradle properties cuts AND v2_19_0 with versionCode 45`() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=44 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=44")
+            "Expected SETPLAY_VERSION_CODE=45 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=45")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
+            "Expected SETPLAY_VERSION_NAME=2.19.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
         )
     }
 

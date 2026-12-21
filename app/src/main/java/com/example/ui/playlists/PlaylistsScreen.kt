@@ -1,5 +1,9 @@
 package com.example.ui.playlists
 
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -18,6 +22,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -25,7 +30,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -36,6 +43,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Dns
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.NetworkCheck
@@ -88,6 +96,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.repository.IptvRepository
+import com.example.data.source.IptvCapabilities
+import com.example.data.source.IptvSourceType
 import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvModalHost
 import com.example.ui.components.TvRightSideDrawer
@@ -112,9 +122,64 @@ import com.example.ui.viewmodel.ConnectionTestState
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+internal fun formatSourceBadgeLabel(sourceType: String): String =
+    when (IptvSourceType.fromWireValue(sourceType)) {
+        IptvSourceType.M3U_URL -> "M3U URL"
+        IptvSourceType.M3U_LOCAL -> "LOCAL M3U"
+        IptvSourceType.XTREAM -> "XTREAM"
+    }
+
+internal fun formatPlaylistCapabilitySummary(playlist: PlaylistEntity): String {
+    val capabilities = IptvCapabilities.forPlaylist(playlist)
+    val epgSuffix = if (capabilities.supportsXmltvEpg) " • EPG" else ""
+    return when (IptvSourceType.fromWireValue(playlist.sourceType)) {
+        IptvSourceType.M3U_LOCAL -> "Local M3U • Manual Refresh$epgSuffix"
+        IptvSourceType.M3U_URL -> "M3U Playlist • Auto-refresh ${playlist.autoRefreshHours}h$epgSuffix"
+        IptvSourceType.XTREAM -> "Xtream Codes"
+    }
+}
+
+internal fun isValidM3uUrlInput(raw: String): Boolean {
+    val trimmed = raw.trim()
+    return (trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)) &&
+        trimmed.length > 10
+}
+
+private fun copySafUriToPrivateM3uFile(context: Context, uri: Uri): String? {
+    return try {
+        val destFile = File(context.filesDir, "m3u_imports/import_${System.currentTimeMillis()}.m3u")
+        destFile.parentFile?.mkdirs()
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            destFile.outputStream().use { output ->
+                input.copyTo(output)
+            }
+        } ?: return null
+        destFile.absolutePath
+    } catch (_: Exception) {
+        null
+    }
+}
+
+private fun resolveSafDisplayName(context: Context, uri: Uri): String {
+    runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0) {
+                    val value = cursor.getString(idx)
+                    if (!value.isNullOrBlank()) return value
+                }
+            }
+        }
+    }
+    return uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "playlist.m3u" } ?: "playlist.m3u"
+}
 
 fun filterOtherSavedPlaylists(
     playlists: List<PlaylistEntity>,
@@ -410,7 +475,15 @@ fun PlaylistsScreen(
                             connectionTestState = connectionTestState,
                             onSync = { viewModel.syncActiveAccount() },
                             onTestServer = {
-                                viewModel.testConnection(active.serverUrl, active.username, active.password)
+                                if (IptvSourceType.fromWireValue(active.sourceType).isM3u) {
+                                    viewModel.testM3uConnection(
+                                        playlistUrl = active.serverUrl,
+                                        customUserAgent = active.customUserAgent,
+                                        localFilePath = active.localFilePath
+                                    )
+                                } else {
+                                    viewModel.testConnection(active.serverUrl, active.username, active.password)
+                                }
                             },
                             onEdit = {
                                 viewModel.clearConnectionTestState()
@@ -536,22 +609,42 @@ fun PlaylistsScreen(
         }
     }
 
-    // Add Account Modal Dialog
+    // Add Account / IPTV Source Modal Dialog
     if (showAddDialog) {
         AccountFormDialog(
-            title = "Add Xtream Account",
+            title = "Add IPTV Source",
             confirmButtonText = "Save & Sync",
             initialName = "",
             initialUrl = "",
             initialUser = "",
             initialPass = "",
+            initialSourceType = IptvSourceType.XTREAM,
+            initialEpgUrl = "",
+            initialCustomUserAgent = "",
+            initialLocalFilePath = "",
+            initialAutoRefreshHours = 24,
             isTvEdition = isTvEdition,
             connectionTestState = connectionTestState,
+            onClearConnectionTest = { viewModel.clearConnectionTestState() },
             onTestConnection = { url, user, pass ->
                 viewModel.testConnection(url, user, pass)
             },
+            onTestM3uConnection = { url, customUserAgent, localFilePath ->
+                viewModel.testM3uConnection(url, customUserAgent, localFilePath)
+            },
             onConfirm = { name, url, user, pass ->
                 viewModel.addCustomPlaylist(name, url, user, pass)
+                showAddDialog = false
+            },
+            onConfirmM3u = { name, url, epgUrl, customUserAgent, localFilePath, autoRefreshHours ->
+                viewModel.addM3uPlaylist(
+                    name = name,
+                    playlistUrl = url,
+                    epgUrl = epgUrl,
+                    customUserAgent = customUserAgent,
+                    localFilePath = localFilePath,
+                    autoRefreshHours = autoRefreshHours
+                )
                 showAddDialog = false
             },
             onDismiss = {
@@ -561,19 +654,29 @@ fun PlaylistsScreen(
         )
     }
 
-    // Edit Account Modal Dialog
+    // Edit Account / IPTV Source Modal Dialog
     editingPlaylist?.let { target ->
+        val targetType = IptvSourceType.fromWireValue(target.sourceType)
         AccountFormDialog(
-            title = "Edit Xtream Account",
+            title = if (targetType.isM3u) "Edit M3U Playlist" else "Edit Xtream Account",
             confirmButtonText = "Update & Sync",
             initialName = target.name,
             initialUrl = target.serverUrl,
             initialUser = target.username,
             initialPass = target.password,
+            initialSourceType = targetType,
+            initialEpgUrl = target.epgUrl,
+            initialCustomUserAgent = target.customUserAgent,
+            initialLocalFilePath = target.localFilePath,
+            initialAutoRefreshHours = target.autoRefreshHours,
             isTvEdition = isTvEdition,
             connectionTestState = connectionTestState,
+            onClearConnectionTest = { viewModel.clearConnectionTestState() },
             onTestConnection = { url, user, pass ->
                 viewModel.testConnection(url, user, pass)
+            },
+            onTestM3uConnection = { url, customUserAgent, localFilePath ->
+                viewModel.testM3uConnection(url, customUserAgent, localFilePath)
             },
             onConfirm = { name, url, user, pass ->
                 viewModel.updatePlaylist(
@@ -582,6 +685,19 @@ fun PlaylistsScreen(
                     url = url,
                     user = user,
                     pass = pass,
+                    syncAfterUpdate = true
+                )
+                editingPlaylist = null
+            },
+            onConfirmM3u = { name, url, epgUrl, customUserAgent, localFilePath, autoRefreshHours ->
+                viewModel.updateM3uPlaylist(
+                    id = target.id,
+                    name = name,
+                    playlistUrl = url,
+                    epgUrl = epgUrl,
+                    customUserAgent = customUserAgent,
+                    localFilePath = localFilePath,
+                    autoRefreshHours = autoRefreshHours,
                     syncAfterUpdate = true
                 )
                 editingPlaylist = null
@@ -722,6 +838,9 @@ fun ActiveAccountHeroDashboard(
     onDelete: (() -> Unit)? = null
 ) {
     val isHttps = playlist.serverUrl.startsWith("https", ignoreCase = true)
+    val capabilities = remember(playlist) { IptvCapabilities.forPlaylist(playlist) }
+    val sourceBadge = remember(playlist.sourceType) { formatSourceBadgeLabel(playlist.sourceType) }
+    val capabilitySummary = remember(playlist) { formatPlaylistCapabilitySummary(playlist) }
     val formattedExp = remember(playlist.expDate) { formatExpirationDate(playlist.expDate) }
     val formattedSync = remember(playlist.lastSyncTimestamp) { formatLastSync(playlist.lastSyncTimestamp) }
 
@@ -774,16 +893,32 @@ fun ActiveAccountHeroDashboard(
                     }
 
                     Surface(
-                        color = if (isHttps) CatchupGreen.copy(alpha = 0.15f) else NeonAmber.copy(alpha = 0.15f),
-                        shape = RoundedCornerShape(6.dp)
+                        color = AmberGold.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.testTag("playlist_source_badge_${playlist.id}")
                     ) {
                         Text(
-                            text = if (isHttps) "HTTPS" else "HTTP",
-                            color = if (isHttps) CatchupGreen else NeonAmber,
+                            text = sourceBadge,
+                            color = AmberGold,
                             fontSize = 10.sp,
                             fontWeight = FontWeight.Bold,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
                         )
+                    }
+
+                    if (playlist.serverUrl.isNotBlank()) {
+                        Surface(
+                            color = if (isHttps) CatchupGreen.copy(alpha = 0.15f) else NeonAmber.copy(alpha = 0.15f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = if (isHttps) "HTTPS" else "HTTP",
+                                color = if (isHttps) CatchupGreen else NeonAmber,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
 
@@ -813,7 +948,13 @@ fun ActiveAccountHeroDashboard(
             Spacer(modifier = Modifier.height(2.dp))
 
             Text(
-                text = "${playlist.serverUrl} • User: ${playlist.username}",
+                text = if (capabilities.supportsAccountExpiryInfo) {
+                    "${playlist.serverUrl} • User: ${playlist.username}"
+                } else {
+                    playlist.serverUrl.ifBlank {
+                        playlist.localFilePath.substringAfterLast('/').ifBlank { "Local M3U file" }
+                    }
+                },
                 color = TextSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,
@@ -822,7 +963,7 @@ fun ActiveAccountHeroDashboard(
 
             Spacer(modifier = Modifier.height(12.dp))
 
-            // Account Expiration & Connection Metadata Row
+            // Account Expiration & Connection Metadata Row (Xtream) or Honest Capability Summary (M3U)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -830,9 +971,14 @@ fun ActiveAccountHeroDashboard(
                     .padding(10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                AccountMetaColumn(label = "Expiration", value = formattedExp)
-                AccountMetaColumn(label = "Max Connections", value = playlist.maxConnections.ifBlank { "1" })
-                AccountMetaColumn(label = "Last Synced", value = formattedSync)
+                if (capabilities.supportsAccountExpiryInfo) {
+                    AccountMetaColumn(label = "Expiration", value = formattedExp)
+                    AccountMetaColumn(label = "Max Connections", value = playlist.maxConnections.ifBlank { "1" })
+                    AccountMetaColumn(label = "Last Synced", value = formattedSync)
+                } else {
+                    AccountMetaColumn(label = "Source Format", value = capabilitySummary)
+                    AccountMetaColumn(label = "Last Synced", value = formattedSync)
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -974,6 +1120,9 @@ fun SavedAccountCard(
     onEdit: () -> Unit,
     onDelete: () -> Unit
 ) {
+    val capabilities = remember(playlist) { IptvCapabilities.forPlaylist(playlist) }
+    val sourceBadge = remember(playlist.sourceType) { formatSourceBadgeLabel(playlist.sourceType) }
+    val capabilitySummary = remember(playlist) { formatPlaylistCapabilitySummary(playlist) }
     val formattedExp = remember(playlist.expDate) { formatExpirationDate(playlist.expDate) }
 
     Card(
@@ -1019,8 +1168,23 @@ fun SavedAccountCard(
                             fontSize = 15.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
                         )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Surface(
+                            color = AmberGold.copy(alpha = 0.16f),
+                            shape = RoundedCornerShape(4.dp),
+                            modifier = Modifier.testTag("playlist_source_badge_${playlist.id}")
+                        ) {
+                            Text(
+                                text = sourceBadge,
+                                color = AmberGold,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)
+                            )
+                        }
                         if (isActive) {
                             Spacer(modifier = Modifier.width(6.dp))
                             Surface(
@@ -1038,7 +1202,13 @@ fun SavedAccountCard(
                         }
                     }
                     Text(
-                        text = "${playlist.serverUrl} • ${playlist.username}",
+                        text = if (capabilities.supportsAccountExpiryInfo) {
+                            "${playlist.serverUrl} • ${playlist.username}"
+                        } else {
+                            playlist.serverUrl.ifBlank {
+                                playlist.localFilePath.substringAfterLast('/').ifBlank { "Local M3U file" }
+                            }
+                        },
                         color = TextSecondary,
                         fontSize = 11.sp,
                         maxLines = 1,
@@ -1046,6 +1216,7 @@ fun SavedAccountCard(
                     )
                 }
 
+                Spacer(modifier = Modifier.width(6.dp))
                 Surface(
                     color = if (playlist.status.equals("Active", true)) CatchupGreen.copy(alpha = 0.15f) else LiveRed.copy(alpha = 0.15f),
                     shape = RoundedCornerShape(4.dp)
@@ -1089,13 +1260,23 @@ fun SavedAccountCard(
                 }
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Schedule, contentDescription = null, tint = TextMuted, modifier = Modifier.size(12.dp))
-                    Spacer(modifier = Modifier.width(3.dp))
-                    Text(
-                        text = "Exp: $formattedExp",
-                        color = TextMuted,
-                        fontSize = 11.sp
-                    )
+                    if (capabilities.supportsAccountExpiryInfo) {
+                        Icon(Icons.Default.Schedule, contentDescription = null, tint = TextMuted, modifier = Modifier.size(12.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(
+                            text = "Exp: $formattedExp",
+                            color = TextMuted,
+                            fontSize = 11.sp
+                        )
+                    } else {
+                        Text(
+                            text = capabilitySummary,
+                            color = TextMuted,
+                            fontSize = 11.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
 
@@ -1413,12 +1594,14 @@ private fun ConnectionTestFeedbackBanner(connectionTestState: ConnectionTestStat
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "Active Connections: ${connectionTestState.activeCons}/${connectionTestState.maxConnections} • Expires: ${formatExpirationDate(connectionTestState.expDate)}",
-                        color = TextPrimary,
-                        fontSize = 11.sp
-                    )
+                    if (connectionTestState.maxConnections.isNotBlank()) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = "Active Connections: ${connectionTestState.activeCons}/${connectionTestState.maxConnections} • Expires: ${formatExpirationDate(connectionTestState.expDate)}",
+                            color = TextPrimary,
+                            fontSize = 11.sp
+                        )
+                    }
                 }
             }
         }
@@ -1448,6 +1631,75 @@ private fun ConnectionTestFeedbackBanner(connectionTestState: ConnectionTestStat
 }
 
 @Composable
+private fun SourceFormatSelectorRow(
+    selectedFormat: IptvSourceType,
+    isTvEdition: Boolean,
+    onSelectFormat: (IptvSourceType) -> Unit
+) {
+    val formats = remember(isTvEdition) {
+        if (isTvEdition) {
+            listOf(
+                Triple(IptvSourceType.XTREAM, "Xtream Codes", "format_tab_xtream"),
+                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", "format_tab_m3u_url")
+            )
+        } else {
+            listOf(
+                Triple(IptvSourceType.XTREAM, "Xtream Codes", "format_tab_xtream"),
+                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", "format_tab_m3u_url"),
+                Triple(IptvSourceType.M3U_LOCAL, "Local M3U File", "format_tab_m3u_local")
+            )
+        }
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        formats.forEach { (type, label, tag) ->
+            val selected = selectedFormat == type
+            val tabShape = RoundedCornerShape(10.dp)
+            val baseModifier = Modifier
+                .weight(1f)
+                .heightIn(min = 48.dp)
+                .let { mod ->
+                    if (isTvEdition) {
+                        mod.tvFocusableAction(
+                            accentColor = NeonCyan,
+                            shape = tabShape,
+                            onClick = { onSelectFormat(type) }
+                        )
+                    } else {
+                        mod.clickable { onSelectFormat(type) }
+                    }
+                }
+                .testTag(tag)
+            Surface(
+                color = if (selected) NeonCyan.copy(alpha = 0.22f) else CinemaSurfaceElevated,
+                shape = tabShape,
+                border = BorderStroke(
+                    width = if (selected) 1.5.dp else 1.dp,
+                    color = if (selected) NeonCyan else Color.White.copy(alpha = 0.14f)
+                ),
+                modifier = baseModifier
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                ) {
+                    Text(
+                        text = label,
+                        color = if (selected) NeonCyan else TextSecondary,
+                        fontSize = if (isTvEdition) 14.sp else 12.sp,
+                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AccountFormDialog(
     title: String,
     confirmButtonText: String,
@@ -1455,23 +1707,108 @@ private fun AccountFormDialog(
     initialUrl: String,
     initialUser: String,
     initialPass: String,
+    initialSourceType: IptvSourceType = IptvSourceType.XTREAM,
+    initialEpgUrl: String = "",
+    initialCustomUserAgent: String = "",
+    initialLocalFilePath: String = "",
+    initialAutoRefreshHours: Int = 24,
     isTvEdition: Boolean = false,
     connectionTestState: ConnectionTestState,
+    onClearConnectionTest: () -> Unit = {},
     onTestConnection: (String, String, String) -> Unit,
+    onTestM3uConnection: (String, String, String) -> Unit = { _, _, _ -> },
     onConfirm: (String, String, String, String) -> Unit,
+    onConfirmM3u: (String, String, String, String, String, Int) -> Unit = { _, _, _, _, _, _ -> },
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
+    var selectedFormat by remember(initialSourceType, isTvEdition) {
+        mutableStateOf(
+            if (isTvEdition && initialSourceType == IptvSourceType.M3U_LOCAL) {
+                IptvSourceType.M3U_URL
+            } else {
+                initialSourceType
+            }
+        )
+    }
     var name by remember { mutableStateOf(initialName) }
     var serverUrl by remember { mutableStateOf(initialUrl) }
     var username by remember { mutableStateOf(initialUser) }
     var password by remember { mutableStateOf(initialPass) }
-    val canSubmit = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+    var epgUrl by remember { mutableStateOf(initialEpgUrl) }
+    var customUserAgent by remember { mutableStateOf(initialCustomUserAgent) }
+    var localFilePath by remember { mutableStateOf(initialLocalFilePath) }
+    var pickedFileName by remember {
+        mutableStateOf(initialLocalFilePath.substringAfterLast('/').ifBlank { "" })
+    }
+    var filePickError by remember { mutableStateOf<String?>(null) }
+    val autoRefreshHours = remember(initialAutoRefreshHours) { initialAutoRefreshHours.coerceAtLeast(1) }
+
+    val m3uFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val copiedPath = copySafUriToPrivateM3uFile(context, uri)
+            if (copiedPath != null) {
+                val displayName = resolveSafDisplayName(context, uri)
+                localFilePath = copiedPath
+                pickedFileName = displayName
+                filePickError = null
+                if (name.isBlank() && displayName.isNotBlank()) {
+                    name = displayName.substringBeforeLast('.').ifBlank { displayName }
+                }
+                onClearConnectionTest()
+            } else {
+                filePickError = "Unable to read the selected M3U file"
+            }
+        }
+    }
+
+    val canSubmit = when (selectedFormat) {
+        IptvSourceType.XTREAM -> serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        IptvSourceType.M3U_URL -> isValidM3uUrlInput(serverUrl)
+        IptvSourceType.M3U_LOCAL -> localFilePath.isNotBlank()
+    }
+
+    val handleFormatSelect: (IptvSourceType) -> Unit = { newFormat ->
+        if (selectedFormat != newFormat) {
+            selectedFormat = newFormat
+            filePickError = null
+            onClearConnectionTest()
+        }
+    }
+
+    val handleTestClick: () -> Unit = {
+        if (canSubmit) {
+            if (selectedFormat == IptvSourceType.XTREAM) {
+                onTestConnection(serverUrl, username, password)
+            } else {
+                onTestM3uConnection(serverUrl, customUserAgent, localFilePath)
+            }
+        }
+    }
+
+    val handleConfirmClick: () -> Unit = {
+        if (canSubmit) {
+            if (selectedFormat == IptvSourceType.XTREAM) {
+                onConfirm(name, serverUrl, username, password)
+            } else {
+                val urlForSubmit = if (selectedFormat == IptvSourceType.M3U_LOCAL) "" else serverUrl
+                val localForSubmit = if (selectedFormat == IptvSourceType.M3U_LOCAL) localFilePath else ""
+                onConfirmM3u(name, urlForSubmit, epgUrl, customUserAgent, localForSubmit, autoRefreshHours)
+            }
+        }
+    }
 
     if (isTvEdition) {
         TvModalHost(
             visible = true,
             title = title,
-            subtitle = "Tip: Pair your phone via TV QR Sync to skip remote typing",
+            subtitle = if (selectedFormat == IptvSourceType.M3U_URL) {
+                "Tip: Pair your phone via TV QR Sync to transfer M3U URLs without remote typing"
+            } else {
+                "Tip: Pair your phone via TV QR Sync to skip remote typing"
+            },
             maxWidthDp = 720.dp,
             allowVerticalScroll = true,
             modalTestTag = "tv_account_form_modal",
@@ -1483,65 +1820,135 @@ private fun AccountFormDialog(
                     .fillMaxWidth()
                     .imePadding()
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        SetPlayOutlinedTextField(
-                            value = name,
-                            onValueChange = { name = it },
-                            label = "Account Name",
-                            placeholder = "e.g. Main Xtream Account",
-                            required = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                            modifier = Modifier.testTag("dialog_account_name_input")
-                        )
-                    }
-                    Box(modifier = Modifier.weight(1f)) {
-                        SetPlayOutlinedTextField(
-                            value = serverUrl,
-                            onValueChange = { serverUrl = it },
-                            label = "Server URL",
-                            placeholder = "http://example.com:8080",
-                            helperText = "Example: http://server.example:8080",
-                            required = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Uri,
-                                imeAction = ImeAction.Next
-                            ),
-                            modifier = Modifier.testTag("dialog_server_url_input")
-                        )
-                    }
-                }
+                SourceFormatSelectorRow(
+                    selectedFormat = selectedFormat,
+                    isTvEdition = true,
+                    onSelectFormat = handleFormatSelect
+                )
 
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(modifier = Modifier.weight(1f)) {
-                        SetPlayOutlinedTextField(
-                            value = username,
-                            onValueChange = { username = it },
-                            label = "Username",
-                            required = true,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                            modifier = Modifier.testTag("dialog_username_input")
-                        )
+                if (selectedFormat == IptvSourceType.XTREAM) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = "Account Name",
+                                placeholder = "e.g. Main Xtream Account",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_account_name_input")
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "Server URL",
+                                placeholder = "http://example.com:8080",
+                                helperText = "Example: http://server.example:8080",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_server_url_input")
+                            )
+                        }
                     }
-                    Box(modifier = Modifier.weight(1f)) {
-                        SetPlayOutlinedTextField(
-                            value = password,
-                            onValueChange = { password = it },
-                            label = "Password",
-                            required = true,
-                            isPassword = true,
-                            keyboardOptions = KeyboardOptions(
-                                keyboardType = KeyboardType.Password,
-                                imeAction = ImeAction.Done
-                            ),
-                            modifier = Modifier.testTag("dialog_password_input")
-                        )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = username,
+                                onValueChange = { username = it },
+                                label = "Username",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_username_input")
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = "Password",
+                                required = true,
+                                isPassword = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                modifier = Modifier.testTag("dialog_password_input")
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = "Playlist Name",
+                                placeholder = "e.g. Live M3U Playlist",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_account_name_input")
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "M3U / M3U8 URL",
+                                placeholder = "https://example.com/playlist.m3u8",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_m3u_url_input")
+                            )
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = epgUrl,
+                                onValueChange = { epgUrl = it },
+                                label = "XMLTV EPG URL (Optional)",
+                                placeholder = "https://example.com/epg.xml.gz",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_m3u_epg_url_input")
+                            )
+                        }
+                        Box(modifier = Modifier.weight(1f)) {
+                            SetPlayOutlinedTextField(
+                                value = customUserAgent,
+                                onValueChange = { customUserAgent = it },
+                                label = "Custom User-Agent (Optional)",
+                                placeholder = "e.g. VLC/3.0.18",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                modifier = Modifier.testTag("dialog_m3u_user_agent_input")
+                            )
+                        }
                     }
                 }
 
@@ -1561,9 +1968,7 @@ private fun AccountFormDialog(
                             .tvFocusableAction(
                                 accentColor = NeonCyan,
                                 shape = RoundedCornerShape(12.dp),
-                                onClick = {
-                                    if (canSubmit) onTestConnection(serverUrl, username, password)
-                                }
+                                onClick = handleTestClick
                             )
                             .testTag("dialog_test_connection_btn")
                     ) {
@@ -1605,9 +2010,7 @@ private fun AccountFormDialog(
                             .tvFocusableAction(
                                 accentColor = AmberGold,
                                 shape = RoundedCornerShape(12.dp),
-                                onClick = {
-                                    if (canSubmit) onConfirm(name, serverUrl, username, password)
-                                }
+                                onClick = handleConfirmClick
                             )
                             .testTag("dialog_save_account_btn")
                     ) {
@@ -1628,59 +2031,193 @@ private fun AccountFormDialog(
             text = {
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.imePadding()
+                    modifier = Modifier
+                        .verticalScroll(rememberScrollState())
+                        .imePadding()
                 ) {
-                    SetPlayOutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = "Account Name",
-                        placeholder = "e.g. Main Xtream Account",
-                        required = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                        modifier = Modifier.testTag("dialog_account_name_input")
+                    SourceFormatSelectorRow(
+                        selectedFormat = selectedFormat,
+                        isTvEdition = false,
+                        onSelectFormat = handleFormatSelect
                     )
-                    SetPlayOutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = "Server URL",
-                        placeholder = "http://example.com:8080",
-                        helperText = "Example: http://server.example:8080",
-                        required = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Next
-                        ),
-                        modifier = Modifier.testTag("dialog_server_url_input")
-                    )
-                    SetPlayOutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = "Username",
-                        required = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                        modifier = Modifier.testTag("dialog_username_input")
-                    )
-                    SetPlayOutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = "Password",
-                        required = true,
-                        isPassword = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Done
-                        ),
-                        modifier = Modifier.testTag("dialog_password_input")
-                    )
+
+                    when (selectedFormat) {
+                        IptvSourceType.XTREAM -> {
+                            SetPlayOutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = "Account Name",
+                                placeholder = "e.g. Main Xtream Account",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_account_name_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "Server URL",
+                                placeholder = "http://example.com:8080",
+                                helperText = "Example: http://server.example:8080",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_server_url_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = username,
+                                onValueChange = { username = it },
+                                label = "Username",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_username_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = "Password",
+                                required = true,
+                                isPassword = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                modifier = Modifier.testTag("dialog_password_input")
+                            )
+                        }
+                        IptvSourceType.M3U_URL -> {
+                            SetPlayOutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = "Playlist Name",
+                                placeholder = "e.g. Live M3U Playlist",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_account_name_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "M3U / M3U8 URL",
+                                placeholder = "https://example.com/playlist.m3u8",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_m3u_url_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = epgUrl,
+                                onValueChange = { epgUrl = it },
+                                label = "XMLTV EPG URL (Optional)",
+                                placeholder = "https://example.com/epg.xml.gz",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_m3u_epg_url_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = customUserAgent,
+                                onValueChange = { customUserAgent = it },
+                                label = "Custom User-Agent (Optional)",
+                                placeholder = "e.g. VLC/3.0.18",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                modifier = Modifier.testTag("dialog_m3u_user_agent_input")
+                            )
+                        }
+                        IptvSourceType.M3U_LOCAL -> {
+                            SetPlayOutlinedTextField(
+                                value = name,
+                                onValueChange = { name = it },
+                                label = "Playlist Name",
+                                placeholder = "e.g. Local M3U Channels",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("dialog_account_name_input")
+                            )
+                            OutlinedButton(
+                                onClick = {
+                                    m3uFilePickerLauncher.launch(
+                                        arrayOf(
+                                            "audio/x-mpegurl",
+                                            "application/vnd.apple.mpegurl",
+                                            "text/plain",
+                                            "*/*"
+                                        )
+                                    )
+                                },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("dialog_pick_m3u_file_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.FolderOpen,
+                                    contentDescription = "Choose M3U file",
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (pickedFileName.isNotBlank()) {
+                                        "Selected: $pickedFileName"
+                                    } else {
+                                        "Choose .m3u / .m3u8 File"
+                                    },
+                                    color = NeonCyan,
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            filePickError?.let { err ->
+                                Text(
+                                    text = err,
+                                    color = LiveRed,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            }
+                            SetPlayOutlinedTextField(
+                                value = epgUrl,
+                                onValueChange = { epgUrl = it },
+                                label = "XMLTV EPG URL (Optional)",
+                                placeholder = "https://example.com/epg.xml.gz",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("dialog_m3u_epg_url_input")
+                            )
+                            SetPlayOutlinedTextField(
+                                value = customUserAgent,
+                                onValueChange = { customUserAgent = it },
+                                label = "Custom User-Agent (Optional)",
+                                placeholder = "e.g. VLC/3.0.18",
+                                required = false,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                modifier = Modifier.testTag("dialog_m3u_user_agent_input")
+                            )
+                        }
+                    }
 
                     ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
 
                     OutlinedButton(
-                        onClick = { onTestConnection(serverUrl, username, password) },
+                        onClick = handleTestClick,
                         enabled = canSubmit,
                         shape = RoundedCornerShape(8.dp),
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .testTag("dialog_test_connection_btn")
                     ) {
                         Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
@@ -1691,7 +2228,7 @@ private fun AccountFormDialog(
             },
             confirmButton = {
                 Button(
-                    onClick = { onConfirm(name, serverUrl, username, password) },
+                    onClick = handleConfirmClick,
                     enabled = canSubmit,
                     colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
                     modifier = Modifier.testTag("dialog_save_account_btn")

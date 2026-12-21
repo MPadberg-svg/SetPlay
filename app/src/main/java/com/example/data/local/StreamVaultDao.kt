@@ -342,6 +342,12 @@ interface StreamDao {
     @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamId = :streamId LIMIT 1")
     suspend fun getStreamByProviderId(playlistId: Long, streamId: Long): StreamEntity?
 
+    @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamType = 'live'")
+    suspend fun getLiveStreamsOnce(playlistId: Long): List<StreamEntity>
+
+    @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamType = 'series' AND seriesParentKey = :seriesParentKey ORDER BY seasonNumber ASC, episodeNumber ASC, name ASC")
+    suspend fun getSeriesEpisodesByParentKey(playlistId: Long, seriesParentKey: String): List<StreamEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertStreamsBatch(streams: List<StreamEntity>)
 

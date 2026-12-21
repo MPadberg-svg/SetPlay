@@ -6,8 +6,8 @@ import org.junit.Test
 import java.io.File
 
 /**
- * Pure JVM release verification for PH-20 Phase 6 (updated for AND v2.18.0 / versionCode 44):
- * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=44` and `SETPLAY_VERSION_NAME=2.18.0`.
+ * Pure JVM release verification for PH-20 Phase 6 (updated for AND v2.19.0 / versionCode 45):
+ * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=45` and `SETPLAY_VERSION_NAME=2.19.0`.
  * - Confirms `TvPlayerScreen.kt` wires `restoreFocusRequester` to all 5 `TvRightSideDrawer`
  *   instances and groups the bottom player action row with `.tvFocusRegion(...)`.
  * - Confirms `TvSyncCompanionSheet.kt` hosts TV Sync in `tv_sync_modal_host` without the
@@ -23,15 +23,15 @@ class TvPh20ReleaseV217Test {
     }
 
     @Test
-    fun gradleProperties_declaresAndV2180ReleaseCut() {
+    fun gradleProperties_declaresAndV2190ReleaseCut() {
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=44 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=44")
+            "Expected SETPLAY_VERSION_CODE=45 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=45")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.18.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
+            "Expected SETPLAY_VERSION_NAME=2.19.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
         )
     }
 

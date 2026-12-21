@@ -25,7 +25,12 @@ data class PlaylistEntity(
     val lastSyncTimestamp: Long = 0L,
     val channelCount: Int = 0,
     val vodCount: Int = 0,
-    val seriesCount: Int = 0
+    val seriesCount: Int = 0,
+    val sourceType: String = "XTREAM",
+    val epgUrl: String = "",
+    val customUserAgent: String = "",
+    val localFilePath: String = "",
+    val autoRefreshHours: Int = 24
 )
 
 @Entity(
@@ -69,7 +74,8 @@ data class CategoryCountTuple(
         Index(value = ["playlistId", "streamType", "addedEpoch"]),
         Index(value = ["playlistId", "streamType", "ratingNumeric"]),
         Index(value = ["playlistId", "streamType", "streamId", "metadataHash"]),
-        Index(value = ["playlistId", "streamId"])
+        Index(value = ["playlistId", "streamId"]),
+        Index(value = ["playlistId", "seriesParentKey"])
     ]
 )
 data class StreamEntity(
@@ -96,7 +102,13 @@ data class StreamEntity(
     val ratingNumeric: Double = 0.0,
     val releaseYear: Int = 0,
     val genres: String = "",
-    val metadataHash: Long = 0L
+    val metadataHash: Long = 0L,
+    val directStreamUrl: String = "",
+    val httpHeadersJson: String = "",
+    val seriesParentKey: String = "",
+    val seasonNumber: Int = 0,
+    val episodeNumber: Int = 0,
+    val catchupSourceTemplate: String = ""
 )
 
 data class GroupedVodStream(

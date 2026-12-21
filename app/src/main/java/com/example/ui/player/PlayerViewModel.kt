@@ -365,6 +365,7 @@ data class PlayerUiState(
     val videoZoomScale: Float = 1.0f,    // 1.0f..3.0f pinch-to-zoom
     val videoPanOffsetX: Float = 0f,
     val videoPanOffsetY: Float = 0f,
+    val isAutoRotateEnabled: Boolean = true,
     val isLandscapeLocked: Boolean = false,
     // Gesture HUD overlay states
     val gestureBrightness: Float? = null, // 0..1
@@ -403,6 +404,20 @@ data class PlayerUiState(
     val isMovieComplete: Boolean = false,
     val zapPreviewLabel: String? = null
 )
+
+/**
+ * Pure orientation policy resolver for the Phone media player:
+ * - Auto-Rotate enabled (`true`): uses [ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR] so the player
+ *   follows device rotation even when system portrait lock is active.
+ * - Auto-Rotate disabled (`false`): uses [ActivityInfo.SCREEN_ORIENTATION_LOCKED] to freeze the
+ *   current orientation until the user re-enables Auto-Rotate or exits the player.
+ */
+fun resolvePlayerRequestedOrientation(isAutoRotateEnabled: Boolean): Int =
+    if (isAutoRotateEnabled) {
+        ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+    } else {
+        ActivityInfo.SCREEN_ORIENTATION_LOCKED
+    }
 
 @OptIn(UnstableApi::class)
 class PlayerViewModel(application: Application) : AndroidViewModel(application) {
@@ -1633,20 +1648,26 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.value = _uiState.value.copy(isChannelZapperOpen = nextState)
     }
 
+    fun applyPlayerOrientationPolicy(activity: Activity?) {
+        activity?.requestedOrientation = resolvePlayerRequestedOrientation(_uiState.value.isAutoRotateEnabled)
+    }
+
     fun toggleScreenOrientation(activity: Activity?) {
-        val nextLandscape = !_uiState.value.isLandscapeLocked
-        _uiState.value = _uiState.value.copy(isLandscapeLocked = nextLandscape)
-        activity?.requestedOrientation = if (nextLandscape) {
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        }
+        val nextAutoRotate = !_uiState.value.isAutoRotateEnabled
+        _uiState.value = _uiState.value.copy(
+            isAutoRotateEnabled = nextAutoRotate,
+            isLandscapeLocked = !nextAutoRotate
+        )
+        activity?.requestedOrientation = resolvePlayerRequestedOrientation(nextAutoRotate)
         showControls()
     }
 
     fun resetScreenOrientationToPortrait(activity: Activity?) {
-        if (_uiState.value.isLandscapeLocked) {
-            _uiState.value = _uiState.value.copy(isLandscapeLocked = false)
+        if (!_uiState.value.isAutoRotateEnabled || _uiState.value.isLandscapeLocked) {
+            _uiState.value = _uiState.value.copy(
+                isAutoRotateEnabled = true,
+                isLandscapeLocked = false
+            )
         }
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }

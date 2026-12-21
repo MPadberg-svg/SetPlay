@@ -101,12 +101,12 @@ class PhonePlayerPanelsPh22Test {
     }
 
     @Test
-    fun gradleProperties_declaresVersion44And2_18_0() {
+    fun gradleProperties_declaresVersion45And2_19_0() {
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=44 and SETPLAY_VERSION_NAME=2.18.0",
-            gradleProps.contains("SETPLAY_VERSION_CODE=44") &&
-                gradleProps.contains("SETPLAY_VERSION_NAME=2.18.0")
+            "Expected SETPLAY_VERSION_CODE=45 and SETPLAY_VERSION_NAME=2.19.0",
+            gradleProps.contains("SETPLAY_VERSION_CODE=45") &&
+                gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
         )
     }
 }

@@ -420,7 +420,7 @@ private fun PhonePanelHeaderRow(
  * - Playback Speed (VOD only): 2 equal-width rows of 3 (`0.5x | 0.75x | 1x` and `1.25x | 1.5x | 2x`) (`testTag("player_speed_button")`)
  * - Sleep Timer: 2 equal-width rows of 3 (`Off | 15m | 30m` and `45m | 60m | 90m`) (`testTag("player_sleep_timer_button")`)
  * - Aspect Ratio: 1 full-width segmented row (`Fit | Fill | 16:9 | Zoom`) (`testTag("player_aspect_ratio_button")`)
- * - Screen Rotation: frameless translucent row (`Lock Landscape` / `Auto Rotate`) (`testTag("player_rotate_button")`)
+ * - Screen Rotation: frameless translucent row (`Auto-Rotate` / `Rotation Locked`) (`testTag("player_rotate_button")`)
  */
 @Composable
 fun PhoneSettingsPanel(
@@ -428,7 +428,8 @@ fun PhoneSettingsPanel(
     playbackSpeed: Float,
     sleepTimerRemainingMinutes: Int?,
     aspectRatioMode: AspectRatioMode,
-    isLandscapeLocked: Boolean,
+    isLandscapeLocked: Boolean = false,
+    isAutoRotateEnabled: Boolean = !isLandscapeLocked,
     onSelectPlaybackSpeed: (Float) -> Unit,
     onSelectSleepTimerMinutes: (Int?) -> Unit,
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
@@ -545,9 +546,13 @@ fun PhoneSettingsPanel(
         // 4. Screen Rotation toggle row (clean frameless translucent style)
         PhoneSettingsActionRow(
             icon = Icons.Default.ScreenRotation,
-            title = if (isLandscapeLocked) "Lock Landscape" else "Auto Rotate",
-            subtitle = if (isLandscapeLocked) "Locked to landscape orientation" else "Tap to lock landscape orientation",
-            isActive = isLandscapeLocked,
+            title = if (isAutoRotateEnabled) "Auto-Rotate" else "Rotation Locked",
+            subtitle = if (isAutoRotateEnabled) {
+                "Active · tap to lock current orientation"
+            } else {
+                "Locked · tap to re-enable auto-rotate"
+            },
+            isActive = isAutoRotateEnabled,
             onClick = onToggleOrientation,
             modifier = Modifier.testTag("player_rotate_button")
         )
