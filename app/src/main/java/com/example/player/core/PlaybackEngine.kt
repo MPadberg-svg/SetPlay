@@ -2,6 +2,7 @@ package com.example.player.core
 
 import android.app.ActivityManager
 import android.content.Context
+import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -17,7 +18,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.example.data.repository.IptvRepository
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
-import java.util.concurrent.ConcurrentHashMap
+import java.util.Locale
 
 /**
  * Process-scoped in-process [ExoPlayer] holder (ADR-014, D2).
@@ -29,10 +30,25 @@ import java.util.concurrent.ConcurrentHashMap
 @OptIn(UnstableApi::class)
 object PlaybackEngine {
 
-    private const val MAX_HEADER_CACHE_ENTRIES = 16
+    private const val MAX_HEADER_CACHE_ENTRIES = 64
 
     private val lock = Any()
-    private val streamHeaderCache = ConcurrentHashMap<String, Map<String, String>>()
+    private val headerLock = Any()
+
+    private val streamHeaderCache = object : LinkedHashMap<String, Map<String, String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean {
+            return size > MAX_HEADER_CACHE_ENTRIES
+        }
+    }
+
+    private val hostHeaderCache = object : LinkedHashMap<String, Map<String, String>>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?): Boolean {
+            return size > MAX_HEADER_CACHE_ENTRIES
+        }
+    }
+
+    private var lastRegisteredUrl: String? = null
+    private var lastRegisteredOrigin: String? = null
 
     @Volatile
     private var activePlaybackHeaders: Map<String, String> = emptyMap()
@@ -40,35 +56,76 @@ object PlaybackEngine {
     @Volatile
     private var playerInstance: ExoPlayer? = null
 
-    fun registerStreamHeaders(streamUrl: String, headers: Map<String, String>) {
-        if (headers.isEmpty()) {
-            activePlaybackHeaders = emptyMap()
-            streamHeaderCache.remove(streamUrl)
-            return
+    private fun extractOrigin(uri: Uri?): String? {
+        val host = uri?.host?.trim()?.lowercase(Locale.US)
+        if (host.isNullOrEmpty()) return null
+        val scheme = uri.scheme?.trim()?.lowercase(Locale.US).orEmpty()
+        val port = uri.port
+        return buildString {
+            if (scheme.isNotEmpty()) {
+                append(scheme)
+                append("://")
+            }
+            append(host)
+            if (port != -1) {
+                append(':')
+                append(port)
+            }
         }
+    }
+
+    private fun extractOrigin(url: String): String? {
+        if (url.isBlank()) return null
+        return runCatching { extractOrigin(Uri.parse(url)) }.getOrNull()
+    }
+
+    fun registerStreamHeaders(streamUrl: String, headers: Map<String, String>) {
         val clean = headers
             .filterKeys { it.isNotBlank() }
             .filterValues { it.isNotBlank() }
             .toMap()
-        if (clean.isEmpty()) {
-            activePlaybackHeaders = emptyMap()
-            streamHeaderCache.remove(streamUrl)
-            return
+        val origin = extractOrigin(streamUrl)
+        synchronized(headerLock) {
+            if (clean.isEmpty()) {
+                streamHeaderCache.remove(streamUrl)
+                if (origin != null) {
+                    hostHeaderCache.remove(origin)
+                }
+                if (lastRegisteredUrl == streamUrl || (origin != null && origin == lastRegisteredOrigin)) {
+                    activePlaybackHeaders = emptyMap()
+                    lastRegisteredUrl = null
+                    lastRegisteredOrigin = null
+                }
+                return
+            }
+            streamHeaderCache[streamUrl] = clean
+            if (origin != null) {
+                hostHeaderCache[origin] = clean
+            }
+            lastRegisteredUrl = streamUrl
+            lastRegisteredOrigin = origin
+            activePlaybackHeaders = clean
         }
-        if (streamHeaderCache.size >= MAX_HEADER_CACHE_ENTRIES) {
-            streamHeaderCache.clear()
-        }
-        streamHeaderCache[streamUrl] = clean
-        activePlaybackHeaders = clean
     }
 
     fun clearStreamHeaders() {
-        streamHeaderCache.clear()
-        activePlaybackHeaders = emptyMap()
+        synchronized(headerLock) {
+            streamHeaderCache.clear()
+            hostHeaderCache.clear()
+            lastRegisteredUrl = null
+            lastRegisteredOrigin = null
+            activePlaybackHeaders = emptyMap()
+        }
     }
 
     internal fun resolveDataSpec(dataSpec: DataSpec): DataSpec {
-        val headers = streamHeaderCache[dataSpec.uri.toString()] ?: activePlaybackHeaders
+        val uriString = dataSpec.uri.toString()
+        val origin = extractOrigin(dataSpec.uri)
+        val headers = synchronized(headerLock) {
+            streamHeaderCache[uriString]
+                ?: origin?.let { hostHeaderCache[it] }
+                ?: if (origin == null || origin == lastRegisteredOrigin) activePlaybackHeaders else emptyMap()
+        }
         if (headers.isEmpty()) return dataSpec
         return dataSpec.withAdditionalHeaders(headers)
     }

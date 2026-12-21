@@ -1935,7 +1935,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         var targetPlaylist = activePlaylist.value ?: repository.getActivePlaylistOnce()
         val previousActiveId = targetPlaylist?.id
         val incomingType = IptvSourceType.fromWireValue(payload.playlistType)
-        if (incomingType == IptvSourceType.M3U_URL && payload.serverUrl.isNotBlank()) {
+        if (incomingType == IptvSourceType.M3U_LOCAL) {
+            val localSyncNotice = "Local M3U files stay on the sender device. Use an M3U URL to sync across Phone & TV."
+            android.util.Log.i("MainViewModel", localSyncNotice)
+            _connectionTestState.value = ConnectionTestState.Error(localSyncNotice)
+        } else if (incomingType == IptvSourceType.M3U_URL && payload.serverUrl.isNotBlank()) {
             val incomingUrl = payload.serverUrl.trim()
             val knownPlaylists = allPlaylists.value.ifEmpty {
                 database.playlistDao().getAllPlaylists().first()
@@ -1945,11 +1949,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     IptvSourceType.fromWireValue(it.sourceType) == IptvSourceType.M3U_URL
             }
             if (existing != null) {
-                if (previousActiveId != null && previousActiveId != existing.id) {
+                val incomingEpg = payload.epgUrl.trim()
+                val incomingUa = payload.customUserAgent.trim()
+                val incomingRefresh = payload.autoRefreshHours
+                val mergedEpg = if (incomingEpg.isNotBlank() && incomingEpg != existing.epgUrl) {
+                    incomingEpg
+                } else {
+                    existing.epgUrl
+                }
+                val mergedUa = if (incomingUa.isNotBlank() && incomingUa != existing.customUserAgent) {
+                    incomingUa
+                } else {
+                    existing.customUserAgent
+                }
+                val mergedRefresh = if (incomingRefresh >= 1 && incomingRefresh != existing.autoRefreshHours) {
+                    incomingRefresh
+                } else {
+                    existing.autoRefreshHours
+                }
+                val updatedPlaylist = if (
+                    mergedEpg != existing.epgUrl ||
+                    mergedUa != existing.customUserAgent ||
+                    mergedRefresh != existing.autoRefreshHours
+                ) {
+                    existing.copy(
+                        epgUrl = mergedEpg,
+                        customUserAgent = mergedUa,
+                        autoRefreshHours = mergedRefresh
+                    ).also { database.playlistDao().updatePlaylist(it) }
+                } else {
+                    existing
+                }
+                if (previousActiveId != null && previousActiveId != updatedPlaylist.id) {
                     CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
                 }
-                repository.setActivePlaylist(existing.id)
-                targetPlaylist = existing
+                repository.setActivePlaylist(updatedPlaylist.id)
+                targetPlaylist = updatedPlaylist
             } else {
                 // Require explicit on-TV user confirmation before importing a foreign M3U URL
                 _pendingIncomingAccountImport.value = payload

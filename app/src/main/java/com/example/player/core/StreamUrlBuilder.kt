@@ -6,6 +6,7 @@ import androidx.media3.common.MediaMetadata
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.remote.XtreamClient
+import com.example.data.source.CatchupUrlResolver
 import com.example.data.source.IptvSourcePolicy
 import com.example.ui.player.BufferProfile
 import com.example.util.StreamMetadataParser
@@ -45,21 +46,12 @@ object StreamUrlBuilder {
         if (IptvSourcePolicy.isM3uPlaylist(playlist) || stream.directStreamUrl.isNotBlank()) {
             val baseUrl = stream.directStreamUrl.ifBlank { playlist.serverUrl }
             if (catchupStartEpoch != null && catchupDurationMin != null && stream.catchupSourceTemplate.isNotBlank()) {
-                val durationSec = catchupDurationMin * 60L
-                val endEpoch = catchupStartEpoch + durationSec
-                val expanded = stream.catchupSourceTemplate
-                    .replace("\${start}", catchupStartEpoch.toString())
-                    .replace("\${timestamp}", catchupStartEpoch.toString())
-                    .replace("\${duration}", durationSec.toString())
-                    .replace("\${end}", endEpoch.toString())
-                return when {
-                    expanded.contains("://") -> expanded
-                    expanded.startsWith("?") -> {
-                        val separator = if ('?' in baseUrl) "&" else "?"
-                        baseUrl + separator + expanded.removePrefix("?")
-                    }
-                    else -> expanded
-                }
+                return CatchupUrlResolver.resolve(
+                    baseUrl = baseUrl,
+                    catchupSourceTemplate = stream.catchupSourceTemplate,
+                    catchupStartEpoch = catchupStartEpoch,
+                    catchupDurationMin = catchupDurationMin
+                )
             }
             return baseUrl
         }

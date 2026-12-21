@@ -447,6 +447,22 @@ fun PlaylistsScreen(
                 },
                 onAddAccount = { name, url, user, pass ->
                     viewModel.addCustomPlaylist(name, url, user, pass)
+                },
+                onTestM3uConnection = { url, customUserAgent, localFilePath ->
+                    viewModel.testM3uConnection(url, customUserAgent, localFilePath)
+                },
+                onAddM3uAccount = { name, url, epgUrl, customUserAgent, localFilePath, autoRefreshHours ->
+                    viewModel.addM3uPlaylist(
+                        name = name,
+                        playlistUrl = url,
+                        epgUrl = epgUrl,
+                        customUserAgent = customUserAgent,
+                        localFilePath = localFilePath,
+                        autoRefreshHours = autoRefreshHours
+                    )
+                },
+                onClearConnectionTest = {
+                    viewModel.clearConnectionTestState()
                 }
             )
         } else {
@@ -1353,6 +1369,9 @@ fun EmptyAccountOnboardingView(
     connectionTestState: ConnectionTestState,
     onTestConnection: (String, String, String) -> Unit,
     onAddAccount: (String, String, String, String) -> Unit,
+    onTestM3uConnection: (String, String, String) -> Unit = { _, _, _ -> },
+    onAddM3uAccount: (String, String, String, String, String, Int) -> Unit = { _, _, _, _, _, _ -> },
+    onClearConnectionTest: () -> Unit = {},
     isTvEdition: Boolean = false,
     preferredVodLanguage: String = VodGroupingNormalizer.VOD_LANG_AUTO,
     onSelectPreferredVodLanguage: (String) -> Unit = {},
@@ -1363,11 +1382,43 @@ fun EmptyAccountOnboardingView(
     backgroundLiveAudioEnabled: Boolean = false,
     onToggleBackgroundLiveAudio: (Boolean) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    var selectedFormat by remember { mutableStateOf(IptvSourceType.XTREAM) }
     var name by remember { mutableStateOf("") }
     var serverUrl by remember { mutableStateOf("") }
     var username by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var showPassword by remember { mutableStateOf(false) }
+    var epgUrl by remember { mutableStateOf("") }
+    var customUserAgent by remember { mutableStateOf("") }
+    var localFilePath by remember { mutableStateOf("") }
+    var pickedFileName by remember { mutableStateOf("") }
+    var filePickError by remember { mutableStateOf<String?>(null) }
+
+    val m3uFilePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val copiedPath = copySafUriToPrivateM3uFile(context, uri)
+            if (copiedPath != null) {
+                val displayName = resolveSafDisplayName(context, uri)
+                localFilePath = copiedPath
+                pickedFileName = displayName
+                filePickError = null
+                if (name.isBlank() && displayName.isNotBlank()) {
+                    name = displayName.substringBeforeLast('.').ifBlank { displayName }
+                }
+                onClearConnectionTest()
+            } else {
+                filePickError = "Unable to read the selected M3U file"
+            }
+        }
+    }
+
+    val canSubmit = when (selectedFormat) {
+        IptvSourceType.XTREAM -> serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank()
+        IptvSourceType.M3U_URL -> isValidM3uUrlInput(serverUrl)
+        IptvSourceType.M3U_LOCAL -> localFilePath.isNotBlank()
+    }
 
     LazyColumn(
         contentPadding = PaddingValues(
@@ -1399,13 +1450,21 @@ fun EmptyAccountOnboardingView(
                         Spacer(modifier = Modifier.width(12.dp))
                         Column {
                             Text(
-                                text = "Connect Xtream Codes Account",
+                                text = when (selectedFormat) {
+                                    IptvSourceType.XTREAM -> "Connect Xtream Codes Account"
+                                    IptvSourceType.M3U_URL -> "Connect M3U / M3U8 Playlist"
+                                    IptvSourceType.M3U_LOCAL -> "Import Local M3U File"
+                                },
                                 color = TextPrimary,
                                 fontSize = 18.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Enter your provider server URL and credentials below",
+                                text = when (selectedFormat) {
+                                    IptvSourceType.XTREAM -> "Enter your provider server URL and credentials below"
+                                    IptvSourceType.M3U_URL -> "Paste your remote M3U/M3U8 link and optional XMLTV guide"
+                                    IptvSourceType.M3U_LOCAL -> "Select a local .m3u or .m3u8 file from your device"
+                                },
                                 color = TextSecondary,
                                 fontSize = 12.sp
                             )
@@ -1436,61 +1495,165 @@ fun EmptyAccountOnboardingView(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(16.dp))
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    SourceFormatSelectorRow(
+                        selectedFormat = selectedFormat,
+                        isTvEdition = isTvEdition,
+                        isOnboarding = true,
+                        onSelectFormat = { newFormat ->
+                            if (selectedFormat != newFormat) {
+                                selectedFormat = newFormat
+                                filePickError = null
+                                onClearConnectionTest()
+                            }
+                        }
+                    )
+
+                    Spacer(modifier = Modifier.height(14.dp))
 
                     SetPlayOutlinedTextField(
                         value = name,
                         onValueChange = { name = it },
-                        label = "Account Name",
-                        placeholder = "e.g. Living Room IPTV",
-                        required = true,
+                        label = if (selectedFormat == IptvSourceType.XTREAM) "Account Name" else "Playlist Name",
+                        placeholder = if (selectedFormat == IptvSourceType.XTREAM) "e.g. Living Room IPTV" else "e.g. Sports & Movies M3U",
+                        required = selectedFormat == IptvSourceType.XTREAM,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                         modifier = Modifier.testTag("onboarding_name_input")
                     )
 
                     Spacer(modifier = Modifier.height(10.dp))
 
-                    SetPlayOutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        label = "Server URL",
-                        placeholder = "http://provider-domain.com:8080",
-                        helperText = "Example: http://server.example:8080",
-                        required = true,
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Uri,
-                            imeAction = ImeAction.Next
-                        ),
-                        modifier = Modifier.testTag("onboarding_url_input")
-                    )
+                    when (selectedFormat) {
+                        IptvSourceType.XTREAM -> {
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "Server URL",
+                                placeholder = "http://provider-domain.com:8080",
+                                helperText = "Example: http://server.example:8080",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("onboarding_url_input")
+                            )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
 
-                    SetPlayOutlinedTextField(
-                        value = username,
-                        onValueChange = { username = it },
-                        label = "Username",
-                        required = true,
-                        leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, tint = TextSecondary) },
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                        modifier = Modifier.testTag("onboarding_user_input")
-                    )
+                            SetPlayOutlinedTextField(
+                                value = username,
+                                onValueChange = { username = it },
+                                label = "Username",
+                                required = true,
+                                leadingIcon = { Icon(Icons.Default.Person, contentDescription = null, tint = TextSecondary) },
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                                modifier = Modifier.testTag("onboarding_user_input")
+                            )
 
-                    Spacer(modifier = Modifier.height(10.dp))
+                            Spacer(modifier = Modifier.height(10.dp))
 
-                    SetPlayOutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = "Password",
-                        required = true,
-                        isPassword = true,
-                        leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = TextSecondary) },
-                        keyboardOptions = KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            imeAction = ImeAction.Done
-                        ),
-                        modifier = Modifier.testTag("onboarding_pass_input")
-                    )
+                            SetPlayOutlinedTextField(
+                                value = password,
+                                onValueChange = { password = it },
+                                label = "Password",
+                                required = true,
+                                isPassword = true,
+                                leadingIcon = { Icon(Icons.Default.Lock, contentDescription = null, tint = TextSecondary) },
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Password,
+                                    imeAction = ImeAction.Done
+                                ),
+                                modifier = Modifier.testTag("onboarding_pass_input")
+                            )
+                        }
+
+                        IptvSourceType.M3U_URL -> {
+                            SetPlayOutlinedTextField(
+                                value = serverUrl,
+                                onValueChange = { serverUrl = it },
+                                label = "M3U / M3U8 URL",
+                                placeholder = "https://provider.example/playlist.m3u8",
+                                helperText = "Supports direct .m3u, .m3u8, and .m3u.gz feeds",
+                                required = true,
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("onboarding_m3u_url_input")
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            SetPlayOutlinedTextField(
+                                value = epgUrl,
+                                onValueChange = { epgUrl = it },
+                                label = "XMLTV EPG URL (Optional)",
+                                placeholder = "https://provider.example/epg.xml.gz",
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Next
+                                ),
+                                modifier = Modifier.testTag("onboarding_m3u_epg_input")
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            SetPlayOutlinedTextField(
+                                value = customUserAgent,
+                                onValueChange = { customUserAgent = it },
+                                label = "Custom User-Agent (Optional)",
+                                placeholder = "e.g. VLC/3.0.18",
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                modifier = Modifier.testTag("onboarding_m3u_ua_input")
+                            )
+                        }
+
+                        IptvSourceType.M3U_LOCAL -> {
+                            OutlinedButton(
+                                onClick = { m3uFilePickerLauncher.launch(arrayOf("*/*")) },
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("onboarding_pick_m3u_file_btn")
+                            ) {
+                                Icon(Icons.Default.FolderOpen, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (pickedFileName.isBlank()) "Choose .m3u / .m3u8 File" else "Selected: $pickedFileName",
+                                    color = TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+
+                            if (!filePickError.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = filePickError!!,
+                                    color = LiveRed,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            SetPlayOutlinedTextField(
+                                value = epgUrl,
+                                onValueChange = { epgUrl = it },
+                                label = "XMLTV EPG URL (Optional)",
+                                placeholder = "https://provider.example/epg.xml.gz",
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Done
+                                ),
+                                modifier = Modifier.testTag("onboarding_m3u_epg_input")
+                            )
+                        }
+                    }
 
                     ConnectionTestFeedbackBanner(connectionTestState = connectionTestState)
 
@@ -1501,8 +1664,16 @@ fun EmptyAccountOnboardingView(
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         OutlinedButton(
-                            onClick = { onTestConnection(serverUrl, username, password) },
-                            enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+                            onClick = {
+                                if (selectedFormat == IptvSourceType.XTREAM) {
+                                    onTestConnection(serverUrl, username, password)
+                                } else {
+                                    val testUrl = if (selectedFormat == IptvSourceType.M3U_LOCAL) "" else serverUrl
+                                    val testLocal = if (selectedFormat == IptvSourceType.M3U_LOCAL) localFilePath else ""
+                                    onTestM3uConnection(testUrl, customUserAgent, testLocal)
+                                }
+                            },
+                            enabled = canSubmit,
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
                                 .weight(1f)
@@ -1510,12 +1681,24 @@ fun EmptyAccountOnboardingView(
                         ) {
                             Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text("Test Server", color = TextPrimary, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = if (selectedFormat == IptvSourceType.XTREAM) "Test Server" else "Test Playlist",
+                                color = TextPrimary,
+                                fontWeight = FontWeight.SemiBold
+                            )
                         }
 
                         Button(
-                            onClick = { onAddAccount(name, serverUrl, username, password) },
-                            enabled = serverUrl.isNotBlank() && username.isNotBlank() && password.isNotBlank(),
+                            onClick = {
+                                if (selectedFormat == IptvSourceType.XTREAM) {
+                                    onAddAccount(name, serverUrl, username, password)
+                                } else {
+                                    val submitUrl = if (selectedFormat == IptvSourceType.M3U_LOCAL) "" else serverUrl
+                                    val submitLocal = if (selectedFormat == IptvSourceType.M3U_LOCAL) localFilePath else ""
+                                    onAddM3uAccount(name, submitUrl, epgUrl, customUserAgent, submitLocal, 24)
+                                }
+                            },
+                            enabled = canSubmit,
                             colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
                             shape = RoundedCornerShape(10.dp),
                             modifier = Modifier
@@ -1634,19 +1817,23 @@ private fun ConnectionTestFeedbackBanner(connectionTestState: ConnectionTestStat
 private fun SourceFormatSelectorRow(
     selectedFormat: IptvSourceType,
     isTvEdition: Boolean,
+    isOnboarding: Boolean = false,
     onSelectFormat: (IptvSourceType) -> Unit
 ) {
-    val formats = remember(isTvEdition) {
+    val xtreamTag = if (isOnboarding) "onboarding_format_xtream" else "format_tab_xtream"
+    val m3uUrlTag = if (isOnboarding) "onboarding_format_m3u_url" else "format_tab_m3u_url"
+    val m3uLocalTag = if (isOnboarding) "onboarding_format_m3u_local" else "format_tab_m3u_local"
+    val formats = remember(isTvEdition, isOnboarding) {
         if (isTvEdition) {
             listOf(
-                Triple(IptvSourceType.XTREAM, "Xtream Codes", "format_tab_xtream"),
-                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", "format_tab_m3u_url")
+                Triple(IptvSourceType.XTREAM, "Xtream Codes", xtreamTag),
+                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", m3uUrlTag)
             )
         } else {
             listOf(
-                Triple(IptvSourceType.XTREAM, "Xtream Codes", "format_tab_xtream"),
-                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", "format_tab_m3u_url"),
-                Triple(IptvSourceType.M3U_LOCAL, "Local M3U File", "format_tab_m3u_local")
+                Triple(IptvSourceType.XTREAM, "Xtream Codes", xtreamTag),
+                Triple(IptvSourceType.M3U_URL, "M3U / M3U8 URL", m3uUrlTag),
+                Triple(IptvSourceType.M3U_LOCAL, "Local M3U File", m3uLocalTag)
             )
         }
     }

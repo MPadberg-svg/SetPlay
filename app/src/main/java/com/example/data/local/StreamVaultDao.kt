@@ -59,6 +59,24 @@ interface PlaylistDao {
         password: String
     )
 
+    @Query("""
+        UPDATE playlists
+        SET channelCount = :channelCount,
+            vodCount = :vodCount,
+            seriesCount = :seriesCount,
+            lastSyncTimestamp = :lastSyncTimestamp,
+            epgUrl = :epgUrl
+        WHERE id = :id
+    """)
+    suspend fun updatePlaylistSyncStats(
+        id: Long,
+        channelCount: Int,
+        vodCount: Int,
+        seriesCount: Int,
+        lastSyncTimestamp: Long,
+        epgUrl: String
+    )
+
     @Query("UPDATE playlists SET isActive = CASE WHEN id = :playlistId THEN 1 ELSE 0 END")
     suspend fun setActivePlaylist(playlistId: Long)
 

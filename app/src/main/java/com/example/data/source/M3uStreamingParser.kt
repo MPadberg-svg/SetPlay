@@ -3,10 +3,15 @@ package com.example.data.source
 import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.net.URLDecoder
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.zip.GZIPInputStream
 import org.json.JSONObject
 
 /**
@@ -15,6 +20,7 @@ import org.json.JSONObject
 data class M3uHeaderMeta(
     val isValidM3u: Boolean,
     val epgUrl: String = "",
+    val epgUrls: List<String> = emptyList(),
     val refreshHours: Int? = null,
     val catchupDays: Int? = null,
     val rejectionReason: String? = null
@@ -128,7 +134,8 @@ object M3uStreamingParser {
         charset: Charset = Charsets.UTF_8,
         onEntry: (M3uEntry) -> Unit
     ): M3uParseSummary {
-        val reader = BufferedReader(InputStreamReader(inputStream, charset), STREAM_BUFFER_BYTES)
+        val (effectiveStream, resolvedCharset) = prepareStreamAndCharset(inputStream, charset)
+        val reader = BufferedReader(InputStreamReader(effectiveStream, resolvedCharset), STREAM_BUFFER_BYTES)
         var lineNumber = 0
         var sawFirstNonBlank = false
         var sawExtM3u = false
@@ -286,17 +293,20 @@ object M3uStreamingParser {
 
     /**
      * Deterministic positive 63-bit stream ID resilient to rotating stream tokens and playlist reorders.
+     * When multiple backup feeds share the same identity metadata, pass an incrementing [occurrenceIndex]
+     * so each feed receives a distinct deterministic ID.
      */
-    fun stableStreamId(entry: M3uEntry): Long {
+    fun stableStreamId(entry: M3uEntry, occurrenceIndex: Int = 0): Long {
         val normTvgId = entry.tvgId.trim().lowercase(Locale.US)
         val normName = normalizeWhitespace(entry.name).lowercase(Locale.US)
         val normGroup = normalizeWhitespace(entry.groupTitle).lowercase(Locale.US)
 
-        val seed = when {
+        val baseSeed = when {
             normTvgId.length >= 2 -> "$normTvgId|$normName"
             normName.isNotEmpty() -> "$normName|$normGroup"
             else -> normalizeUrlForStableId(entry.streamUrl)
         }
+        val seed = if (occurrenceIndex > 0) "$baseSeed|#$occurrenceIndex" else baseSeed
 
         val digest = SHA256_LOCAL.get()!!.run {
             reset()
@@ -329,8 +339,112 @@ object M3uStreamingParser {
         return false
     }
 
+    private fun prepareStreamAndCharset(
+        inputStream: InputStream,
+        requestedCharset: Charset
+    ): Pair<InputStream, Charset> {
+        val initialPushback = PushbackInputStream(inputStream, 4096)
+        val magic = ByteArray(2)
+        val magicRead = initialPushback.read(magic, 0, 2)
+        if (magicRead > 0) {
+            initialPushback.unread(magic, 0, magicRead)
+        }
+        val isGzip = magicRead == 2 &&
+            (magic[0].toInt() and 0xFF) == 0x1F &&
+            (magic[1].toInt() and 0xFF) == 0x8B
+
+        val contentStream: PushbackInputStream = if (isGzip) {
+            PushbackInputStream(GZIPInputStream(initialPushback, STREAM_BUFFER_BYTES), 4096)
+        } else {
+            initialPushback
+        }
+
+        if (requestedCharset != Charsets.UTF_8) {
+            return contentStream to requestedCharset
+        }
+
+        val sample = ByteArray(2048)
+        var sampleLen = 0
+        while (sampleLen < sample.size) {
+            val n = contentStream.read(sample, sampleLen, sample.size - sampleLen)
+            if (n <= 0) break
+            sampleLen += n
+        }
+        if (sampleLen > 0) {
+            contentStream.unread(sample, 0, sampleLen)
+        }
+        if (sampleLen == 0) {
+            return contentStream to Charsets.UTF_8
+        }
+
+        val detected = detectCharsetFromSample(sample, sampleLen, reachedEof = sampleLen < sample.size)
+        return contentStream to detected
+    }
+
+    private fun detectCharsetFromSample(sample: ByteArray, length: Int, reachedEof: Boolean): Charset {
+        // UTF-8 BOM fast path
+        if (length >= 3 &&
+            (sample[0].toInt() and 0xFF) == 0xEF &&
+            (sample[1].toInt() and 0xFF) == 0xBB &&
+            (sample[2].toInt() and 0xFF) == 0xBF
+        ) {
+            return Charsets.UTF_8
+        }
+
+        // Pure ASCII fast path (zero decoder overhead for standard UTF-8/ASCII feeds)
+        var hasHighByte = false
+        for (i in 0 until length) {
+            if ((sample[i].toInt() and 0x80) != 0) {
+                hasHighByte = true
+                break
+            }
+        }
+        if (!hasHighByte) return Charsets.UTF_8
+
+        // Strict UTF-8 validation (endOfInput = reachedEof avoids false errors on split multi-byte chars)
+        val decoder = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        val result = decoder.decode(
+            ByteBuffer.wrap(sample, 0, length),
+            CharBuffer.allocate(length + 16),
+            reachedEof
+        )
+        if (!result.isError) {
+            return Charsets.UTF_8
+        }
+
+        // Non-UTF-8 legacy bytes: detect Arabic Windows-1256 via 0xC1..0xED letter density & pairing
+        var highBytes = 0
+        var arabicRangeBytes = 0
+        var arabicAdjacentPairs = 0
+        var prevArabic = false
+        for (i in 0 until length) {
+            val b = sample[i].toInt() and 0xFF
+            if (b >= 0x80) {
+                highBytes++
+                val isArabicLetter = b in 0xC1..0xED
+                if (isArabicLetter) {
+                    arabicRangeBytes++
+                    if (prevArabic) {
+                        arabicAdjacentPairs++
+                    }
+                }
+                prevArabic = isArabicLetter
+            } else {
+                prevArabic = false
+            }
+        }
+
+        return if (arabicAdjacentPairs >= 1 && arabicRangeBytes * 2 >= highBytes) {
+            runCatching { Charset.forName("Windows-1256") }.getOrDefault(Charsets.ISO_8859_1)
+        } else {
+            Charsets.ISO_8859_1
+        }
+    }
+
     private fun parseExtM3uHeader(line: String): M3uHeaderMeta {
-        var epgUrl = ""
+        val epgUrlSet = LinkedHashSet<String>()
         var refreshHours: Int? = null
         var catchupDays: Int? = null
 
@@ -339,9 +453,11 @@ object M3uStreamingParser {
             scanAttributes(line, start, line.length) { key, value ->
                 when (key) {
                     "x-tvg-url", "url-tvg", "tvg-url" -> {
-                        if (epgUrl.isEmpty()) {
-                            val firstUrl = value.split(',').firstOrNull()?.trim().orEmpty()
-                            if (firstUrl.isNotEmpty()) epgUrl = firstUrl
+                        for (part in value.split(',')) {
+                            val candidate = part.trim()
+                            if (candidate.isNotEmpty()) {
+                                epgUrlSet.add(candidate)
+                            }
                         }
                     }
                     "refresh" -> {
@@ -353,9 +469,11 @@ object M3uStreamingParser {
                 }
             }
         }
+        val epgUrls = epgUrlSet.toList()
         return M3uHeaderMeta(
             isValidM3u = true,
-            epgUrl = epgUrl,
+            epgUrl = epgUrls.firstOrNull().orEmpty(),
+            epgUrls = epgUrls,
             refreshHours = refreshHours,
             catchupDays = catchupDays
         )

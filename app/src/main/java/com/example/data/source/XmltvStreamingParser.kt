@@ -85,7 +85,7 @@ object XmltvStreamingParser {
         }
     }
 
-    fun parseAndBind(
+    suspend fun parseAndBind(
         playlistId: Long,
         inputStream: InputStream,
         liveBindings: List<XmltvChannelBinding>,
@@ -93,7 +93,7 @@ object XmltvStreamingParser {
         lookbackHours: Int = 24,
         lookaheadHours: Int = 72,
         chunkSize: Int = 500,
-        onProgramChunk: (List<EpgProgramEntity>) -> Unit
+        onProgramChunk: suspend (List<EpgProgramEntity>) -> Unit
     ): XmltvParseResult {
         if (liveBindings.isEmpty()) return XmltvParseResult(0, 0, 0)
 

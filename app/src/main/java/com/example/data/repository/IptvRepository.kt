@@ -156,6 +156,7 @@ class IptvRepository(
     private val seriesSyncLock = AtomicBoolean(false)
     private val liveLock = Mutex()
     private val catalogLock = Mutex()
+    private val m3uSyncMutex = Mutex()
     private val indexingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val activeIndexJobs = ConcurrentHashMap<String, AtomicBoolean>()
     private val m3uSourceAdapter: M3uSourceAdapter = M3uSourceAdapter(syncOkHttpClient)
@@ -482,6 +483,7 @@ class IptvRepository(
 
     suspend fun deletePlaylist(id: Long) {
         val ctx = appContext ?: cachedAppContext
+        val existingPlaylist = runCatching { playlistDao.getPlaylistById(id) }.getOrNull()
         if (ctx != null) {
             runCatching {
                 CatalogTaskOrchestrator.cancelPlaylistTasks(ctx, id)
@@ -498,6 +500,18 @@ class IptvRepository(
         epgDao.clearEpgForPlaylist(id)
         playlistDao.deletePlaylist(id)
         clearEpisodePositionsForPlaylist(id)
+
+        // F-09: Delete app-private imported M3U file when strictly confined under filesDir/m3u_imports
+        val localPath = existingPlaylist?.localFilePath?.trim().orEmpty()
+        if (ctx != null && localPath.isNotEmpty()) {
+            runCatching {
+                val importsRoot = File(ctx.filesDir, "m3u_imports").canonicalPath + File.separator
+                val targetFile = File(localPath)
+                if (targetFile.exists() && targetFile.isFile && targetFile.canonicalPath.startsWith(importsRoot)) {
+                    targetFile.delete()
+                }
+            }
+        }
     }
 
     // Categories
@@ -2514,9 +2528,14 @@ class IptvRepository(
             val db = database
                 ?: return@withContext Result.failure(IllegalStateException("Database not initialized"))
 
-            _syncProgress.value = SyncProgress(isSyncing = true, phase = "Syncing M3U playlist…")
+            // F-07: Prevent concurrent M3U catalog syncs from interleaving Room writes
+            if (!m3uSyncMutex.tryLock()) {
+                return@withContext Result.failure(IllegalStateException("An M3U synchronization job is already running"))
+            }
 
             try {
+                _syncProgress.value = SyncProgress(isSyncing = true, phase = "Syncing M3U playlist…")
+
                 var capturedEtag = ""
                 var capturedLastModified = ""
                 var capturedContentLength = -1L
@@ -2584,6 +2603,29 @@ class IptvRepository(
                     return@withContext Result.failure(Exception(err))
                 }
 
+                // F-02: Re-apply parental category locks after fresh M3U category ingestion
+                runCatching {
+                    restoreLockedCategories(playlist.id)
+                }.onFailure { err ->
+                    Log.w("IptvRepository", "Failed to restore locked categories after M3U sync: ${err.message}")
+                }
+
+                // F-01: Rebuild materialized VOD catalog groups so Movies/Series hubs stay in sync
+                if (syncResult.vodCount > 0) {
+                    runCatching {
+                        rebuildVodCatalogGroups(playlist.id, "movie", emitSyncStatus = false)
+                    }.onFailure { err ->
+                        Log.w("IptvRepository", "M3U movie group rebuild failed: ${err.message}")
+                    }
+                }
+                if (syncResult.seriesCount > 0) {
+                    runCatching {
+                        rebuildVodCatalogGroups(playlist.id, "series", emitSyncStatus = false)
+                    }.onFailure { err ->
+                        Log.w("IptvRepository", "M3U series group rebuild failed: ${err.message}")
+                    }
+                }
+
                 val nowMs = System.currentTimeMillis()
                 syncSectionStateDao?.upsert(
                     SyncSectionStateEntity(
@@ -2608,10 +2650,11 @@ class IptvRepository(
                     )
                 )
 
-                val resolvedEpgUrl = playlist.epgUrl.ifBlank { syncResult.detectedEpgUrl }
+                val latestPlaylist = runCatching { playlistDao.getPlaylistById(playlist.id) }.getOrNull() ?: playlist
+                val resolvedEpgUrl = latestPlaylist.epgUrl.ifBlank { syncResult.detectedEpgUrl }
                 if (resolvedEpgUrl.isNotBlank()) {
                     runCatching {
-                        syncXmltvEpgForPlaylist(playlist.copy(epgUrl = resolvedEpgUrl))
+                        syncXmltvEpgForPlaylist(latestPlaylist.copy(epgUrl = resolvedEpgUrl))
                     }.onFailure { err ->
                         Log.w("IptvRepository", "Non-fatal XMLTV EPG sync failure: ${err.message}")
                     }
@@ -2631,6 +2674,8 @@ class IptvRepository(
                 Log.e("IptvRepository", "M3U sync failed: $err")
                 _syncProgress.value = SyncProgress(isSyncing = false, error = err)
                 Result.failure(e)
+            } finally {
+                m3uSyncMutex.unlock()
             }
         }
 

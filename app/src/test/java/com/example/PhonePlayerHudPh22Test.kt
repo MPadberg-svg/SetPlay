@@ -93,9 +93,9 @@ class PhonePlayerHudPh22Test {
     fun gradleProperties_declaresVersion45And2_19_0() {
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=45 and SETPLAY_VERSION_NAME=2.19.0",
-            gradleProps.contains("SETPLAY_VERSION_CODE=45") &&
-                gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
+            "Expected SETPLAY_VERSION_CODE=46 and SETPLAY_VERSION_NAME=2.19.1",
+            gradleProps.contains("SETPLAY_VERSION_CODE=46") &&
+                gradleProps.contains("SETPLAY_VERSION_NAME=2.19.1")
         )
     }
 }

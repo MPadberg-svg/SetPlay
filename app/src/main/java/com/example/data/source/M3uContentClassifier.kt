@@ -115,9 +115,8 @@ object M3uContentClassifier {
                     cleanGroupName = cleanGroup
                 )
             }
-            val isExplicitLive = detectedExt in LIVE_ONLY_EXTENSIONS ||
-                LIVE_HINT_REGEX.containsMatchIn(group) ||
-                entry.tvgId.isNotBlank()
+            // F-16: Only block explicit series/anime groups when the URL extension is strictly live-only
+            val isExplicitLive = detectedExt in LIVE_ONLY_EXTENSIONS
             if (!isExplicitLive && isSeriesGroup(group)) {
                 val displayTitle = cleanSeriesDisplayTitle(entry.name, entry.name)
                 return ClassifiedM3uEntry(

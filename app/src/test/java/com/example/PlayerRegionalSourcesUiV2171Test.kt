@@ -6,7 +6,7 @@ import java.io.File
 
 /**
  * Pure JVM verification for PH-21 Phase 2 (updated for AND v2.19.0 / versionCode 45):
- * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=45` and `SETPLAY_VERSION_NAME=2.19.0`.
+ * - Confirms `gradle.properties` declares `SETPLAY_VERSION_CODE=46` and `SETPLAY_VERSION_NAME=2.19.1`.
  * - Confirms both Phone (`PlayerScreen.kt`) and Android TV (`TvPlayerScreen.kt`) wire
  *   `otherRegionChannelSources`, collapsed-by-default `"Other Regions ("` toggles,
  *   `player_other_regions_toggle`, and preserve existing feed switcher tags.
@@ -24,12 +24,12 @@ class PlayerRegionalSourcesUiV2171Test {
     fun gradleProperties_declaresAndV2190ReleaseCut() {
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=45 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=45")
+            "Expected SETPLAY_VERSION_CODE=46 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=46")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.19.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.0")
+            "Expected SETPLAY_VERSION_NAME=2.19.1 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.1")
         )
     }
 

@@ -284,7 +284,11 @@ class CatalogUpdateCheckWorker(
         val savedLastModified = savedState?.lastModified.orEmpty().trim()
         val savedContentLength = savedState?.lastContentLength ?: -1L
         if (savedEtag.isBlank() && savedLastModified.isBlank() && savedContentLength <= 0L) {
-            return false
+            return isM3uStaleByRefreshWindow(
+                lastSyncTimestampMs = playlist.lastSyncTimestamp,
+                autoRefreshHours = playlist.autoRefreshHours,
+                nowMs = System.currentTimeMillis()
+            )
         }
 
         val reqBuilder = Request.Builder()
@@ -413,6 +417,16 @@ class CatalogUpdateCheckWorker(
                 remoteContentLength != savedContentLength
 
             return etagChanged || lastModChanged || lengthChanged
+        }
+
+        internal fun isM3uStaleByRefreshWindow(
+            lastSyncTimestampMs: Long,
+            autoRefreshHours: Int,
+            nowMs: Long
+        ): Boolean {
+            if (lastSyncTimestampMs <= 0L) return false
+            val intervalMs = autoRefreshHours.coerceIn(1, 168).toLong() * 3_600_000L
+            return (nowMs - lastSyncTimestampMs) >= intervalMs
         }
 
         fun normalizeIntervalHours(intervalHours: Long): Long {

@@ -6,13 +6,13 @@ import com.example.data.local.StreamVaultDatabase
 import com.example.data.model.CategoryEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
+import com.example.util.SecurityManager
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -84,6 +84,8 @@ class M3uSourceAdapter(
         val categoriesByKey = LinkedHashMap<String, CategoryEntity>()
         val parsedStreams = ArrayList<StreamEntity>(1024)
         val seenStreamKeys = HashSet<String>(1024)
+        val seenUrls = HashSet<String>(1024)
+        val baseSeedCounts = HashMap<String, Int>(256)
 
         var liveCount = 0
         var movieCount = 0
@@ -92,7 +94,19 @@ class M3uSourceAdapter(
         val summary = try {
             inputStreamProvider().use { inputStream ->
                 M3uStreamingParser.parse(inputStream) { entry ->
+                    // F-02: Single-pass adult-content filter before creating categories or streams
+                    if (SecurityManager.isAdultContent(entry.name, entry.groupTitle)) {
+                        return@parse
+                    }
+
                     val classified = M3uContentClassifier.classify(entry)
+
+                    // F-13: Deduplicate exact same (streamType, streamUrl) while keeping distinct backup feeds
+                    val urlDedupKey = "${classified.streamType}:${entry.streamUrl}"
+                    if (!seenUrls.add(urlDedupKey)) {
+                        return@parse
+                    }
+
                     val categoryType = when (classified.streamType) {
                         "movie" -> "MOVIE"
                         "series" -> "SERIES"
@@ -109,7 +123,11 @@ class M3uSourceAdapter(
                         )
                     }
 
-                    val streamId = M3uStreamingParser.stableStreamId(entry)
+                    // F-13: Disambiguate backup feeds sharing the same name/group/tvgId with different URLs
+                    val occKey = "${classified.streamType}|${entry.tvgId.trim().lowercase(Locale.US)}|${entry.name.trim().lowercase(Locale.US)}|${classified.cleanGroupName.lowercase(Locale.US)}"
+                    val occ = baseSeedCounts[occKey] ?: 0
+                    baseSeedCounts[occKey] = occ + 1
+                    val streamId = M3uStreamingParser.stableStreamId(entry, occ)
                     val dedupKey = "${classified.streamType}:$streamId"
                     if (seenStreamKeys.add(dedupKey)) {
                         val isFav = favoriteIdsByType[classified.streamType]?.contains(streamId) == true
@@ -166,14 +184,24 @@ class M3uSourceAdapter(
             )
         }
 
-        val safeChunk = chunkSize.coerceAtLeast(1)
+        // F-04: Adaptive batch size for low-RAM TV/mobile devices
+        val lowRamCap = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 250 else chunkSize
+        val safeChunk = minOf(chunkSize, lowRamCap).coerceAtLeast(1)
         val categories = categoriesByKey.values.toList()
         val resolvedEpgUrl = playlist.epgUrl.ifBlank { summary.header.epgUrl }
 
         database.withTransaction {
             val categoryDao = database.categoryDao()
+            val vodGroupDao = database.vodGroupDao()
             categoryDao.clearCategoriesForPlaylist(playlist.id)
             streamDao.clearStreamsForPlaylist(playlist.id)
+
+            // F-01: Clear stale VOD catalog groups, members, and collections for this playlist
+            vodGroupDao.deleteGroupsByType(playlist.id, "movie")
+            vodGroupDao.deleteGroupsByType(playlist.id, "series")
+            vodGroupDao.deleteGroupMembersByType(playlist.id, "movie")
+            vodGroupDao.deleteGroupMembersByType(playlist.id, "series")
+            vodGroupDao.deleteCollectionsForPlaylist(playlist.id)
 
             for (batch in categories.chunked(safeChunk)) {
                 categoryDao.insertCategories(batch)
@@ -181,16 +209,19 @@ class M3uSourceAdapter(
             for (batch in parsedStreams.chunked(safeChunk)) {
                 streamDao.insertStreamsBatch(batch)
             }
-            database.playlistDao().updatePlaylist(
-                playlist.copy(
-                    channelCount = liveCount,
-                    vodCount = movieCount,
-                    seriesCount = seriesCount,
-                    lastSyncTimestamp = System.currentTimeMillis(),
-                    epgUrl = resolvedEpgUrl
-                )
+            // F-08: Targeted SQL stats update preserves concurrent user edits to playlist metadata
+            database.playlistDao().updatePlaylistSyncStats(
+                id = playlist.id,
+                channelCount = liveCount,
+                vodCount = movieCount,
+                seriesCount = seriesCount,
+                lastSyncTimestamp = System.currentTimeMillis(),
+                epgUrl = resolvedEpgUrl
             )
         }
+
+        // F-04: Release buffered entities immediately after transaction commit
+        parsedStreams.clear()
 
         M3uSyncResult(
             success = true,
@@ -231,13 +262,11 @@ class M3uSourceAdapter(
                 chunkSize = chunkSize
             ) { chunk ->
                 if (chunk.isNotEmpty()) {
-                    runBlocking {
-                        if (!clearedOldEpg) {
-                            epgDao.clearEpgForPlaylist(playlist.id)
-                            clearedOldEpg = true
-                        }
-                        epgDao.insertEpgPrograms(chunk)
+                    if (!clearedOldEpg) {
+                        epgDao.clearEpgForPlaylist(playlist.id)
+                        clearedOldEpg = true
                     }
+                    epgDao.insertEpgPrograms(chunk)
                 }
             }
         }
@@ -252,22 +281,12 @@ class M3uSourceAdapter(
         var resolvedUrl = stream.directStreamUrl.ifBlank { playlist.serverUrl }
 
         if (catchupStartEpoch != null && catchupDurationMin != null && stream.catchupSourceTemplate.isNotBlank()) {
-            val durationSec = catchupDurationMin.coerceAtLeast(1) * 60L
-            val endEpoch = catchupStartEpoch + durationSec
-            val expanded = stream.catchupSourceTemplate
-                .replace("\${start}", catchupStartEpoch.toString())
-                .replace("\${timestamp}", catchupStartEpoch.toString())
-                .replace("\${duration}", durationSec.toString())
-                .replace("\${end}", endEpoch.toString())
-
-            resolvedUrl = when {
-                expanded.contains("://") -> expanded
-                expanded.startsWith("?") -> {
-                    val separator = if ('?' in resolvedUrl) "&" else "?"
-                    resolvedUrl + separator + expanded.removePrefix("?")
-                }
-                else -> expanded
-            }
+            resolvedUrl = CatchupUrlResolver.resolve(
+                baseUrl = resolvedUrl,
+                catchupSourceTemplate = stream.catchupSourceTemplate,
+                catchupStartEpoch = catchupStartEpoch,
+                catchupDurationMin = catchupDurationMin
+            )
         }
 
         val mergedHeaders = LinkedHashMap(IptvSourcePolicy.parseHttpHeadersJson(stream.httpHeadersJson))
@@ -371,7 +390,7 @@ class M3uSourceAdapter(
 
     private fun probeM3uStream(rawStream: InputStream, normalizedEndpoint: String): SourceValidationResult {
         var sampleCount = 0
-        val summary = M3uStreamingParser.parse(LimitedProbeInputStream(rawStream, maxUrlLines = PROBE_ENTRY_LIMIT)) {
+        val summary = M3uStreamingParser.parse(LimitedProbeInputStream(rawStream, maxEntries = PROBE_ENTRY_LIMIT)) {
             sampleCount++
         }
         val valid = summary.header.isValidM3u && sampleCount > 0
@@ -400,17 +419,17 @@ class M3uSourceAdapter(
     }
 
     /**
-     * Bounds validation probing to the first [maxUrlLines] non-comment lines so huge remote/local
-     * M3U playlists validate in milliseconds without buffering or scanning the entire stream.
+     * Bounds validation probing to the first [maxEntries] `#EXTINF:` directives so leading blank
+     * or malformed lines never truncate the probe prematurely (F-18).
      */
     private class LimitedProbeInputStream(
         private val delegate: InputStream,
-        private val maxUrlLines: Int
+        private val maxEntries: Int
     ) : InputStream() {
-        private var urlLinesSeen = 0
+        private val prefixBuffer = ByteArray(8)
+        private var prefixLen = 0
+        private var extInfLinesSeen = 0
         private var atLineStart = true
-        private var currentLineIsComment = false
-        private var currentLineHasContent = false
         private var limitReached = false
 
         override fun read(): Int {
@@ -436,28 +455,46 @@ class M3uSourceAdapter(
 
         private fun trackByte(byteVal: Int) {
             if (byteVal == '\n'.code) {
-                if (currentLineHasContent && !currentLineIsComment) {
-                    urlLinesSeen++
-                    if (urlLinesSeen >= maxUrlLines) {
-                        limitReached = true
+                atLineStart = true
+                prefixLen = 0
+                return
+            }
+            if (byteVal == '\r'.code) return
+
+            if (atLineStart) {
+                if (prefixLen == 0 && (byteVal == ' '.code || byteVal == '\t'.code || byteVal == 0xEF || byteVal == 0xBB || byteVal == 0xBF)) {
+                    return
+                }
+                if (prefixLen < prefixBuffer.size) {
+                    prefixBuffer[prefixLen++] = byteVal.toByte()
+                    if (prefixLen == prefixBuffer.size) {
+                        atLineStart = false
+                        if (matchesExtInfPrefix(prefixBuffer)) {
+                            extInfLinesSeen++
+                            if (extInfLinesSeen > maxEntries) {
+                                limitReached = true
+                            }
+                        }
                     }
                 }
-                atLineStart = true
-                currentLineIsComment = false
-                currentLineHasContent = false
-            } else if (byteVal != '\r'.code) {
-                if (atLineStart && byteVal != ' '.code && byteVal != '\t'.code) {
-                    currentLineIsComment = (byteVal == '#'.code)
-                    atLineStart = false
-                    currentLineHasContent = true
-                } else if (!atLineStart) {
-                    currentLineHasContent = true
-                }
             }
+        }
+
+        private fun matchesExtInfPrefix(buf: ByteArray): Boolean {
+            val expected = EXTINF_PREFIX_UPPER
+            for (i in expected.indices) {
+                var ch = buf[i].toInt() and 0xFF
+                if (ch in 'a'.code..'z'.code) ch -= 32
+                if (ch != expected[i]) return false
+            }
+            return true
         }
     }
 
     companion object {
         private const val PROBE_ENTRY_LIMIT = 50
+        private val EXTINF_PREFIX_UPPER = intArrayOf(
+            '#'.code, 'E'.code, 'X'.code, 'T'.code, 'I'.code, 'N'.code, 'F'.code, ':'.code
+        )
     }
 }
