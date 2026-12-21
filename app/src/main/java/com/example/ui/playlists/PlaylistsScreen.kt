@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.TaskAlt
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.AlertDialog
@@ -97,6 +98,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.VodGroupingNormalizer
 import com.example.data.repository.IptvRepository
 import com.example.data.source.IptvCapabilities
+import com.example.data.source.IptvSourcePolicy
 import com.example.data.source.IptvSourceType
 import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvModalHost
@@ -133,6 +135,21 @@ internal fun formatSourceBadgeLabel(sourceType: String): String =
         IptvSourceType.M3U_LOCAL -> "LOCAL M3U"
         IptvSourceType.XTREAM -> "XTREAM"
     }
+
+internal fun formatSavedSourceBadgeLabel(playlist: PlaylistEntity): String {
+    return when {
+        IptvSourcePolicy.isM3uPlaylist(playlist) -> "Saved"
+        playlist.status.equals("Active", ignoreCase = true) -> "Ready"
+        else -> playlist.status.ifBlank { "Saved" }
+    }
+}
+
+internal fun formatValidationActionLabel(sourceType: IptvSourceType): String {
+    return when (sourceType) {
+        IptvSourceType.M3U_LOCAL -> "Validate File"
+        IptvSourceType.XTREAM, IptvSourceType.M3U_URL -> "Test Connection"
+    }
+}
 
 internal fun formatPlaylistCapabilitySummary(playlist: PlaylistEntity): String {
     val capabilities = IptvCapabilities.forPlaylist(playlist)
@@ -240,7 +257,7 @@ fun PlaylistsScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "Xtream Accounts",
+                    text = "IPTV Sources",
                     color = TextPrimary,
                     fontSize = 21.sp,
                     fontWeight = FontWeight.ExtraBold
@@ -264,7 +281,7 @@ fun PlaylistsScreen(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Manual Add Account", color = TextPrimary, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                    Text("Manual Add Source", color = TextPrimary, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
                 }
             } else {
                 Button(
@@ -278,7 +295,7 @@ fun PlaylistsScreen(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Add Account", fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text("Add Source", fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }
@@ -342,7 +359,7 @@ fun PlaylistsScreen(
 
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = "Add Account Easily via SetPlay Phone Sync (QR)",
+                            text = "Add Source Easily via SetPlay Phone Sync (QR)",
                             color = Color.White,
                             fontSize = 16.sp,
                             fontWeight = FontWeight.ExtraBold
@@ -521,13 +538,13 @@ fun PlaylistsScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Other Saved Accounts (${otherPlaylists.size})",
+                                text = "Other Saved Sources (${otherPlaylists.size})",
                                 color = TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Tap an account to switch active server",
+                                text = "Tap a source to switch active catalog",
                                 color = TextMuted,
                                 fontSize = 11.sp
                             )
@@ -900,7 +917,7 @@ fun ActiveAccountHeroDashboard(
                             Icon(Icons.Default.CheckCircle, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(12.dp))
                             Spacer(modifier = Modifier.width(4.dp))
                             Text(
-                                text = "ACTIVE ACCOUNT",
+                                text = "ACTIVE",
                                 color = NeonCyan,
                                 fontSize = 10.sp,
                                 fontWeight = FontWeight.ExtraBold
@@ -938,17 +955,19 @@ fun ActiveAccountHeroDashboard(
                     }
                 }
 
-                Surface(
-                    color = if (playlist.status.equals("Active", true)) CatchupGreen.copy(alpha = 0.18f) else LiveRed.copy(alpha = 0.18f),
-                    shape = RoundedCornerShape(6.dp)
-                ) {
-                    Text(
-                        text = playlist.status,
-                        color = if (playlist.status.equals("Active", true)) CatchupGreen else LiveRed,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                if (playlist.status.isNotBlank() && !playlist.status.equals("Active", ignoreCase = true)) {
+                    Surface(
+                        color = LiveRed.copy(alpha = 0.18f),
+                        shape = RoundedCornerShape(6.dp)
+                    ) {
+                        Text(
+                            text = playlist.status,
+                            color = LiveRed,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
+                    }
                 }
             }
 
@@ -1029,18 +1048,20 @@ fun ActiveAccountHeroDashboard(
 
             Spacer(modifier = Modifier.height(14.dp))
 
-            // Action Buttons: Sync Catalog, Test Server, Edit
+            // Action Buttons: Sync Catalog, Test, Edit, Delete
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Button(
                     onClick = onSync,
                     enabled = !isSyncing,
                     colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = Color.Black),
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                     modifier = Modifier
-                        .weight(1.3f)
+                        .weight(1.35f)
                         .testTag("sync_active_account")
                 ) {
                     Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -1048,37 +1069,54 @@ fun ActiveAccountHeroDashboard(
                     Text(
                         text = if (isSyncing) "Syncing…" else "Sync Catalog",
                         fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
                 OutlinedButton(
                     onClick = onTestServer,
                     shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                     modifier = Modifier
-                        .weight(1f)
+                        .weight(0.95f)
                         .testTag("test_active_server_btn")
                 ) {
                     Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(4.dp))
-                    Text("Test", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(
+                        text = "Test",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
 
                 OutlinedButton(
                     onClick = onEdit,
                     shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.testTag("edit_active_account_btn")
+                    contentPadding = PaddingValues(0.dp),
+                    modifier = Modifier
+                        .size(42.dp)
+                        .testTag("edit_active_account_btn")
                 ) {
-                    Icon(Icons.Default.Edit, contentDescription = "Edit Account", tint = TextSecondary, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Default.Edit, contentDescription = "Edit Source", tint = TextSecondary, modifier = Modifier.size(16.dp))
                 }
 
                 if (onDelete != null) {
                     OutlinedButton(
                         onClick = onDelete,
                         shape = RoundedCornerShape(10.dp),
-                        modifier = Modifier.testTag("delete_playlist_${playlist.id}")
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier
+                            .size(42.dp)
+                            .testTag("delete_playlist_${playlist.id}")
                     ) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete Account", tint = LiveRed, modifier = Modifier.size(16.dp))
+                        Icon(Icons.Default.Delete, contentDescription = "Delete Source", tint = LiveRed, modifier = Modifier.size(16.dp))
                     }
                 }
             }
@@ -1232,14 +1270,18 @@ fun SavedAccountCard(
                     )
                 }
 
+                val savedBadgeLabel = formatSavedSourceBadgeLabel(playlist)
+                val isErrorBadge = savedBadgeLabel.equals("Expired", ignoreCase = true) ||
+                    savedBadgeLabel.equals("Disabled", ignoreCase = true) ||
+                    savedBadgeLabel.equals("Error", ignoreCase = true)
                 Spacer(modifier = Modifier.width(6.dp))
                 Surface(
-                    color = if (playlist.status.equals("Active", true)) CatchupGreen.copy(alpha = 0.15f) else LiveRed.copy(alpha = 0.15f),
+                    color = if (isErrorBadge) LiveRed.copy(alpha = 0.15f) else Color.White.copy(alpha = 0.08f),
                     shape = RoundedCornerShape(4.dp)
                 ) {
                     Text(
-                        text = playlist.status,
-                        color = if (playlist.status.equals("Active", true)) CatchupGreen else LiveRed,
+                        text = savedBadgeLabel,
+                        color = if (isErrorBadge) LiveRed else TextSecondary,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1837,49 +1879,57 @@ private fun SourceFormatSelectorRow(
             )
         }
     }
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Surface(
+        color = CinemaDarkBackground.copy(alpha = 0.85f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+        modifier = Modifier.fillMaxWidth()
     ) {
-        formats.forEach { (type, label, tag) ->
-            val selected = selectedFormat == type
-            val tabShape = RoundedCornerShape(10.dp)
-            val baseModifier = Modifier
-                .weight(1f)
-                .heightIn(min = 48.dp)
-                .let { mod ->
-                    if (isTvEdition) {
-                        mod.tvFocusableAction(
-                            accentColor = NeonCyan,
-                            shape = tabShape,
-                            onClick = { onSelectFormat(type) }
-                        )
-                    } else {
-                        mod.clickable { onSelectFormat(type) }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(4.dp),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            formats.forEach { (type, label, tag) ->
+                val selected = selectedFormat == type
+                val tabShape = RoundedCornerShape(9.dp)
+                val baseModifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 42.dp)
+                    .let { mod ->
+                        if (isTvEdition) {
+                            mod.tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = tabShape,
+                                onClick = { onSelectFormat(type) }
+                            )
+                        } else {
+                            mod.clickable { onSelectFormat(type) }
+                        }
                     }
-                }
-                .testTag(tag)
-            Surface(
-                color = if (selected) NeonCyan.copy(alpha = 0.22f) else CinemaSurfaceElevated,
-                shape = tabShape,
-                border = BorderStroke(
-                    width = if (selected) 1.5.dp else 1.dp,
-                    color = if (selected) NeonCyan else Color.White.copy(alpha = 0.14f)
-                ),
-                modifier = baseModifier
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                    .testTag(tag)
+                Surface(
+                    color = if (selected) AmberGold.copy(alpha = 0.22f) else Color.Transparent,
+                    shape = tabShape,
+                    border = if (selected) BorderStroke(1.dp, AmberGold.copy(alpha = 0.78f)) else null,
+                    modifier = baseModifier
                 ) {
-                    Text(
-                        text = label,
-                        color = if (selected) NeonCyan else TextSecondary,
-                        fontSize = if (isTvEdition) 14.sp else 12.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 8.dp)
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (selected) AmberGold else TextSecondary,
+                            fontSize = if (isTvEdition) 13.sp else 11.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
             }
         }
@@ -2097,6 +2147,7 @@ private fun AccountFormDialog(
                                 onValueChange = { serverUrl = it },
                                 label = "M3U / M3U8 URL",
                                 placeholder = "https://example.com/playlist.m3u8",
+                                helperText = "Example: https://example.com/playlist.m3u8",
                                 required = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Uri,
@@ -2164,8 +2215,20 @@ private fun AccountFormDialog(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
                             modifier = Modifier.padding(horizontal = 16.dp)
                         ) {
-                            Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
-                            Text("Test Connection", color = NeonCyan, fontSize = TV_MIN_BODY_SP.sp, fontWeight = FontWeight.Bold)
+                            val validationIcon = if (selectedFormat == IptvSourceType.M3U_LOCAL) {
+                                Icons.Default.TaskAlt
+                            } else {
+                                Icons.Default.NetworkCheck
+                            }
+                            Icon(validationIcon, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(18.dp))
+                            Text(
+                                text = formatValidationActionLabel(selectedFormat),
+                                color = NeonCyan,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
                         }
                     }
 
@@ -2288,6 +2351,7 @@ private fun AccountFormDialog(
                                 onValueChange = { serverUrl = it },
                                 label = "M3U / M3U8 URL",
                                 placeholder = "https://example.com/playlist.m3u8",
+                                helperText = "Example: https://example.com/playlist.m3u8",
                                 required = true,
                                 keyboardOptions = KeyboardOptions(
                                     keyboardType = KeyboardType.Uri,
@@ -2407,9 +2471,21 @@ private fun AccountFormDialog(
                             .heightIn(min = 48.dp)
                             .testTag("dialog_test_connection_btn")
                     ) {
-                        Icon(Icons.Default.NetworkCheck, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
+                        val validationIcon = if (selectedFormat == IptvSourceType.M3U_LOCAL) {
+                            Icons.Default.TaskAlt
+                        } else {
+                            Icons.Default.NetworkCheck
+                        }
+                        Icon(validationIcon, contentDescription = null, tint = NeonCyan, modifier = Modifier.size(16.dp))
                         Spacer(modifier = Modifier.width(6.dp))
-                        Text("Test Connection", color = NeonCyan, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                        Text(
+                            text = formatValidationActionLabel(selectedFormat),
+                            color = NeonCyan,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false
+                        )
                     }
                 }
             },

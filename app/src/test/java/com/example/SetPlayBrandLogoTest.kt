@@ -149,12 +149,12 @@ class SetPlayBrandLogoTest {
         )
 
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=46 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=46")
+            "Expected SETPLAY_VERSION_CODE=47 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=47")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.19.1 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.1")
+            "Expected SETPLAY_VERSION_NAME=2.19.2 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.2")
         )
     }
 }

@@ -7,15 +7,21 @@ import com.example.data.model.CategoryEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.util.SecurityManager
+import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.security.MessageDigest
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONObject
 
 /**
  * Outcome of an M3U catalog ingestion run into Room v15.
@@ -27,6 +33,8 @@ data class M3uSyncResult(
     val seriesCount: Int = 0,
     val categoryCount: Int = 0,
     val detectedEpgUrl: String = "",
+    val detectedEpgUrls: List<String> = emptyList(),
+    val detectedRefreshHours: Int? = null,
     val abortedByDeletionGuard: Boolean = false,
     val errorMessage: String? = null
 )
@@ -34,8 +42,8 @@ data class M3uSyncResult(
 /**
  * Unified [IptvSourceAdapter] implementation for remote `M3U_URL` and local `M3U_LOCAL` playlists:
  * - Streaming validation probe (first 50 entries, HTML/HTTP error rejection)
- * - Atomic chunked Room v15 catalog sync with favorite/watch-position preservation & deletion guard
- * - Streaming plain/GZIP XMLTV EPG ingestion with lazy clear on first matched chunk
+ * - Flat-memory NDJSON disk-spooled Room v15 catalog sync with favorite/watch-position preservation & deletion guard
+ * - Streaming plain/GZIP XMLTV EPG ingestion with lazy clear / multi-feed append support
  * - Direct URL, per-stream HTTP header, playlist User-Agent fallback, and catchup template resolution
  */
 class M3uSourceAdapter(
@@ -82,7 +90,6 @@ class M3uSourceAdapter(
         }
 
         val categoriesByKey = LinkedHashMap<String, CategoryEntity>()
-        val parsedStreams = ArrayList<StreamEntity>(1024)
         val seenStreamKeys = HashSet<String>(1024)
         val seenUrls = HashSet<String>(1024)
         val baseSeedCounts = HashMap<String, Int>(256)
@@ -90,146 +97,230 @@ class M3uSourceAdapter(
         var liveCount = 0
         var movieCount = 0
         var seriesCount = 0
+        var totalAccepted = 0
 
-        val summary = try {
-            inputStreamProvider().use { inputStream ->
-                M3uStreamingParser.parse(inputStream) { entry ->
-                    // F-02: Single-pass adult-content filter before creating categories or streams
-                    if (SecurityManager.isAdultContent(entry.name, entry.groupTitle)) {
-                        return@parse
-                    }
+        val spoolFile = File.createTempFile("m3u_spool_", ".ndjson")
+        try {
+            val summary = try {
+                BufferedWriter(OutputStreamWriter(FileOutputStream(spoolFile), Charsets.UTF_8), 32 * 1024).use { writer ->
+                    inputStreamProvider().use { inputStream ->
+                        M3uStreamingParser.parse(inputStream) { entry ->
+                            // F-02: Single-pass adult-content filter before creating categories or streams
+                            if (SecurityManager.isAdultContent(entry.name, entry.groupTitle)) {
+                                return@parse
+                            }
 
-                    val classified = M3uContentClassifier.classify(entry)
+                            val classified = M3uContentClassifier.classify(entry)
 
-                    // F-13: Deduplicate exact same (streamType, streamUrl) while keeping distinct backup feeds
-                    val urlDedupKey = "${classified.streamType}:${entry.streamUrl}"
-                    if (!seenUrls.add(urlDedupKey)) {
-                        return@parse
-                    }
+                            // F-13: Deduplicate exact same (streamType, streamUrl) while keeping distinct backup feeds
+                            val urlDedupKey = "${classified.streamType}:${entry.streamUrl}"
+                            if (!seenUrls.add(urlDedupKey)) {
+                                return@parse
+                            }
 
-                    val categoryType = when (classified.streamType) {
-                        "movie" -> "MOVIE"
-                        "series" -> "SERIES"
-                        else -> "LIVE"
-                    }
-                    val categoryId = buildDeterministicCategoryId(categoryType, classified.cleanGroupName)
-                    val catKey = "$categoryType:$categoryId"
-                    if (catKey !in categoriesByKey) {
-                        categoriesByKey[catKey] = CategoryEntity(
-                            playlistId = playlist.id,
-                            categoryId = categoryId,
-                            categoryName = classified.cleanGroupName,
-                            type = categoryType
-                        )
-                    }
+                            val categoryType = when (classified.streamType) {
+                                "movie" -> "MOVIE"
+                                "series" -> "SERIES"
+                                else -> "LIVE"
+                            }
+                            val categoryId = buildDeterministicCategoryId(categoryType, classified.cleanGroupName)
+                            val catKey = "$categoryType:$categoryId"
+                            if (catKey !in categoriesByKey) {
+                                categoriesByKey[catKey] = CategoryEntity(
+                                    playlistId = playlist.id,
+                                    categoryId = categoryId,
+                                    categoryName = classified.cleanGroupName,
+                                    type = categoryType
+                                )
+                            }
 
-                    // F-13: Disambiguate backup feeds sharing the same name/group/tvgId with different URLs
-                    val occKey = "${classified.streamType}|${entry.tvgId.trim().lowercase(Locale.US)}|${entry.name.trim().lowercase(Locale.US)}|${classified.cleanGroupName.lowercase(Locale.US)}"
-                    val occ = baseSeedCounts[occKey] ?: 0
-                    baseSeedCounts[occKey] = occ + 1
-                    val streamId = M3uStreamingParser.stableStreamId(entry, occ)
-                    val dedupKey = "${classified.streamType}:$streamId"
-                    if (seenStreamKeys.add(dedupKey)) {
-                        val isFav = favoriteIdsByType[classified.streamType]?.contains(streamId) == true
-                        val savedPos = positionsByType[classified.streamType]?.get(streamId)
-                        val hasCatchup = entry.catchupSource.isNotBlank() || entry.catchupDays > 0
+                            // F-13: Disambiguate backup feeds sharing the same name/group/tvgId with different URLs
+                            val occKey = "${classified.streamType}|${entry.tvgId.trim().lowercase(Locale.US)}|${entry.name.trim().lowercase(Locale.US)}|${classified.cleanGroupName.lowercase(Locale.US)}"
+                            val occ = baseSeedCounts[occKey] ?: 0
+                            baseSeedCounts[occKey] = occ + 1
+                            val streamId = M3uStreamingParser.stableStreamId(entry, occ)
+                            val dedupKey = "${classified.streamType}:$streamId"
+                            if (seenStreamKeys.add(dedupKey)) {
+                                val isFav = favoriteIdsByType[classified.streamType]?.contains(streamId) == true
+                                val savedPos = positionsByType[classified.streamType]?.get(streamId)
+                                val hasCatchup = entry.catchupSource.isNotBlank() || entry.catchupDays > 0
 
-                        parsedStreams.add(
-                            StreamEntity(
-                                playlistId = playlist.id,
-                                streamId = streamId,
-                                categoryId = categoryId,
-                                name = entry.name,
-                                streamType = classified.streamType,
-                                streamIcon = entry.tvgLogo,
-                                epgChannelId = entry.tvgId,
-                                tvArchive = if (hasCatchup) 1 else 0,
-                                tvArchiveDuration = entry.catchupDays,
-                                containerExtension = classified.containerExtension,
-                                isFavorite = isFav,
-                                watchHistoryTimestamp = savedPos?.watchHistoryTimestamp ?: 0L,
-                                lastPositionMs = savedPos?.lastPositionMs ?: 0L,
-                                canonicalGroupKey = classified.seriesParentKey,
-                                directStreamUrl = entry.streamUrl,
-                                httpHeadersJson = IptvSourcePolicy.encodeHttpHeadersJson(entry.httpHeaders),
-                                seriesParentKey = classified.seriesParentKey,
-                                seasonNumber = classified.seasonNumber,
-                                episodeNumber = classified.episodeNumber,
-                                catchupSourceTemplate = entry.catchupSource
-                            )
-                        )
-                        when (classified.streamType) {
-                            "movie" -> movieCount++
-                            "series" -> seriesCount++
-                            else -> liveCount++
+                                val streamEntity = StreamEntity(
+                                    playlistId = playlist.id,
+                                    streamId = streamId,
+                                    categoryId = categoryId,
+                                    name = entry.name,
+                                    streamType = classified.streamType,
+                                    streamIcon = entry.tvgLogo,
+                                    epgChannelId = entry.tvgId,
+                                    tvArchive = if (hasCatchup) 1 else 0,
+                                    tvArchiveDuration = entry.catchupDays,
+                                    containerExtension = classified.containerExtension,
+                                    isFavorite = isFav,
+                                    watchHistoryTimestamp = savedPos?.watchHistoryTimestamp ?: 0L,
+                                    lastPositionMs = savedPos?.lastPositionMs ?: 0L,
+                                    canonicalGroupKey = classified.seriesParentKey,
+                                    directStreamUrl = entry.streamUrl,
+                                    httpHeadersJson = IptvSourcePolicy.encodeHttpHeadersJson(entry.httpHeaders),
+                                    seriesParentKey = classified.seriesParentKey,
+                                    seasonNumber = classified.seasonNumber,
+                                    episodeNumber = classified.episodeNumber,
+                                    catchupSourceTemplate = entry.catchupSource
+                                )
+                                writer.write(encodeSpoolLine(streamEntity))
+                                writer.newLine()
+                                totalAccepted++
+                                when (classified.streamType) {
+                                    "movie" -> movieCount++
+                                    "series" -> seriesCount++
+                                    else -> liveCount++
+                                }
+                            }
                         }
                     }
                 }
+            } catch (e: Throwable) {
+                return@withContext M3uSyncResult(
+                    success = false,
+                    abortedByDeletionGuard = true,
+                    errorMessage = e.message ?: "M3U_STREAM_READ_ERROR"
+                )
             }
-        } catch (e: Throwable) {
-            return@withContext M3uSyncResult(
-                success = false,
-                abortedByDeletionGuard = true,
-                errorMessage = e.message ?: "M3U_STREAM_READ_ERROR"
-            )
-        }
 
-        // Deletion Guard: never wipe existing catalog on HTML error page, invalid M3U, or empty feed
-        if (!summary.header.isValidM3u || parsedStreams.isEmpty()) {
-            return@withContext M3uSyncResult(
-                success = false,
-                detectedEpgUrl = summary.header.epgUrl,
-                abortedByDeletionGuard = true,
-                errorMessage = summary.header.rejectionReason ?: "EMPTY_PLAYLIST"
-            )
-        }
+            // Release parse-time dedup sets before Room transaction to keep peak heap minimal
+            seenStreamKeys.clear()
+            seenUrls.clear()
+            baseSeedCounts.clear()
 
-        // F-04: Adaptive batch size for low-RAM TV/mobile devices
-        val lowRamCap = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 250 else chunkSize
-        val safeChunk = minOf(chunkSize, lowRamCap).coerceAtLeast(1)
-        val categories = categoriesByKey.values.toList()
-        val resolvedEpgUrl = playlist.epgUrl.ifBlank { summary.header.epgUrl }
-
-        database.withTransaction {
-            val categoryDao = database.categoryDao()
-            val vodGroupDao = database.vodGroupDao()
-            categoryDao.clearCategoriesForPlaylist(playlist.id)
-            streamDao.clearStreamsForPlaylist(playlist.id)
-
-            // F-01: Clear stale VOD catalog groups, members, and collections for this playlist
-            vodGroupDao.deleteGroupsByType(playlist.id, "movie")
-            vodGroupDao.deleteGroupsByType(playlist.id, "series")
-            vodGroupDao.deleteGroupMembersByType(playlist.id, "movie")
-            vodGroupDao.deleteGroupMembersByType(playlist.id, "series")
-            vodGroupDao.deleteCollectionsForPlaylist(playlist.id)
-
-            for (batch in categories.chunked(safeChunk)) {
-                categoryDao.insertCategories(batch)
+            // Deletion Guard: never wipe existing catalog on HTML error page, invalid M3U, or empty feed
+            if (!summary.header.isValidM3u || totalAccepted == 0) {
+                return@withContext M3uSyncResult(
+                    success = false,
+                    detectedEpgUrl = summary.header.epgUrl,
+                    detectedEpgUrls = summary.header.epgUrls,
+                    detectedRefreshHours = summary.header.refreshHours,
+                    abortedByDeletionGuard = true,
+                    errorMessage = summary.header.rejectionReason ?: "EMPTY_PLAYLIST"
+                )
             }
-            for (batch in parsedStreams.chunked(safeChunk)) {
-                streamDao.insertStreamsBatch(batch)
+
+            // F-04: Adaptive batch size for low-RAM TV/mobile devices
+            val lowRamCap = if (Runtime.getRuntime().maxMemory() <= 256L * 1024L * 1024L) 250 else chunkSize
+            val safeChunk = minOf(chunkSize, lowRamCap).coerceAtLeast(1)
+            val categories = categoriesByKey.values.toList()
+            val resolvedEpgUrl = playlist.epgUrl.ifBlank { summary.header.epgUrl }
+            val resolvedRefreshHours = summary.header.refreshHours?.coerceIn(1, 168)
+                ?: playlist.autoRefreshHours.coerceAtLeast(1)
+
+            database.withTransaction {
+                val categoryDao = database.categoryDao()
+                val vodGroupDao = database.vodGroupDao()
+                categoryDao.clearCategoriesForPlaylist(playlist.id)
+                streamDao.clearStreamsForPlaylist(playlist.id)
+
+                // F-01: Clear stale VOD catalog groups, members, and collections for this playlist
+                vodGroupDao.deleteGroupsByType(playlist.id, "movie")
+                vodGroupDao.deleteGroupsByType(playlist.id, "series")
+                vodGroupDao.deleteGroupMembersByType(playlist.id, "movie")
+                vodGroupDao.deleteGroupMembersByType(playlist.id, "series")
+                vodGroupDao.deleteCollectionsForPlaylist(playlist.id)
+
+                for (batch in categories.chunked(safeChunk)) {
+                    categoryDao.insertCategories(batch)
+                }
+
+                // F-04: Stream spooled NDJSON records in bounded batches directly into Room
+                BufferedReader(InputStreamReader(FileInputStream(spoolFile), Charsets.UTF_8), 32 * 1024).use { reader ->
+                    val batch = ArrayList<StreamEntity>(safeChunk)
+                    while (true) {
+                        val line = reader.readLine() ?: break
+                        if (line.isBlank()) continue
+                        batch.add(decodeSpoolLine(line, playlist.id))
+                        if (batch.size >= safeChunk) {
+                            streamDao.insertStreamsBatch(batch)
+                            batch.clear()
+                        }
+                    }
+                    if (batch.isNotEmpty()) {
+                        streamDao.insertStreamsBatch(batch)
+                        batch.clear()
+                    }
+                }
+
+                // F-08 + F-17: Targeted SQL stats update preserves concurrent user edits & persists refreshHours
+                database.playlistDao().updatePlaylistSyncStats(
+                    id = playlist.id,
+                    channelCount = liveCount,
+                    vodCount = movieCount,
+                    seriesCount = seriesCount,
+                    lastSyncTimestamp = System.currentTimeMillis(),
+                    epgUrl = resolvedEpgUrl,
+                    autoRefreshHours = resolvedRefreshHours
+                )
             }
-            // F-08: Targeted SQL stats update preserves concurrent user edits to playlist metadata
-            database.playlistDao().updatePlaylistSyncStats(
-                id = playlist.id,
+
+            M3uSyncResult(
+                success = true,
                 channelCount = liveCount,
                 vodCount = movieCount,
                 seriesCount = seriesCount,
-                lastSyncTimestamp = System.currentTimeMillis(),
-                epgUrl = resolvedEpgUrl
+                categoryCount = categories.size,
+                detectedEpgUrl = summary.header.epgUrl,
+                detectedEpgUrls = summary.header.epgUrls,
+                detectedRefreshHours = summary.header.refreshHours
             )
+        } finally {
+            runCatching { spoolFile.delete() }
         }
+    }
 
-        // F-04: Release buffered entities immediately after transaction commit
-        parsedStreams.clear()
+    private fun encodeSpoolLine(stream: StreamEntity): String {
+        val obj = JSONObject()
+        obj.put("sid", stream.streamId)
+        obj.put("cid", stream.categoryId)
+        obj.put("n", stream.name)
+        obj.put("t", stream.streamType)
+        obj.put("ic", stream.streamIcon)
+        obj.put("epg", stream.epgChannelId)
+        obj.put("arc", stream.tvArchive)
+        obj.put("ad", stream.tvArchiveDuration)
+        obj.put("ext", stream.containerExtension)
+        obj.put("fav", stream.isFavorite)
+        obj.put("wh", stream.watchHistoryTimestamp)
+        obj.put("pos", stream.lastPositionMs)
+        obj.put("cgk", stream.canonicalGroupKey)
+        obj.put("url", stream.directStreamUrl)
+        obj.put("hdr", stream.httpHeadersJson)
+        obj.put("spk", stream.seriesParentKey)
+        obj.put("sn", stream.seasonNumber)
+        obj.put("en", stream.episodeNumber)
+        obj.put("cat", stream.catchupSourceTemplate)
+        return obj.toString()
+    }
 
-        M3uSyncResult(
-            success = true,
-            channelCount = liveCount,
-            vodCount = movieCount,
-            seriesCount = seriesCount,
-            categoryCount = categories.size,
-            detectedEpgUrl = summary.header.epgUrl
+    private fun decodeSpoolLine(line: String, playlistId: Long): StreamEntity {
+        val obj = JSONObject(line)
+        return StreamEntity(
+            playlistId = playlistId,
+            streamId = obj.getLong("sid"),
+            categoryId = obj.optString("cid", ""),
+            name = obj.optString("n", ""),
+            streamType = obj.optString("t", "live"),
+            streamIcon = obj.optString("ic", ""),
+            epgChannelId = obj.optString("epg", ""),
+            tvArchive = obj.optInt("arc", 0),
+            tvArchiveDuration = obj.optInt("ad", 0),
+            containerExtension = obj.optString("ext", "ts"),
+            isFavorite = obj.optBoolean("fav", false),
+            watchHistoryTimestamp = obj.optLong("wh", 0L),
+            lastPositionMs = obj.optLong("pos", 0L),
+            canonicalGroupKey = obj.optString("cgk", ""),
+            directStreamUrl = obj.optString("url", ""),
+            httpHeadersJson = obj.optString("hdr", ""),
+            seriesParentKey = obj.optString("spk", ""),
+            seasonNumber = obj.optInt("sn", 0),
+            episodeNumber = obj.optInt("en", 0),
+            catchupSourceTemplate = obj.optString("cat", "")
         )
     }
 
@@ -239,7 +330,8 @@ class M3uSourceAdapter(
         liveStreams: List<StreamEntity>,
         inputStreamProvider: () -> InputStream,
         nowEpochSec: Long = System.currentTimeMillis() / 1000L,
-        chunkSize: Int = 500
+        chunkSize: Int = 500,
+        clearExistingBeforeFirstMatch: Boolean = true
     ): XmltvParseResult = withContext(Dispatchers.IO) {
         if (liveStreams.isEmpty()) return@withContext XmltvParseResult(0, 0, 0)
 
@@ -251,7 +343,7 @@ class M3uSourceAdapter(
             )
         }
         val epgDao = database.epgDao()
-        var clearedOldEpg = false
+        var clearedOldEpg = !clearExistingBeforeFirstMatch
 
         inputStreamProvider().use { stream ->
             XmltvStreamingParser.parseAndBind(

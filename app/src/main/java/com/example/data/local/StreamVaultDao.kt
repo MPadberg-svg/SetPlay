@@ -65,7 +65,8 @@ interface PlaylistDao {
             vodCount = :vodCount,
             seriesCount = :seriesCount,
             lastSyncTimestamp = :lastSyncTimestamp,
-            epgUrl = :epgUrl
+            epgUrl = :epgUrl,
+            autoRefreshHours = :autoRefreshHours
         WHERE id = :id
     """)
     suspend fun updatePlaylistSyncStats(
@@ -74,7 +75,8 @@ interface PlaylistDao {
         vodCount: Int,
         seriesCount: Int,
         lastSyncTimestamp: Long,
-        epgUrl: String
+        epgUrl: String,
+        autoRefreshHours: Int
     )
 
     @Query("UPDATE playlists SET isActive = CASE WHEN id = :playlistId THEN 1 ELSE 0 END")

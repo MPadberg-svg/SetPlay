@@ -11,7 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * PH-14 Phase 3 (T-055) Shared Form/Search Components, Xtream Accounts, Parental Controls & Live TV Search Tests:
+ * PH-14 Phase 3 (T-055) Shared Form/Search Components, IPTV Sources, Parental Controls & Live TV Search Tests:
  * (a) `validateNewParentalPin` rejects empty, <4 digits, non-digits, and mismatched confirmPin,
  *     and accepts matching 4-digit PINs,
  * (b) `filterOtherSavedPlaylists` excludes the active playlist ID and returns empty when only 1 active playlist exists,

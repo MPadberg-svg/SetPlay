@@ -2651,12 +2651,31 @@ class IptvRepository(
                 )
 
                 val latestPlaylist = runCatching { playlistDao.getPlaylistById(playlist.id) }.getOrNull() ?: playlist
-                val resolvedEpgUrl = latestPlaylist.epgUrl.ifBlank { syncResult.detectedEpgUrl }
-                if (resolvedEpgUrl.isNotBlank()) {
+                val configuredEpg = latestPlaylist.epgUrl.trim()
+                val epgUrlList = LinkedHashSet<String>().apply {
+                    if (configuredEpg.isNotBlank() && !configuredEpg.equals(syncResult.detectedEpgUrl, ignoreCase = true)) {
+                        configuredEpg.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                    } else if (syncResult.detectedEpgUrls.isNotEmpty()) {
+                        syncResult.detectedEpgUrls.map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                    } else if (configuredEpg.isNotBlank()) {
+                        configuredEpg.split(',').map { it.trim() }.filter { it.isNotEmpty() }.forEach { add(it) }
+                    } else if (syncResult.detectedEpgUrl.isNotBlank()) {
+                        add(syncResult.detectedEpgUrl.trim())
+                    }
+                }.toList()
+
+                var clearedPriorEpg = false
+                epgUrlList.forEachIndexed { index, url ->
                     runCatching {
-                        syncXmltvEpgForPlaylist(latestPlaylist.copy(epgUrl = resolvedEpgUrl))
+                        val epgResult = syncXmltvEpgForPlaylist(
+                            playlist = latestPlaylist.copy(epgUrl = url),
+                            clearExistingBeforeFirstMatch = (index == 0 || !clearedPriorEpg)
+                        )
+                        if (epgResult.isSuccess && (epgResult.getOrNull() ?: 0) > 0) {
+                            clearedPriorEpg = true
+                        }
                     }.onFailure { err ->
-                        Log.w("IptvRepository", "Non-fatal XMLTV EPG sync failure: ${err.message}")
+                        Log.w("IptvRepository", "Non-fatal XMLTV EPG sync failure for $url: ${err.message}")
                     }
                 }
 
@@ -2679,7 +2698,10 @@ class IptvRepository(
             }
         }
 
-    suspend fun syncXmltvEpgForPlaylist(playlist: PlaylistEntity): Result<Int> =
+    suspend fun syncXmltvEpgForPlaylist(
+        playlist: PlaylistEntity,
+        clearExistingBeforeFirstMatch: Boolean = true
+    ): Result<Int> =
         withContext(Dispatchers.IO) {
             val epgUrl = playlist.epgUrl.trim()
             val db = database
@@ -2705,7 +2727,8 @@ class IptvRepository(
                         playlist = playlist,
                         database = db,
                         liveStreams = liveStreams,
-                        inputStreamProvider = { body.byteStream() }
+                        inputStreamProvider = { body.byteStream() },
+                        clearExistingBeforeFirstMatch = clearExistingBeforeFirstMatch
                     )
                     Result.success(parseResult.programsMatched)
                 }
