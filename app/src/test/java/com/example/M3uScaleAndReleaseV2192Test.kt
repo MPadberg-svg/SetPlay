@@ -5,6 +5,7 @@ import androidx.room.Room
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.StreamVaultDatabase
 import com.example.data.model.PlaylistEntity
+import com.example.data.source.IptvSourcePolicy
 import com.example.data.source.IptvSourceType
 import com.example.data.source.M3uSourceAdapter
 import java.io.ByteArrayInputStream
@@ -127,10 +128,10 @@ class M3uScaleAndReleaseV2192Test {
 
         val live = db.streamDao().getLiveStreamsOnce(id).single()
         assertTrue(live.isFavorite)
-        assertTrue(live.httpHeadersJson.contains("SpoolUA/1.0"))
-        val movieCat = db.categoryDao().getCategoriesOnce(id, "movie").single()
+        assertEquals("SpoolUA/1.0", IptvSourcePolicy.parseHttpHeadersJson(live.httpHeadersJson)["User-Agent"])
+        val movieCat = db.categoryDao().getCategoriesOnce(id, "MOVIE").single()
         assertEquals(1, db.streamDao().getStreamsByCategoryOnce(id, "movie", movieCat.categoryId).size)
-        val seriesCat = db.categoryDao().getCategoriesOnce(id, "series").single()
+        val seriesCat = db.categoryDao().getCategoriesOnce(id, "SERIES").single()
         assertEquals(1, db.streamDao().getStreamsByCategoryOnce(id, "series", seriesCat.categoryId).size)
 
         val afterSpools = tmpDir.listFiles { _, n -> n.startsWith("m3u_spool_") }?.map { it.name }?.toSet().orEmpty()
