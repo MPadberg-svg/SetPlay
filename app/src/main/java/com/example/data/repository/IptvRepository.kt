@@ -1951,20 +1951,38 @@ class IptvRepository(
         )
     }
 
-    suspend fun updatePlaybackPosition(streamId: Long, positionMs: Long) {
+    internal fun isPlaybackConsideredFinished(positionMs: Long, durationMs: Long): Boolean {
+        return durationMs >= 60_000L && positionMs >= (durationMs * 0.92).toLong()
+    }
+
+    suspend fun updatePlaybackPosition(
+        streamId: Long,
+        positionMs: Long,
+        durationMs: Long = 0L
+    ) {
         if (streamId <= 0L) return
         val clampedPos = positionMs.coerceAtLeast(0L)
+        val clampedDur = durationMs.coerceAtLeast(0L)
+        val stream = streamDao.getStreamByDbId(streamId)
+        val cleanType = stream?.streamType?.trim()?.lowercase(Locale.US).orEmpty()
+
+        if (stream != null && (cleanType == "movie" || cleanType == "series") &&
+            isPlaybackConsideredFinished(clampedPos, clampedDur)
+        ) {
+            removeFromContinueWatching(stream)
+            return
+        }
+
         val now = System.currentTimeMillis()
         streamDao.updatePlaybackPosition(streamId, clampedPos, now)
 
         val userStateDao = database?.titleUserStateDao() ?: return
-        val stream = streamDao.getStreamByDbId(streamId) ?: return
-        val cleanType = stream.streamType.trim().lowercase(Locale.US)
-        if (cleanType != "movie" && cleanType != "series") return
+        if (stream == null || (cleanType != "movie" && cleanType != "series")) return
 
         val titleKey = resolveCanonicalTitleKeyForStream(stream)
         if (titleKey.isBlank()) return
         val existing = userStateDao.getState(stream.playlistId, cleanType, titleKey, 0, 0)
+        val effectiveDuration = if (clampedDur > 0L) clampedDur else (existing?.durationMs ?: 0L)
         userStateDao.upsert(
             TitleUserStateEntity(
                 playlistId = stream.playlistId,
@@ -1974,12 +1992,40 @@ class IptvRepository(
                 episodeNumber = 0,
                 isFavorite = existing?.isFavorite ?: stream.isFavorite,
                 lastPositionMs = clampedPos,
-                durationMs = existing?.durationMs ?: 0L,
+                durationMs = effectiveDuration,
                 watchHistoryTimestamp = now,
                 lastPlayedStreamId = stream.streamId,
                 updatedAtMs = now
             )
         )
+    }
+
+    suspend fun removeFromContinueWatching(stream: StreamEntity) {
+        if (stream.id > 0L) {
+            streamDao.clearWatchHistoryForStream(stream.id)
+        }
+        val cleanType = stream.streamType.trim().lowercase(Locale.US)
+        if (stream.canonicalGroupKey.isNotBlank() && (cleanType == "movie" || cleanType == "series")) {
+            streamDao.clearWatchHistoryForCanonicalGroup(stream.playlistId, cleanType, stream.canonicalGroupKey)
+        }
+        if (cleanType == "movie" || cleanType == "series") {
+            val titleKey = resolveCanonicalTitleKeyForStream(stream)
+            if (titleKey.isNotBlank()) {
+                database?.titleUserStateDao()?.clearWatchProgress(stream.playlistId, cleanType, titleKey)
+            }
+        }
+    }
+
+    suspend fun removeFromRecentlyWatched(streamId: Long) {
+        if (streamId > 0L) {
+            streamDao.clearWatchHistoryForStream(streamId)
+        }
+    }
+
+    suspend fun clearRecentlyWatchedLive(playlistId: Long) {
+        if (playlistId > 0L) {
+            streamDao.clearLiveWatchHistoryForPlaylist(playlistId)
+        }
     }
 
     fun buildPlaybackProgressKey(playlistId: Long, streamId: Long, streamType: String): String {

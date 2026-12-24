@@ -395,16 +395,21 @@ private fun TvWidescreenMatchCenterStudioLayout(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                     }
-                                    val trailingTag = when (item.confidence) {
-                                        ChannelConfidence.USER_PLAYLIST -> "PLAYLIST"
-                                        ChannelConfidence.INFERRED -> "TYPICAL"
-                                        ChannelConfidence.CONFIRMED -> item.qualityBadge
+                                    val trailingTag = when {
+                                        item.isForeignBackup -> "BACKUP"
+                                        item.confidence == ChannelConfidence.USER_PLAYLIST -> "PLAYLIST"
+                                        item.confidence == ChannelConfidence.INFERRED -> "TYPICAL"
+                                        else -> item.qualityBadge
                                     }
                                     if (trailingTag.isNotBlank()) {
                                         Spacer(modifier = Modifier.width(6.dp))
                                         Text(
                                             text = trailingTag,
-                                            color = if (item.confidence == ChannelConfidence.INFERRED) KickoffMistSilver else KickoffFloodlightVolt,
+                                            color = if (item.isForeignBackup || item.confidence == ChannelConfidence.INFERRED) {
+                                                KickoffMistSilver
+                                            } else {
+                                                KickoffFloodlightVolt
+                                            },
                                             fontSize = 12.sp,
                                             fontWeight = FontWeight.ExtraBold
                                         )
@@ -1610,9 +1615,26 @@ private fun MatchSummaryTabContent(
             }
         }
 
-        // Clean Regional "WHERE TO WATCH" Card
+        // Clean Regional "WHERE TO WATCH" Card (with Confidence Separation & Non-Regional Backup Row)
         if (dossier.menaBroadcastGuide.isNotEmpty()) {
             item {
+                val regionalChannels = remember(dossier.menaBroadcastGuide) {
+                    dossier.menaBroadcastGuide.filter { !it.isForeignBackup }
+                }
+                val foreignBackupChannels = remember(dossier.menaBroadcastGuide) {
+                    dossier.menaBroadcastGuide.filter { it.isForeignBackup }
+                }
+                val allRegionalInferred = remember(regionalChannels) {
+                    regionalChannels.isNotEmpty() &&
+                        regionalChannels.all { it.confidence == ChannelConfidence.INFERRED }
+                }
+                val hasConfirmedRegional = remember(regionalChannels) {
+                    regionalChannels.any {
+                        it.confidence == ChannelConfidence.CONFIRMED ||
+                            it.confidence == ChannelConfidence.USER_PLAYLIST
+                    }
+                }
+
                 Card(
                     colors = CardDefaults.cardColors(containerColor = KickoffTurfSurface),
                     shape = RoundedCornerShape(14.dp),
@@ -1620,55 +1642,158 @@ private fun MatchSummaryTabContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text(
-                            text = "${dossier.countryZone.flagEmoji} WHERE TO WATCH • ${dossier.countryZone.countryName.uppercase()}",
-                            color = KickoffMistSilver,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.ExtraBold,
-                            letterSpacing = 0.5.sp
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(dossier.menaBroadcastGuide, key = { it.channelName }) { item ->
-                                val identity = resolveBroadcasterVisualIdentity(item.channelName)
-                                val cleanSuffix = formatCleanBroadcastChannelSuffix(
-                                    item.channelName,
-                                    identity.providerShortTag
+                        if (regionalChannels.isNotEmpty()) {
+                            Text(
+                                text = "${dossier.countryZone.flagEmoji} WHERE TO WATCH • ${dossier.countryZone.countryName.uppercase()}",
+                                color = KickoffMistSilver,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.5.sp
+                            )
+                            if (allRegionalInferred) {
+                                Text(
+                                    text = "Typical competition rights · broadcast not yet confirmed",
+                                    color = KickoffSlateMuted,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .padding(top = 2.dp)
+                                        .testTag("kickoff_unconfirmed_rights_note")
                                 )
-                                Surface(
-                                    color = identity.containerColor,
-                                    shape = RoundedCornerShape(9.dp),
-                                    border = BorderStroke(0.9.dp, identity.borderColor),
-                                    modifier = Modifier.tvFocusablePill(
-                                        accentColor = KickoffFloodlightVolt,
-                                        shape = RoundedCornerShape(9.dp),
-                                        onClick = { onWatchChannel(item.channelName) }
+                            } else if (hasConfirmedRegional) {
+                                Text(
+                                    text = "Confirmed regional & playlist channels",
+                                    color = KickoffPitchEmerald.copy(alpha = 0.85f),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                items(regionalChannels, key = { "regional_${it.channelName}" }) { item ->
+                                    val identity = resolveBroadcasterVisualIdentity(item.channelName)
+                                    val cleanSuffix = formatCleanBroadcastChannelSuffix(
+                                        item.channelName,
+                                        identity.providerShortTag
                                     )
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                    val isInferredMixed = hasConfirmedRegional &&
+                                        item.confidence == ChannelConfidence.INFERRED
+                                    Surface(
+                                        color = if (isInferredMixed) {
+                                            identity.containerColor.copy(alpha = 0.65f)
+                                        } else {
+                                            identity.containerColor
+                                        },
+                                        shape = RoundedCornerShape(9.dp),
+                                        border = BorderStroke(
+                                            0.9.dp,
+                                            if (isInferredMixed) KickoffEmeraldBorder else identity.borderColor
+                                        ),
+                                        modifier = Modifier.tvFocusablePill(
+                                            accentColor = KickoffFloodlightVolt,
+                                            shape = RoundedCornerShape(9.dp),
+                                            onClick = { onWatchChannel(item.channelName) }
+                                        )
                                     ) {
-                                        Surface(
-                                            color = KickoffPitchBlack.copy(alpha = 0.48f),
-                                            shape = RoundedCornerShape(5.dp),
-                                            border = BorderStroke(0.7.dp, identity.borderColor)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
                                         ) {
+                                            Surface(
+                                                color = KickoffPitchBlack.copy(alpha = 0.48f),
+                                                shape = RoundedCornerShape(5.dp),
+                                                border = BorderStroke(0.7.dp, identity.borderColor)
+                                            ) {
+                                                Text(
+                                                    text = identity.providerShortTag,
+                                                    color = identity.textColor,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.ExtraBold,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(6.dp))
                                             Text(
-                                                text = identity.providerShortTag,
+                                                text = cleanSuffix,
                                                 color = identity.textColor,
-                                                fontSize = 8.5.sp,
-                                                fontWeight = FontWeight.ExtraBold,
-                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.ExtraBold
+                                            )
+                                            if (isInferredMixed) {
+                                                Spacer(modifier = Modifier.width(5.dp))
+                                                Text(
+                                                    text = "TYPICAL",
+                                                    color = KickoffMistSilver.copy(alpha = 0.78f),
+                                                    fontSize = 8.sp,
+                                                    fontWeight = FontWeight.Bold
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (foreignBackupChannels.isNotEmpty()) {
+                            if (regionalChannels.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                HorizontalDivider(color = KickoffEmeraldBorder.copy(alpha = 0.55f))
+                                Spacer(modifier = Modifier.height(10.dp))
+                            }
+                            Text(
+                                text = "OTHER PLAYLIST FEEDS (NON-REGIONAL)",
+                                color = KickoffSlateMuted,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                letterSpacing = 0.5.sp
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            LazyRow(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.testTag("kickoff_foreign_playlist_row")
+                            ) {
+                                items(foreignBackupChannels, key = { "foreign_${it.channelName}" }) { item ->
+                                    val identity = resolveBroadcasterVisualIdentity(item.channelName)
+                                    val cleanSuffix = formatCleanBroadcastChannelSuffix(
+                                        item.channelName,
+                                        identity.providerShortTag
+                                    )
+                                    Surface(
+                                        color = KickoffPitchBlack.copy(alpha = 0.52f),
+                                        shape = RoundedCornerShape(9.dp),
+                                        border = BorderStroke(0.85.dp, KickoffEmeraldBorder),
+                                        modifier = Modifier.tvFocusablePill(
+                                            accentColor = KickoffFloodlightVolt,
+                                            shape = RoundedCornerShape(9.dp),
+                                            onClick = { onWatchChannel(item.channelName) }
+                                        )
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp)
+                                        ) {
+                                            Surface(
+                                                color = KickoffTurfSurface,
+                                                shape = RoundedCornerShape(5.dp),
+                                                border = BorderStroke(0.65.dp, KickoffSlateMuted.copy(alpha = 0.5f))
+                                            ) {
+                                                Text(
+                                                    text = identity.providerShortTag,
+                                                    color = KickoffMistSilver,
+                                                    fontSize = 8.5.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.5.dp)
+                                                )
+                                            }
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = cleanSuffix,
+                                                color = KickoffMistSilver,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
                                             )
                                         }
-                                        Spacer(modifier = Modifier.width(6.dp))
-                                        Text(
-                                            text = cleanSuffix,
-                                            color = identity.textColor,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.ExtraBold
-                                        )
                                     }
                                 }
                             }

@@ -2405,7 +2405,10 @@ class FootballRepository(
             for (stream in playlistLiveStreamsSnapshot) {
                 val streamName = stream.name
                 val hasKeyword = keywords.any { kw -> streamName.contains(kw, ignoreCase = true) }
-                if (hasKeyword && doesLiveStreamExplicitlyNameFixture(streamName, match.homeTeamName, match.awayTeamName)) {
+                if (hasKeyword &&
+                    isPlaylistStreamDateCompatibleWithMatch(streamName, match.kickoffEpochMs) &&
+                    doesLiveStreamExplicitlyNameFixture(streamName, match.homeTeamName, match.awayTeamName)
+                ) {
                     val extractedBroadcaster = extractBroadcasterChannelFromFixtureStream(streamName)
                     if (extractedBroadcaster.isNotBlank()) {
                         matchedChannels.add(extractedBroadcaster)
@@ -8053,6 +8056,48 @@ class FootballRepository(
                     zoneBroadcasterTokens = zoneBroadcasterTokens
                 )
             }
+        }
+
+        private val REGEX_STREAM_ISO_DATE = Regex("""\b(20\d{2})-(\d{2})-(\d{2})\b""")
+
+        /**
+         * Guards playlist-to-match linking against stale prior-week PPV channels whose titles
+         * include an explicit ISO date (e.g. `[Ipswich vs Brentford (2026-12-10 15:00:00)]`).
+         * Returns `true` when [matchKickoffEpochMs] <= 0, when no ISO date is present, or when
+         * the UTC calendar date is within ±2 days of [matchKickoffEpochMs].
+         */
+        internal fun isPlaylistStreamDateCompatibleWithMatch(
+            streamName: String,
+            matchKickoffEpochMs: Long
+        ): Boolean {
+            if (matchKickoffEpochMs <= 0L) return true
+            val matchResult = REGEX_STREAM_ISO_DATE.find(streamName) ?: return true
+            val year = matchResult.groupValues[1].toIntOrNull() ?: return true
+            val month = matchResult.groupValues[2].toIntOrNull() ?: return true
+            val day = matchResult.groupValues[3].toIntOrNull() ?: return true
+            if (month !in 1..12 || day !in 1..31) return true
+
+            val utc = TimeZone.getTimeZone("UTC")
+            val streamCal = Calendar.getInstance(utc).apply {
+                isLenient = false
+                set(Calendar.YEAR, year)
+                set(Calendar.MONTH, month - 1)
+                set(Calendar.DAY_OF_MONTH, day)
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            val streamDateEpochMs = runCatching { streamCal.timeInMillis }.getOrNull() ?: return true
+
+            val matchCal = Calendar.getInstance(utc).apply {
+                timeInMillis = matchKickoffEpochMs
+                set(Calendar.HOUR_OF_DAY, 0)
+                set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0)
+                set(Calendar.MILLISECOND, 0)
+            }
+            return kotlin.math.abs(streamDateEpochMs - matchCal.timeInMillis) <= 2L * 86_400_000L
         }
     }
 

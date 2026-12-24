@@ -23,7 +23,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -33,6 +36,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.remote.WyzieSubtitleOption
+import com.example.data.remote.WyzieSubtitleService
 import com.example.player.core.PlayerTrackManager
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.player.PlayerUiState
@@ -46,6 +50,9 @@ import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusablePill
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val TV_SUBTITLE_SCALE_STEP = 0.15f
 
 private data class TvQuickLanguageFilter(
     val code: String,
@@ -59,15 +66,44 @@ private val DEFAULT_TV_SUBTITLE_LANGUAGES = listOf(
     TvQuickLanguageFilter("es", "Spanish")
 )
 
+private fun formatTvOnlineSubtitleMeta(option: WyzieSubtitleOption): String? {
+    val parts = buildList {
+        if (option.season != null && option.episode != null) {
+            add(String.format(Locale.US, "S%02dE%02d", option.season, option.episode))
+        }
+        val provider = option.source.trim()
+        if (provider.isNotEmpty()) {
+            add(provider)
+        }
+        val release = option.mediaName.trim()
+        if (release.isNotEmpty()) {
+            add(release)
+        }
+        if (option.isHearingImpaired) {
+            add("SDH")
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+private fun stepTvSubtitleScale(current: Float, delta: Float): Float {
+    val stepped = ((current + delta) * 100f).roundToInt() / 100f
+    return stepped.coerceIn(
+        PlayerTrackManager.MIN_SUBTITLE_SCALE,
+        PlayerTrackManager.MAX_SUBTITLE_SCALE
+    )
+}
+
 /**
- * 10-foot Android TV Picker-First Subtitle Drawer rendered inside [TvRightSideDrawer] (PH-13 Phase 5 / T-052).
+ * 10-foot Android TV Picker-First Subtitle Drawer rendered inside [TvRightSideDrawer] (PH-13 / PH-36).
  * - Pure 10-foot D-pad drawer, ZERO raw L1 text input or IMDb ID box, ZERO country flag emojis.
  * - D-pad focusable rows with clear [AmberGold] focus border and `>=16.sp` text:
  *   1) "Off" focusable radio row
  *   2) "Embedded" section (when embedded tracks exist)
- *   3) "Online Subtitles" section (activeWyzieOption + up to 6 clean curated matches via [formatOnlineSubtitleLabel],
- *      text-only D-pad language filter chips, and a "Search online" focusable action pill)
- *   4) Inline D-pad Style & Sync rows (Size S/M/L, Sync -0.5s / Reset / +0.5s) when a subtitle is active.
+ *   3) "Online Subtitles" section (clean pre-filled title, D-pad Season/Episode steppers for series,
+ *      activeWyzieOption + up to 6 clean curated matches via [formatOnlineSubtitleLabel] with concise
+ *      secondary metadata, text-only D-pad language filter chips, and a "Search online" focusable action pill)
+ *   4) Inline D-pad Style & Sync rows (fine `- / % / +` size stepper `75%`–`175%`, Sync `-0.5s` / `Reset` / `+0.5s`) when a subtitle is active.
  */
 @Composable
 fun TvSubtitleDrawer(
@@ -81,8 +117,21 @@ fun TvSubtitleDrawer(
     onSearchOnline: () -> Unit,
     onAdjustSyncOffset: (Long) -> Unit,
     onResetSyncOffset: () -> Unit,
-    onSelectScaleFactor: (Float) -> Unit
+    onSelectScaleFactor: (Float) -> Unit,
+    onSearchCustom: ((String, Int?, Int?) -> Unit)? = null
 ) {
+    val isSeries = uiState.currentStream?.streamType.equals("series", ignoreCase = true)
+    val cleanTitle = remember(uiState.resolvedMediaQuery?.cleanTitle, uiState.currentStream?.name) {
+        uiState.resolvedMediaQuery?.cleanTitle?.takeIf { it.isNotBlank() }
+            ?: WyzieSubtitleService.extractMediaHints(uiState.currentStream?.name.orEmpty()).cleanTitle
+    }
+    var selectedSeason by remember(uiState.resolvedMediaQuery?.season, uiState.currentStream?.id) {
+        mutableStateOf((uiState.resolvedMediaQuery?.season ?: 1).coerceAtLeast(1))
+    }
+    var selectedEpisode by remember(uiState.resolvedMediaQuery?.episode, uiState.currentStream?.id) {
+        mutableStateOf((uiState.resolvedMediaQuery?.episode ?: 1).coerceAtLeast(1))
+    }
+
     val activeWyzie = uiState.activeWyzieOption
     val hasSelectedEmbedded = uiState.subtitleTracks.any { it.isSelected }
     val allSubtitlesOff = activeWyzie == null && !hasSelectedEmbedded
@@ -158,10 +207,18 @@ fun TvSubtitleDrawer(
         }
     }
 
+    val drawerSubtitle = remember(cleanTitle, isSeries, selectedSeason, selectedEpisode) {
+        if (isSeries) {
+            String.format(Locale.US, "%s · S%02dE%02d", cleanTitle, selectedSeason, selectedEpisode)
+        } else {
+            cleanTitle
+        }
+    }
+
     TvRightSideDrawer(
         visible = visible,
         title = "Subtitles",
-        subtitle = uiState.resolvedMediaQuery?.cleanTitle ?: uiState.currentStream?.name.orEmpty(),
+        subtitle = drawerSubtitle,
         onDismiss = onDismiss
     ) {
         // 1) "Off" focusable radio row
@@ -215,7 +272,17 @@ fun TvSubtitleDrawer(
                     .tvFocusablePill(
                         accentColor = AmberGold,
                         shape = RoundedCornerShape(10.dp),
-                        onClick = onSearchOnline
+                        onClick = {
+                            if (onSearchCustom != null) {
+                                onSearchCustom(
+                                    cleanTitle,
+                                    if (isSeries) selectedSeason else null,
+                                    if (isSeries) selectedEpisode else null
+                                )
+                            } else {
+                                onSearchOnline()
+                            }
+                        }
                     )
                     .testTag("tv_subtitle_search_online_pill")
             ) {
@@ -237,6 +304,70 @@ fun TvSubtitleDrawer(
                         fontWeight = FontWeight.SemiBold
                     )
                 }
+            }
+        }
+
+        // D-pad Season / Episode steppers for Series
+        if (isSeries) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_subtitle_season_stepper")
+            ) {
+                Text(
+                    text = "Season",
+                    color = Champagne.copy(alpha = 0.80f),
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TvSubtitleCompactActionPill(
+                    label = "−",
+                    selected = false,
+                    onClick = { selectedSeason = (selectedSeason - 1).coerceAtLeast(1) }
+                )
+                Text(
+                    text = "S%02d".format(Locale.US, selectedSeason),
+                    color = AmberGold,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                TvSubtitleCompactActionPill(
+                    label = "+",
+                    selected = false,
+                    onClick = { selectedSeason = (selectedSeason + 1).coerceAtMost(99) }
+                )
+            }
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_subtitle_episode_stepper")
+            ) {
+                Text(
+                    text = "Episode",
+                    color = Champagne.copy(alpha = 0.80f),
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                TvSubtitleCompactActionPill(
+                    label = "−",
+                    selected = false,
+                    onClick = { selectedEpisode = (selectedEpisode - 1).coerceAtLeast(1) }
+                )
+                Text(
+                    text = "E%02d".format(Locale.US, selectedEpisode),
+                    color = AmberGold,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                TvSubtitleCompactActionPill(
+                    label = "+",
+                    selected = false,
+                    onClick = { selectedEpisode = (selectedEpisode + 1).coerceAtMost(999) }
+                )
             }
         }
 
@@ -305,6 +436,7 @@ fun TvSubtitleDrawer(
                 )
                 TvSubtitleRadioRow(
                     label = cleanLabel,
+                    subtitle = formatTvOnlineSubtitleMeta(option),
                     selected = isSelected,
                     onClick = { onSelectWyzieOption(option) }
                 )
@@ -319,6 +451,8 @@ fun TvSubtitleDrawer(
 
         // 4) Inline D-pad Style & Sync rows when a subtitle is active
         if (hasActiveSubtitle) {
+            val scalePercent = (uiState.subtitleScaleFactor * 100f).roundToInt()
+            val isDefaultScale = abs(uiState.subtitleScaleFactor - PlayerTrackManager.DEFAULT_SUBTITLE_SCALE) < 0.02f
             HorizontalDivider(
                 color = Color.White.copy(alpha = 0.12f),
                 modifier = Modifier.padding(vertical = 4.dp)
@@ -333,14 +467,28 @@ fun TvSubtitleDrawer(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                listOf(0.85f to "S", 1.0f to "M", 1.2f to "L").forEach { (scale, label) ->
-                    val selected = abs(uiState.subtitleScaleFactor - scale) < 0.06f
-                    TvSubtitleCompactActionPill(
-                        label = label,
-                        selected = selected,
-                        onClick = { onSelectScaleFactor(scale) }
-                    )
-                }
+                TvSubtitleCompactActionPill(
+                    label = "−",
+                    selected = false,
+                    onClick = {
+                        onSelectScaleFactor(stepTvSubtitleScale(uiState.subtitleScaleFactor, -TV_SUBTITLE_SCALE_STEP))
+                    },
+                    modifier = Modifier.testTag("tv_subtitle_size_decrease")
+                )
+                TvSubtitleCompactActionPill(
+                    label = "$scalePercent%",
+                    selected = isDefaultScale,
+                    onClick = { onSelectScaleFactor(PlayerTrackManager.DEFAULT_SUBTITLE_SCALE) },
+                    modifier = Modifier.testTag("tv_subtitle_size_value")
+                )
+                TvSubtitleCompactActionPill(
+                    label = "+",
+                    selected = false,
+                    onClick = {
+                        onSelectScaleFactor(stepTvSubtitleScale(uiState.subtitleScaleFactor, TV_SUBTITLE_SCALE_STEP))
+                    },
+                    modifier = Modifier.testTag("tv_subtitle_size_increase")
+                )
             }
 
             Text(
@@ -378,7 +526,8 @@ private fun TvSubtitleRadioRow(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    subtitle: String? = null
 ) {
     Surface(
         color = if (selected) AmberGold.copy(alpha = 0.22f) else Color(0xFF101C2D),
@@ -408,15 +557,25 @@ private fun TvSubtitleRadioRow(
                 tint = if (selected) AmberGold else Color.White.copy(alpha = 0.60f),
                 modifier = Modifier.size(20.dp)
             )
-            Text(
-                text = label,
-                color = if (selected) AmberGold else Champagne,
-                fontSize = TV_MIN_BODY_SP.sp,
-                fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = label,
+                    color = if (selected) AmberGold else Champagne,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = if (selected) FontWeight.ExtraBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (!subtitle.isNullOrBlank()) {
+                    Text(
+                        text = subtitle,
+                        color = Color.White.copy(alpha = 0.65f),
+                        fontSize = 13.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
         }
     }
 }
@@ -425,7 +584,8 @@ private fun TvSubtitleRadioRow(
 private fun TvSubtitleCompactActionPill(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         color = if (selected) AmberGold.copy(alpha = 0.24f) else Color(0xFF132236),
@@ -434,7 +594,7 @@ private fun TvSubtitleCompactActionPill(
             width = if (selected) 1.5.dp else 1.dp,
             color = if (selected) AmberGold else Color.White.copy(alpha = 0.14f)
         ),
-        modifier = Modifier.tvFocusablePill(
+        modifier = modifier.tvFocusablePill(
             accentColor = AmberGold,
             shape = RoundedCornerShape(10.dp),
             onClick = onClick

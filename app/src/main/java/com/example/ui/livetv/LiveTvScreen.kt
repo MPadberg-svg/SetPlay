@@ -19,6 +19,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.focusGroup
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -629,7 +630,9 @@ fun LiveTvScreen(
                                 ) {
                                     RecentlyWatchedLiveStrip(
                                         channels = recentLiveChannels,
-                                        onChannelClick = onChannelClick
+                                        onChannelClick = onChannelClick,
+                                        onRemoveChannel = { viewModel.removeFromRecentlyWatched(it) },
+                                        onClearAll = { viewModel.clearRecentlyWatched() }
                                     )
                                 }
                             }
@@ -1490,52 +1493,115 @@ private fun LiveDirectorySectionLabel(
 @Composable
 private fun RecentlyWatchedLiveStrip(
     channels: List<StreamEntity>,
-    onChannelClick: (StreamEntity) -> Unit
+    onChannelClick: (StreamEntity) -> Unit,
+    onRemoveChannel: ((StreamEntity) -> Unit)? = null,
+    onClearAll: (() -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 4.dp)
     ) {
-        LiveDirectorySectionLabel(
-            title = "RECENTLY WATCHED",
-            icon = Icons.Default.History,
-            accentColor = TvCrimsonRose
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            LiveDirectorySectionLabel(
+                title = "RECENTLY WATCHED",
+                icon = Icons.Default.History,
+                accentColor = TvCrimsonRose
+            )
+            if (onClearAll != null && channels.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onClearAll() }
+                        .testTag("live_recent_clear_all")
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Clear",
+                        color = Champagne.copy(alpha = 0.82f),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
         Spacer(modifier = Modifier.height(6.dp))
         LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
             contentPadding = PaddingValues(horizontal = 2.dp)
         ) {
             items(channels, key = { "recent_live_${it.id}" }) { stream ->
                 val displayName = remember(stream.name) {
                     StreamMetadataParser.cleanDisplayTitle(stream.name)
                 }
-                Column(
+                Box(
                     modifier = Modifier
-                        .width(78.dp)
-                        .heightIn(min = 58.dp)
+                        .width(86.dp)
+                        .heightIn(min = 64.dp)
                         .clip(RoundedCornerShape(10.dp))
                         .clickable { onChannelClick(stream) }
-                        .padding(horizontal = 4.dp, vertical = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    FramelessChannelLogo(
-                        logoUrl = stream.streamIcon,
-                        channelName = stream.name,
-                        width = 56.dp,
-                        height = 32.dp
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = displayName,
-                        color = Color.White.copy(alpha = 0.88f),
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 4.dp, end = 4.dp, top = 8.dp, bottom = 4.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        FramelessChannelLogo(
+                            logoUrl = stream.streamIcon,
+                            channelName = stream.name,
+                            width = 56.dp,
+                            height = 32.dp
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = displayName,
+                            color = Color.White.copy(alpha = 0.88f),
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    if (onRemoveChannel != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .minimumInteractiveComponentSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { onRemoveChannel(stream) }
+                                )
+                                .testTag("live_recent_remove_${stream.streamId}")
+                                .padding(top = 2.dp, end = 2.dp),
+                            contentAlignment = Alignment.TopEnd
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(20.dp)
+                                    .clip(CircleShape)
+                                    .background(Color(0xCC0B111C))
+                                    .border(0.7.dp, Color.White.copy(alpha = 0.24f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove from Recently Watched",
+                                    tint = Color.White.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1585,8 +1651,9 @@ private fun BouquetClusterHeaderRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                val bouquetUnit = if (group.bouquets.size == 1) "bouquet" else "bouquets"
                 Text(
-                    text = "${group.bouquets.size} bouquets • %,d ch".format(group.totalChannelCount),
+                    text = "${group.bouquets.size} $bouquetUnit • %,d ch".format(group.totalChannelCount),
                     color = Champagne.copy(alpha = 0.72f),
                     fontSize = 10.5.sp,
                     maxLines = 1
@@ -2869,6 +2936,24 @@ fun TvLiveThreePaneLayout(
                     modifier = Modifier.testTag("tv_drawer_toggle_fav")
                 )
 
+                if (targetChannel.watchHistoryTimestamp > 0L) {
+                    TvDrawerActionRow(
+                        icon = Icons.Default.Close,
+                        label = "Remove from Recently Watched",
+                        accentColor = LiveRed,
+                        onClick = {
+                            viewModel.removeFromRecentlyWatched(targetChannel)
+                            val restoreId = contextDrawerChannelId
+                            contextDrawerChannelId = null
+                            contextDrawerFallbackChannel = null
+                            if (restoreId != null) {
+                                runCatching { channelRowFocusRequesters[restoreId]?.requestFocus() }
+                            }
+                        },
+                        modifier = Modifier.testTag("tv_drawer_remove_recent")
+                    )
+                }
+
                 TvDrawerActionRow(
                     icon = Icons.Default.Refresh,
                     label = "Refresh Live TV",
@@ -3590,8 +3675,9 @@ private fun TvBouquetOnlySearchModal(
                 }
             }
 
+            val matchingBouquetUnit = if (filteredBouquets.size == 1) "bouquet" else "bouquets"
             Text(
-                text = "%,d matching bouquets".format(filteredBouquets.size),
+                text = "%,d matching %s".format(filteredBouquets.size, matchingBouquetUnit),
                 color = Champagne.copy(alpha = 0.80f),
                 fontSize = TV_MIN_BADGE_SP.sp,
                 fontWeight = FontWeight.SemiBold

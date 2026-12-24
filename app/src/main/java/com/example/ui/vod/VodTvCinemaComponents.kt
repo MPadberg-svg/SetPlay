@@ -110,6 +110,7 @@ import com.example.ui.theme.SeriesForestSurface
 import com.example.ui.theme.SeriesPineBase
 import com.example.ui.theme.luxuryFocusableCard
 import com.example.ui.theme.tvFocusRegion
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
 import java.util.Locale
@@ -1298,8 +1299,11 @@ internal fun TvContinueWatchingShelfRow(
     sectionSurface: Color,
     sectionHighlight: Color,
     onItemFocused: (GroupedVodStream) -> Unit,
-    onItemClick: (StreamEntity) -> Unit
+    onItemClick: (StreamEntity) -> Unit,
+    onRemoveItem: ((StreamEntity) -> Unit)? = null
 ) {
+    var optionsTargetItem by remember { mutableStateOf<StreamEntity?>(null) }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1330,7 +1334,11 @@ internal fun TvContinueWatchingShelfRow(
                 )
             }
             Text(
-                text = "${items.size} in progress",
+                text = if (onRemoveItem != null) {
+                    "${items.size} in progress · Hold OK: Options"
+                } else {
+                    "${items.size} in progress"
+                },
                 color = sectionHighlight.copy(alpha = 0.80f),
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold
@@ -1349,6 +1357,7 @@ internal fun TvContinueWatchingShelfRow(
         ) {
             items(items, key = { "tv_cw_${it.id}_${it.streamId}" }) { item ->
                 val cleanTitle = remember(item.name) { VodGroupingNormalizer.extractCleanDisplayTitle(item.name) }
+                val versionBadge = remember(item.name) { extractContinueWatchingVersionBadge(item.name) }
                 val progressFraction = remember(item.lastPositionMs) {
                     if (item.lastPositionMs > 0L) {
                         val refDurationMs = if (isMovies) 105 * 60_000f else 45 * 60_000f
@@ -1365,11 +1374,16 @@ internal fun TvContinueWatchingShelfRow(
                     modifier = Modifier
                         .width(196.dp)
                         .onFocusChanged { if (it.isFocused) onItemFocused(GroupedVodStream(item, 1)) }
-                        .luxuryFocusableCard(
+                        .tvFocusableAction(
                             accentColor = sectionHighlight,
                             shape = RoundedCornerShape(14.dp),
                             focusedScale = 1.06f,
-                            onClick = { onItemClick(item) }
+                            onClick = { onItemClick(item) },
+                            onLongPress = if (onRemoveItem != null) {
+                                { optionsTargetItem = item }
+                            } else {
+                                null
+                            }
                         )
                         .clip(RoundedCornerShape(14.dp))
                         .background(sectionSurface.copy(alpha = 0.72f))
@@ -1409,6 +1423,27 @@ internal fun TvContinueWatchingShelfRow(
                                     )
                                 )
                         )
+
+                        if (versionBadge.isNotBlank()) {
+                            Surface(
+                                color = sectionBaseBg.copy(alpha = 0.84f),
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(0.75.dp, sectionHighlight.copy(alpha = 0.55f)),
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(6.dp)
+                                    .testTag("cw_version_badge_${item.streamId}")
+                            ) {
+                                Text(
+                                    text = versionBadge,
+                                    color = sectionHighlight,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.ExtraBold,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
 
                         Box(
                             modifier = Modifier
@@ -1462,6 +1497,109 @@ internal fun TvContinueWatchingShelfRow(
                         maxLines = 1,
                         modifier = Modifier.padding(horizontal = 8.dp)
                     )
+                }
+            }
+        }
+    }
+
+    val activeOptionsItem = optionsTargetItem
+    if (activeOptionsItem != null && onRemoveItem != null) {
+        val optionTitle = remember(activeOptionsItem.name) {
+            VodGroupingNormalizer.extractCleanDisplayTitle(activeOptionsItem.name)
+        }
+        val optionBadge = remember(activeOptionsItem.name) {
+            extractContinueWatchingVersionBadge(activeOptionsItem.name)
+        }
+        TvRightSideDrawer(
+            visible = true,
+            title = optionTitle,
+            subtitle = optionBadge.ifBlank { "Continue Watching Options" },
+            widthDp = 380.dp,
+            enableVerticalScroll = false,
+            onDismiss = { optionsTargetItem = null }
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("tv_cw_options_drawer"),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Surface(
+                    color = sectionSurface.copy(alpha = 0.85f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, sectionHighlight.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFocusableControl(
+                            accentColor = sectionHighlight,
+                            shape = RoundedCornerShape(14.dp),
+                            focusedScale = 1.03f,
+                            onClick = {
+                                optionsTargetItem = null
+                                onItemClick(activeOptionsItem)
+                            }
+                        )
+                        .testTag("tv_cw_option_resume")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Resume",
+                            tint = sectionHighlight,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Resume",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    color = LiveRed.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, LiveRed.copy(alpha = 0.55f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .tvFocusableControl(
+                            accentColor = LiveRed,
+                            shape = RoundedCornerShape(14.dp),
+                            focusedScale = 1.03f,
+                            onClick = {
+                                optionsTargetItem = null
+                                onRemoveItem(activeOptionsItem)
+                            }
+                        )
+                        .testTag("tv_cw_option_remove")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "Remove from Continue Watching",
+                            tint = LiveRed,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Remove from Continue Watching",
+                            color = Color.White,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
                 }
             }
         }

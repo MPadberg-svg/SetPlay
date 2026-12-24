@@ -77,6 +77,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -1153,6 +1154,7 @@ internal fun VodMobileDiscoveryHome(
     onWatchNow: (StreamEntity) -> Unit,
     onOpenDetails: (StreamEntity) -> Unit,
     onContinueWatchingClick: (StreamEntity) -> Unit,
+    onRemoveContinueWatching: ((StreamEntity) -> Unit)? = null,
     onBrowseAllGrid: () -> Unit,
     onSeeAllShelf: (VodShelfFilter) -> Unit = {},
     onLoadMoreShelf: (String) -> Unit = {},
@@ -1267,7 +1269,8 @@ internal fun VodMobileDiscoveryHome(
                     sectionBaseBg = sectionBaseBg,
                     sectionSurface = sectionSurface,
                     sectionHighlight = sectionHighlight,
-                    onItemClick = onContinueWatchingClick
+                    onItemClick = onContinueWatchingClick,
+                    onRemoveItem = onRemoveContinueWatching
                 )
             }
         }
@@ -1624,7 +1627,8 @@ private fun MobileContinueWatchingRail(
     sectionBaseBg: Color,
     sectionSurface: Color,
     sectionHighlight: Color,
-    onItemClick: (StreamEntity) -> Unit
+    onItemClick: (StreamEntity) -> Unit,
+    onRemoveItem: ((StreamEntity) -> Unit)? = null
 ) {
     Column(
         modifier = Modifier
@@ -1671,6 +1675,7 @@ private fun MobileContinueWatchingRail(
         ) {
             items(items, key = { "mobile_cw_${it.id}_${it.streamId}" }) { item ->
                 val cleanTitle = remember(item.name) { VodGroupingNormalizer.extractCleanDisplayTitle(item.name) }
+                val versionBadge = remember(item.name) { extractContinueWatchingVersionBadge(item.name) }
                 val progressFraction = remember(item.lastPositionMs, isMovies) {
                     if (item.lastPositionMs > 0L) {
                         val refDurationMs = if (isMovies) 105 * 60_000f else 45 * 60_000f
@@ -1687,7 +1692,7 @@ private fun MobileContinueWatchingRail(
                     )
                 }
 
-                Row(
+                Box(
                     modifier = Modifier
                         .width(248.dp)
                         .height(96.dp)
@@ -1697,104 +1702,163 @@ private fun MobileContinueWatchingRail(
                         .clickable { onItemClick(item) }
                         .testTag("continue_watching_card_${item.streamId}")
                 ) {
-                    // Left poster thumbnail (64dp x 96dp, exact 2:3 poster aspect ratio)
-                    Box(
-                        modifier = Modifier
-                            .width(64.dp)
-                            .fillMaxHeight()
-                            .background(sectionSurface)
-                    ) {
-                        if (item.streamIcon.isNotBlank()) {
-                            AsyncImage(
-                                model = item.streamIcon,
-                                contentDescription = cleanTitle,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
+                    Row(modifier = Modifier.fillMaxSize()) {
+                        // Left poster thumbnail (64dp x 96dp, exact 2:3 poster aspect ratio)
+                        Box(
+                            modifier = Modifier
+                                .width(64.dp)
+                                .fillMaxHeight()
+                                .background(sectionSurface)
+                        ) {
+                            if (item.streamIcon.isNotBlank()) {
+                                AsyncImage(
+                                    model = item.streamIcon,
+                                    contentDescription = cleanTitle,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            } else {
+                                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isMovies) Icons.Default.Movie else Icons.Default.VideoLibrary,
+                                        contentDescription = null,
+                                        tint = sectionHighlight,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                }
+                            }
+
+                            // Subtle bottom scrim for Play badge contrast
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(
+                                        Brush.verticalGradient(
+                                            listOf(Color.Transparent, sectionBaseBg.copy(alpha = 0.52f))
+                                        )
+                                    )
                             )
-                        } else {
-                            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.Center)
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(sectionBaseBg.copy(alpha = 0.80f))
+                                    .border(0.9.dp, sectionHighlight.copy(alpha = 0.85f), CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
                                 Icon(
-                                    imageVector = if (isMovies) Icons.Default.Movie else Icons.Default.VideoLibrary,
-                                    contentDescription = null,
+                                    imageVector = Icons.Default.PlayArrow,
+                                    contentDescription = "Resume",
                                     tint = sectionHighlight,
-                                    modifier = Modifier.size(24.dp)
+                                    modifier = Modifier.size(16.dp)
                                 )
                             }
                         }
 
-                        // Subtle bottom scrim for Play badge contrast
-                        Box(
+                        // Right info column: title + version badge / meta + rounded progress track
+                        Column(
                             modifier = Modifier
-                                .fillMaxSize()
-                                .background(
-                                    Brush.verticalGradient(
-                                        listOf(Color.Transparent, sectionBaseBg.copy(alpha = 0.52f))
-                                    )
-                                )
-                        )
-
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(sectionBaseBg.copy(alpha = 0.80f))
-                                .border(0.9.dp, sectionHighlight.copy(alpha = 0.85f), CircleShape),
-                            contentAlignment = Alignment.Center
+                                .weight(1f)
+                                .fillMaxHeight()
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(
-                                imageVector = Icons.Default.PlayArrow,
-                                contentDescription = "Resume",
-                                tint = sectionHighlight,
-                                modifier = Modifier.size(16.dp)
+                            Text(
+                                text = cleanTitle,
+                                color = Color.White,
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2,
+                                lineHeight = 16.sp,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(end = if (onRemoveItem != null) 22.dp else 0.dp)
                             )
+
+                            Column(modifier = Modifier.fillMaxWidth()) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    if (versionBadge.isNotBlank()) {
+                                        Surface(
+                                            color = sectionBaseBg.copy(alpha = 0.72f),
+                                            shape = RoundedCornerShape(4.dp),
+                                            border = BorderStroke(0.6.dp, sectionHighlight.copy(alpha = 0.45f)),
+                                            modifier = Modifier.testTag("cw_version_badge_${item.streamId}")
+                                        ) {
+                                            Text(
+                                                text = versionBadge,
+                                                color = sectionHighlight,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                    Text(
+                                        text = metaLabel,
+                                        color = sectionHighlight.copy(alpha = 0.88f),
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(4.dp)
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.White.copy(alpha = 0.14f))
+                                        .testTag("continue_watching_progress_${item.streamId}")
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth(progressFraction)
+                                            .fillMaxHeight()
+                                            .clip(RoundedCornerShape(50))
+                                            .background(
+                                                Brush.horizontalGradient(listOf(sectionHighlight, AmberGold))
+                                            )
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    // Right info column: title + episode/remaining meta + rounded progress track
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = cleanTitle,
-                            color = Color.White,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                            maxLines = 2,
-                            lineHeight = 16.sp,
-                            overflow = TextOverflow.Ellipsis
-                        )
-
-                        Column(modifier = Modifier.fillMaxWidth()) {
-                            Text(
-                                text = metaLabel,
-                                color = sectionHighlight.copy(alpha = 0.88f),
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
+                    if (onRemoveItem != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .minimumInteractiveComponentSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = { onRemoveItem(item) }
+                                )
+                                .testTag("cw_remove_${item.streamId}")
+                                .padding(top = 6.dp, end = 6.dp),
+                            contentAlignment = Alignment.TopEnd
+                        ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(4.dp)
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color.White.copy(alpha = 0.14f))
-                                    .testTag("continue_watching_progress_${item.streamId}")
+                                    .size(24.dp)
+                                    .clip(CircleShape)
+                                    .background(sectionBaseBg.copy(alpha = 0.78f))
+                                    .border(0.75.dp, Color.White.copy(alpha = 0.22f), CircleShape),
+                                contentAlignment = Alignment.Center
                             ) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth(progressFraction)
-                                        .fillMaxHeight()
-                                        .clip(RoundedCornerShape(50))
-                                        .background(
-                                            Brush.horizontalGradient(listOf(sectionHighlight, AmberGold))
-                                        )
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove from Continue Watching",
+                                    tint = Color.White.copy(alpha = 0.90f),
+                                    modifier = Modifier.size(13.dp)
                                 )
                             }
                         }

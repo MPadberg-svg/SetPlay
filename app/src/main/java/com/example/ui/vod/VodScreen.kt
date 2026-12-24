@@ -131,6 +131,65 @@ import com.example.util.StreamMetadataParser
 import java.util.Locale
 import kotlinx.coroutines.delay
 
+private val CW_TRAILING_YEAR_KEY_REGEX = Regex("""(?:[\s_\-|]+|\()\s*(19\d{2}|20[0-3]\d)\)?$""")
+private val CW_NON_ALNUM_KEY_REGEX = Regex("""[^a-z0-9]+""")
+private val CW_LEADING_LANG_PREFIX_REGEX = Regex(
+    """^\s*(?:[\[\(]\s*(AR-SUB|SUB-AR|VOSTFR|MULTI|LATINO|DUB|ES|IT|EN|FR|TR|DE|PT|AR)\s*[\]\)]|(AR-SUB|SUB-AR|VOSTFR|MULTI|LATINO|DUB|ES|IT|EN|FR|TR|DE|PT|AR)\s*(?:\||:|(?:\s*-\s+)))""",
+    RegexOption.IGNORE_CASE
+)
+private val CW_EXPLICIT_LANG_TOKEN_REGEX = Regex(
+    """\b(AR-SUB|SUB-AR|VOSTFR|MULTI|LATINO|DUB)\b""",
+    RegexOption.IGNORE_CASE
+)
+private val CW_BRACKETED_LANG_TOKEN_REGEX = Regex(
+    """(?:\[|\(|\|\s*)(ES|IT|EN|FR|TR|DE|PT|AR)(?:\]|\)|\s*\|)""",
+    RegexOption.IGNORE_CASE
+)
+private val CW_QUALITY_TOKEN_REGEX = Regex(
+    """\b(4K|UHD|1080P|FHD|720P)\b""",
+    RegexOption.IGNORE_CASE
+)
+
+private fun normalizeContinueWatchingKey(item: StreamEntity): String {
+    val rawSource = item.canonicalGroupKey.takeIf { it.isNotBlank() }
+        ?: StreamMetadataParser.cleanDisplayTitle(item.name)
+    val normalized = rawSource
+        .trim()
+        .lowercase(Locale.ROOT)
+        .replace(CW_TRAILING_YEAR_KEY_REGEX, "")
+        .replace(CW_NON_ALNUM_KEY_REGEX, " ")
+        .trim()
+    return normalized.ifBlank { "id_${item.id}" }
+}
+
+/**
+ * Extracts a compact version/language/quality badge (e.g. "ES · 4K", "IT", "VOSTFR · 1080p")
+ * from an IPTV raw stream title so multi-version Continue Watching cards remain distinguishable.
+ * Returns empty string when no recognized tag exists.
+ */
+fun extractContinueWatchingVersionBadge(rawName: String): String {
+    val trimmed = rawName.trim()
+    if (trimmed.isEmpty()) return ""
+
+    val leadingMatch = CW_LEADING_LANG_PREFIX_REGEX.find(trimmed)
+    val langTag = (
+        leadingMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+            ?: leadingMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+            ?: CW_EXPLICIT_LANG_TOKEN_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+            ?: CW_BRACKETED_LANG_TOKEN_REGEX.find(trimmed)?.groupValues?.getOrNull(1)
+        )?.uppercase(Locale.ROOT)
+
+    val qualityTag = CW_QUALITY_TOKEN_REGEX.find(trimmed)?.groupValues?.getOrNull(1)?.let { token ->
+        when (token.uppercase(Locale.ROOT)) {
+            "1080P" -> "1080p"
+            "720P" -> "720p"
+            else -> token.uppercase(Locale.ROOT)
+        }
+    }
+
+    return listOfNotNull(langTag, qualityTag).joinToString(" · ")
+}
+
 /**
  * Deduplicates Continue Watching items across multi-version language/quality rows of the same
  * series or movie, preserving the most recently watched entry per canonical group or cleaned title.
@@ -147,14 +206,7 @@ fun deduplicateContinueWatching(
         .filter { it.streamType.equals(targetStreamType, ignoreCase = true) }
         .sortedByDescending { it.watchHistoryTimestamp }
     for (item in sorted) {
-        val dedupeKey = if (item.canonicalGroupKey.isNotBlank()) {
-            item.canonicalGroupKey.trim().lowercase(Locale.ROOT)
-        } else {
-            StreamMetadataParser.cleanDisplayTitle(item.name)
-                .trim()
-                .lowercase(Locale.ROOT)
-                .ifBlank { "id_${item.id}" }
-        }
+        val dedupeKey = normalizeContinueWatchingKey(item)
         if (seenKeys.add(dedupeKey)) {
             result.add(item)
             if (result.size >= maxItems) break
@@ -775,6 +827,9 @@ fun VodScreen(
                                     viewModel.openSeriesDetails(item, activePlaylist)
                                 }
                             },
+                            onRemoveContinueWatching = { item ->
+                                viewModel.removeFromContinueWatching(item)
+                            },
                             onBrowseAllGrid = { forceGridMode = true },
                             onSeeAllShelf = { filter -> viewModel.openShelfSeeAll(sectionTab, filter) },
                             onLoadMoreShelf = { shelfId -> viewModel.loadMoreForShelf(shelfId) },
@@ -915,6 +970,9 @@ fun VodScreen(
                     },
                     onToggleFavorite = { stream ->
                         viewModel.toggleFavorite(stream.id, stream.isFavorite)
+                    },
+                    onRemoveContinueWatching = { stream ->
+                        viewModel.removeFromContinueWatching(stream)
                     }
                 )
             }
@@ -974,6 +1032,7 @@ internal fun TvVodCinemaScreen(
     onOpenDetails: (StreamEntity) -> Unit,
     onPlayImmediately: (StreamEntity) -> Unit,
     onToggleFavorite: (StreamEntity) -> Unit,
+    onRemoveContinueWatching: ((StreamEntity) -> Unit)? = null,
     isCatalogUpdating: Boolean = false
 ) {
     var showTvCategoriesDialog by remember(isMovies) { mutableStateOf(false) }
@@ -1290,7 +1349,8 @@ internal fun TvVodCinemaScreen(
                             sectionSurface = sectionSurface,
                             sectionHighlight = sectionHighlight,
                             onItemFocused = { focusedTvItem = it },
-                            onItemClick = onPlayImmediately
+                            onItemClick = onPlayImmediately,
+                            onRemoveItem = onRemoveContinueWatching
                         )
                     }
                 }

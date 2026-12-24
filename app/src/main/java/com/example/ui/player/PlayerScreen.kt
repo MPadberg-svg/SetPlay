@@ -460,6 +460,9 @@ fun PlayerScreen(
                         AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
                         AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                     }
+                    subtitleView?.setFractionalTextSize(
+                        androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
+                    )
                 }
             },
             update = { playerView ->
@@ -470,6 +473,9 @@ fun PlayerScreen(
                     AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
                     AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 }
+                playerView.subtitleView?.setFractionalTextSize(
+                    androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
+                )
             },
             onRelease = { playerView ->
                 playerView.player = null
@@ -645,11 +651,22 @@ fun PlayerScreen(
             label = "subtitle_bottom_pad"
         )
         if (!uiState.isLive && !uiState.currentSubtitleText.isNullOrBlank()) {
+            val isLandscapeSidePanelOpen = effectiveActivePanel != PhonePanel.NONE && isLandscapeViewport
+            val subtitleEndPad = if (isLandscapeSidePanelOpen) {
+                ((screenWidth / densityValue.coerceAtLeast(1f)) * 0.42f).dp.coerceIn(280.dp, 380.dp)
+            } else {
+                36.dp
+            }
+            val effectiveSubtitleBottomPad = if (isLandscapeSidePanelOpen) {
+                maxOf(subtitleBottomPad, 24.dp)
+            } else {
+                subtitleBottomPad
+            }
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(start = 36.dp, end = 36.dp, bottom = subtitleBottomPad)
+                    .padding(start = 24.dp, end = subtitleEndPad, bottom = effectiveSubtitleBottomPad)
                     .testTag("player_active_subtitle_overlay")
             ) {
                 Surface(
@@ -659,8 +676,8 @@ fun PlayerScreen(
                     Text(
                         text = uiState.currentSubtitleText!!,
                         color = Color.White,
-                        fontSize = (17f * uiState.subtitleScaleFactor).sp,
-                        lineHeight = (23f * uiState.subtitleScaleFactor).sp,
+                        fontSize = (19f * uiState.subtitleScaleFactor).sp,
+                        lineHeight = (25f * uiState.subtitleScaleFactor).sp,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
                         style = TextStyle(

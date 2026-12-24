@@ -55,6 +55,13 @@ data class SubtitleCue(
     val text: String
 )
 
+data class ExtractedMediaHints(
+    val cleanTitle: String,
+    val year: Int?,
+    val detectedLanguageTag: String?,
+    val releaseTokens: Set<String>
+)
+
 data class ResolvedMediaQuery(
     val cleanTitle: String,
     val year: Int? = null,
@@ -62,7 +69,8 @@ data class ResolvedMediaQuery(
     val tmdbId: String? = null,
     val isSeries: Boolean = false,
     val season: Int? = null,
-    val episode: Int? = null
+    val episode: Int? = null,
+    val releaseHints: Set<String> = emptySet()
 )
 
 data class WyzieSearchResponse(
@@ -142,22 +150,6 @@ class WyzieSubtitleService(
                             wyzieErr = res.second
                         }
                     }
-                    if (wyzieFound.isEmpty() && resolved.isSeries && seasonParam != null) {
-                        for (mediaId in candidateIds) {
-                            val fallbackRes = queryWyzieEndpoints(
-                                mediaId = mediaId,
-                                apiKey = apiKey,
-                                season = null,
-                                episode = null,
-                                fallbackTitle = resolved.cleanTitle
-                            )
-                            if (fallbackRes.first.isNotEmpty()) {
-                                wyzieFound = fallbackRes.first
-                                wyzieErr = null
-                                break
-                            }
-                        }
-                    }
                     wyzieFound to wyzieErr
                 }
             }
@@ -195,7 +187,11 @@ class WyzieSubtitleService(
         val grouped = mergeAndRankSubtitleOptions(
             wyzieOptions = wyziePair.first,
             subdlOptions = subdlOptions,
-            openSubsOptions = openSubsOptions
+            openSubsOptions = openSubsOptions,
+            targetSeason = seasonParam,
+            targetEpisode = episodeParam,
+            targetTitle = resolved.cleanTitle,
+            releaseHints = resolved.releaseHints
         )
         val totalCount = grouped.sumOf { it.options.size }
 
@@ -850,12 +846,20 @@ class WyzieSubtitleService(
     internal fun mergeAndRankSubtitleOptions(
         wyzieOptions: List<WyzieSubtitleOption>,
         subdlOptions: List<WyzieSubtitleOption>,
-        openSubsOptions: List<WyzieSubtitleOption>
+        openSubsOptions: List<WyzieSubtitleOption>,
+        targetSeason: Int? = null,
+        targetEpisode: Int? = null,
+        targetTitle: String = "",
+        releaseHints: Set<String> = emptySet()
     ): List<WyzieLanguageGroup> {
         val seenUrls = HashSet<String>()
         val combined = mutableListOf<WyzieSubtitleOption>()
 
         for (opt in (wyzieOptions + subdlOptions + openSubsOptions)) {
+            val seasonMismatch = targetSeason != null && opt.season != null && opt.season != targetSeason
+            val episodeMismatch = targetEpisode != null && opt.episode != null && opt.episode != targetEpisode
+            if (seasonMismatch || episodeMismatch) continue
+
             val normUrl = opt.url.trim()
             if (normUrl.isNotEmpty() && seenUrls.add(normUrl)) {
                 val normalizedBadge = when {
@@ -867,7 +871,13 @@ class WyzieSubtitleService(
             }
         }
 
-        return groupSubtitlesByLanguage(combined)
+        return groupSubtitlesByLanguage(
+            options = combined,
+            targetSeason = targetSeason,
+            targetEpisode = targetEpisode,
+            targetTitle = targetTitle,
+            releaseHints = releaseHints
+        )
     }
 
     private fun providerPriorityRank(source: String): Int {
@@ -879,17 +889,84 @@ class WyzieSubtitleService(
         }
     }
 
-    private fun groupSubtitlesByLanguage(options: List<WyzieSubtitleOption>): List<WyzieLanguageGroup> {
+    private fun scoreSubtitleCandidate(
+        option: WyzieSubtitleOption,
+        targetSeason: Int?,
+        targetEpisode: Int?,
+        targetTitleTokens: Set<String>,
+        normalizedReleaseHints: Set<String>
+    ): Int {
+        var score = 0
+
+        // 1. Exact season/episode match (+40)
+        if (targetSeason != null && targetEpisode != null) {
+            val exactMetadataMatch = option.season == targetSeason && option.episode == targetEpisode
+            val parsedFromName = if (option.season == null && option.episode == null) {
+                EPISODE_MARKER_REGEX.find(option.mediaName)?.let { m ->
+                    val s = m.groupValues[1].toIntOrNull() ?: m.groupValues[3].toIntOrNull()
+                    val e = m.groupValues[2].toIntOrNull() ?: m.groupValues[4].toIntOrNull()
+                    s == targetSeason && e == targetEpisode
+                } == true
+            } else {
+                false
+            }
+            if (exactMetadataMatch || parsedFromName) {
+                score += 40
+            }
+        }
+
+        // 2. Release token overlap (+10 per token, max +20)
+        if (normalizedReleaseHints.isNotEmpty() && option.mediaName.isNotBlank()) {
+            val candidateTokens = extractReleaseTokens(option.mediaName)
+            val overlapCount = candidateTokens.count { it in normalizedReleaseHints }
+            score += (overlapCount * 10).coerceAtMost(20)
+        }
+
+        // 3. Normalized title token overlap (+0..15)
+        if (targetTitleTokens.isNotEmpty() && option.mediaName.isNotBlank()) {
+            val candidateWords = tokenizeTitleWords(option.mediaName)
+            if (candidateWords.isNotEmpty()) {
+                val matchedWords = targetTitleTokens.count { it in candidateWords }
+                val ratio = matchedWords.toDouble() / targetTitleTokens.size.toDouble()
+                score += (ratio * 15.0).toInt().coerceIn(0, 15)
+            }
+        }
+
+        // 4. Non-hearing-impaired preference (+8)
+        if (!option.isHearingImpaired) {
+            score += 8
+        }
+
+        return score
+    }
+
+    private fun groupSubtitlesByLanguage(
+        options: List<WyzieSubtitleOption>,
+        targetSeason: Int? = null,
+        targetEpisode: Int? = null,
+        targetTitle: String = "",
+        releaseHints: Set<String> = emptySet()
+    ): List<WyzieLanguageGroup> {
         if (options.isEmpty()) return emptyList()
         val priorityOrder = listOf(
             "ar", "en", "fr", "es", "tr", "de", "it", "pt", "ru", "nl", "hi", "ur", "fa", "ku", "ja", "ko", "zh"
         )
+        val targetTitleTokens = tokenizeTitleWords(targetTitle)
+        val normalizedReleaseHints = releaseHints.map { it.trim().lowercase(Locale.ROOT) }.filter { it.isNotEmpty() }.toSet()
+
         return options
             .groupBy { it.languageCode.lowercase(Locale.ROOT) }
             .map { (code, items) ->
                 val sortedItems = items.sortedWith(
-                    compareBy<WyzieSubtitleOption> { it.isHearingImpaired }
-                        .thenBy { providerPriorityRank(it.source) }
+                    compareByDescending<WyzieSubtitleOption> { opt ->
+                        scoreSubtitleCandidate(
+                            option = opt,
+                            targetSeason = targetSeason,
+                            targetEpisode = targetEpisode,
+                            targetTitleTokens = targetTitleTokens,
+                            normalizedReleaseHints = normalizedReleaseHints
+                        )
+                    }.thenBy { providerPriorityRank(it.source) }
                 )
                 val first = sortedItems.first()
                 WyzieLanguageGroup(
@@ -1042,28 +1119,36 @@ class WyzieSubtitleService(
         val finalSeason = overrideSeason ?: parsedSeasonFromChannelId ?: seasonFromName ?: if (isSeries) 1 else null
         val finalEpisode = overrideEpisode ?: parsedEpisodeFromChannelId ?: episodeFromName ?: if (isSeries) 1 else null
 
+        val streamHints = extractMediaHints(stream.name)
         val rawInput = customSearchQuery?.trim()?.takeIf { it.isNotEmpty() } ?: stream.name
         // If user entered an explicit IMDb ID (tt...) or numeric TMDb ID
         if (rawInput.matches(Regex("""^tt\d{5,10}$""", RegexOption.IGNORE_CASE))) {
             return ResolvedMediaQuery(
-                cleanTitle = cleanMediaTitle(stream.name).first,
+                cleanTitle = streamHints.cleanTitle,
+                year = streamHints.year,
                 imdbId = rawInput.lowercase(Locale.ROOT),
                 isSeries = isSeries,
                 season = finalSeason,
-                episode = finalEpisode
+                episode = finalEpisode,
+                releaseHints = streamHints.releaseTokens
             )
         }
         if (customSearchQuery != null && rawInput.matches(Regex("""^\d{2,9}$"""))) {
             return ResolvedMediaQuery(
-                cleanTitle = cleanMediaTitle(stream.name).first,
+                cleanTitle = streamHints.cleanTitle,
+                year = streamHints.year,
                 tmdbId = rawInput,
                 isSeries = isSeries,
                 season = finalSeason,
-                episode = finalEpisode
+                episode = finalEpisode,
+                releaseHints = streamHints.releaseTokens
             )
         }
 
-        val (cleanTitle, extractedYear) = cleanMediaTitle(rawInput)
+        val inputHints = extractMediaHints(rawInput)
+        val cleanTitle = inputHints.cleanTitle
+        val extractedYear = inputHints.year
+        val combinedReleaseHints = streamHints.releaseTokens + inputHints.releaseTokens
 
         // 1. If no custom query override, check pre-encoded series or movie media ID first (avoiding duplicate get_series_info / get_vod_info network call!),
         // or query Xtream get_vod_info / get_series_info only when not already encoded
@@ -1118,7 +1203,8 @@ class WyzieSubtitleService(
             tmdbId = resolvedTmdbId,
             isSeries = isSeries,
             season = finalSeason,
-            episode = finalEpisode
+            episode = finalEpisode,
+            releaseHints = combinedReleaseHints
         )
     }
 
@@ -1283,44 +1369,17 @@ class WyzieSubtitleService(
         }
     }
 
+    internal fun extractMediaHints(rawName: String): ExtractedMediaHints =
+        Companion.extractMediaHints(rawName)
+
     /**
      * Cleans IPTV VOD / Series titles by stripping provider prefixes ("AR|", "EN ┃", "[4K]"),
      * episode suffixes ("• S1E1 - ..."), and extracting the 4-digit release year if present,
      * while preserving real title colons/hyphens like "Saw X: ..." or "Mission: Impossible".
      */
     internal fun cleanMediaTitle(rawName: String): Pair<String, Int?> {
-        var working = rawName.trim()
-
-        // Strip episode suffix after "•" or " - S01E01"
-        working = working.substringBefore("•").trim()
-        working = working.replace(Regex("""(?i)\bS\d{1,2}\s*E\d{1,3}\b.*$"""), "").trim()
-        working = working.replace(Regex("""(?i)\bSeason\s*\d+.*$"""), "").trim()
-
-        // Strip leading 2-4 letter IPTV tags followed by | or ┃ or bracketed prefixes —
-        // NEVER strip real movie title words before a colon or hyphen (e.g. "Saw X: ...", "Mission: Impossible")
-        working = working.replace(
-            Regex("""^(\[[^\]]+\]\s*|\([^\)]+\)\s*|[A-Za-z0-9]{2,4}\s*[\|┃]\s*)+"""),
-            ""
-        ).trim()
-
-        // Remove quality tags like [4K], 4K, UHD, FHD, 1080p, BluRay, WEB-DL first so trailing (2023) is exposed
-        working = working.replace(
-            Regex("""(?i)[\[\(]?\b(4K|UHD|FHD|HD|1080p|720p|2160p|BluRay|WEB-DL|WEBRip|x264|x265|HEVC|MULTI|VOSTFR|SUB|DUB)\b[\]\)]?"""),
-            ""
-        ).trim()
-
-        // Extract 4-digit year (1950..2030)
-        val yearRegex = Regex("""[\(\[\-\s](19\d{2}|20[0-3]\d)[\)\]\s]*$""")
-        val yearMatch = yearRegex.find(working)
-        val year = yearMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
-        if (yearMatch != null) {
-            working = working.removeRange(yearMatch.range).trim()
-        }
-
-        working = working.replace(Regex("""[\[\]\(\)\|┃]"""), " ")
-        working = working.replace(Regex("""\s{2,}"""), " ").trim(' ', '-', ':', '.')
-
-        return working.ifBlank { rawName.trim() } to year
+        val hints = extractMediaHints(rawName)
+        return hints.cleanTitle to hints.year
     }
 
     /**
@@ -1518,6 +1577,138 @@ class WyzieSubtitleService(
         const val MAX_SUBTITLE_INFLATE_BYTES = 5 * 1024 * 1024
         const val MAX_SUBTITLE_CACHE_ENTRIES = 64
         const val MAX_RESOLVED_MEDIA_ID_CACHE_ENTRIES = 256
+
+        private val KNOWN_LANG_CODES = setOf(
+            "ar", "en", "fr", "es", "it", "de", "pt", "tr", "ru", "nl", "pl",
+            "ro", "hi", "ur", "fa", "ku", "ja", "ko", "zh", "el", "he", "sv",
+            "no", "da", "fi", "cs", "hu", "uk"
+        )
+        private val BRACKET_PREFIX_REGEX = Regex("""^\s*\[([^\]]+)]\s*""")
+        private val PAREN_TAG_PREFIX_REGEX = Regex("""^\s*\((SUB|DUB|VOSTFR|MULTI|LATINO|4K|UHD|FHD|HD|[A-Za-z]{2}(?:[-_](?:SUB|DUB))?)\)\s*""", RegexOption.IGNORE_CASE)
+        private val PIPE_PREFIX_REGEX = Regex("""^\s*([A-Za-z0-9]{2,8}(?:[-_][A-Za-z0-9]{2,6})?)\s*[\|┃]\s*""")
+        private val EXPLICIT_TAG_DASH_PREFIX_REGEX = Regex(
+            """^\s*(VOSTFR|MULTI|LATINO|AR-SUB|SUB-AR|EN-DUB|FR-DUB|ES-DUB|IT-DUB|DE-DUB|4K-EN|4K-AR|4K-FR|4K-ES)\s*[-–—:]\s*""",
+            RegexOption.IGNORE_CASE
+        )
+        private val EPISODE_MARKER_REGEX = Regex("""(?i)\b(?:S(\d{1,2})\s*E(\d{1,3})|(\d{1,2})x(\d{1,3}))\b""")
+        private val RELEASE_TOKEN_REGEX = Regex(
+            """(?i)\b(web-?dl|webrip|blu-?ray|bdrip|hdrip|2160p|1080p|720p|4k|hevc|x265|x264)\b"""
+        )
+
+        internal fun extractReleaseTokens(rawText: String): Set<String> {
+            val tokens = LinkedHashSet<String>()
+            RELEASE_TOKEN_REGEX.findAll(rawText).forEach { match ->
+                val norm = when (val raw = match.groupValues[1].lowercase(Locale.ROOT)) {
+                    "webdl", "web-dl" -> "web-dl"
+                    "blu-ray", "bluray", "bdrip" -> "bluray"
+                    else -> raw
+                }
+                tokens.add(norm)
+            }
+            return tokens
+        }
+
+        internal fun tokenizeTitleWords(text: String): Set<String> {
+            return text.lowercase(Locale.ROOT)
+                .split(Regex("""[^a-z0-9]+"""))
+                .filter { it.length >= 2 }
+                .toSet()
+        }
+
+        private fun detectLanguageTagFromPrefixToken(rawToken: String): String? {
+            val upper = rawToken.trim().uppercase(Locale.ROOT)
+            if (upper == "VOSTFR") return "fr"
+            if (upper == "LATINO") return "es"
+            val parts = upper.split('-', '_', ' ')
+            for (part in parts) {
+                val lower = part.lowercase(Locale.ROOT)
+                if (lower == "vostfr") return "fr"
+                if (lower == "latino") return "es"
+                if (lower in KNOWN_LANG_CODES) return lower
+            }
+            return null
+        }
+
+        internal fun extractMediaHints(rawName: String): ExtractedMediaHints {
+            val releaseTokens = extractReleaseTokens(rawName)
+            var working = rawName.trim()
+            var detectedLang: String? = null
+
+            // Strip episode suffix after "•", "S01E02", "1x02", or "Season 1 Episode 2"
+            working = working.substringBefore("•").trim()
+            working = working.replace(Regex("""(?i)(?:\s*[-–—]\s*)?\bS\d{1,2}\s*E\d{1,3}\b.*$"""), "").trim()
+            working = working.replace(Regex("""(?i)(?:\s*[-–—]\s*)?\b\d{1,2}x\d{1,3}\b.*$"""), "").trim()
+            working = working.replace(Regex("""(?i)(?:\s*[-–—]\s*)?\bSeason\s*\d+(?:\s*Episode\s*\d+)?.*$"""), "").trim()
+
+            // Iteratively strip known IPTV leading prefixes while preserving real title colons/hyphens
+            var stripped = true
+            while (stripped) {
+                stripped = false
+                val bracketMatch = BRACKET_PREFIX_REGEX.find(working)
+                if (bracketMatch != null) {
+                    if (detectedLang == null) {
+                        detectedLang = detectLanguageTagFromPrefixToken(bracketMatch.groupValues[1])
+                    }
+                    working = working.removeRange(bracketMatch.range).trim()
+                    stripped = true
+                    continue
+                }
+                val parenMatch = PAREN_TAG_PREFIX_REGEX.find(working)
+                if (parenMatch != null) {
+                    if (detectedLang == null) {
+                        detectedLang = detectLanguageTagFromPrefixToken(parenMatch.groupValues[1])
+                    }
+                    working = working.removeRange(parenMatch.range).trim()
+                    stripped = true
+                    continue
+                }
+                val pipeMatch = PIPE_PREFIX_REGEX.find(working)
+                if (pipeMatch != null) {
+                    if (detectedLang == null) {
+                        detectedLang = detectLanguageTagFromPrefixToken(pipeMatch.groupValues[1])
+                    }
+                    working = working.removeRange(pipeMatch.range).trim()
+                    stripped = true
+                    continue
+                }
+                val dashMatch = EXPLICIT_TAG_DASH_PREFIX_REGEX.find(working)
+                if (dashMatch != null) {
+                    if (detectedLang == null) {
+                        detectedLang = detectLanguageTagFromPrefixToken(dashMatch.groupValues[1])
+                    }
+                    working = working.removeRange(dashMatch.range).trim()
+                    stripped = true
+                }
+            }
+
+            // Strip release/quality tags (bracketed or standalone) so trailing (2024) is exposed
+            working = working.replace(
+                Regex("""(?i)\[\s*(?:(?:4K|UHD|FHD|HD|1080p|720p|2160p|Blu-?Ray|BDRip|HDRip|WEB-?DL|WEBRip|x264|x265|HEVC|MULTI|VOSTFR|SUB|DUB)\s*)+\]"""),
+                ""
+            ).trim()
+            working = working.replace(
+                Regex("""(?i)[\[\(]?\b(4K|UHD|FHD|HD|1080p|720p|2160p|Blu-?Ray|BDRip|HDRip|WEB-?DL|WEBRip|x264|x265|HEVC|MULTI|VOSTFR|SUB|DUB)\b[\]\)]?"""),
+                ""
+            ).trim()
+
+            // Extract 4-digit year (1950..2039)
+            val yearRegex = Regex("""[\(\[\-\s](19\d{2}|20[0-3]\d)[\)\]\s]*$""")
+            val yearMatch = yearRegex.find(working)
+            val year = yearMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+            if (yearMatch != null) {
+                working = working.removeRange(yearMatch.range).trim()
+            }
+
+            working = working.replace(Regex("""[\[\]\(\)\|┃]"""), " ")
+            working = working.replace(Regex("""\s{2,}"""), " ").trim(' ', '-', ':', '.')
+
+            return ExtractedMediaHints(
+                cleanTitle = working.ifBlank { rawName.trim() },
+                year = year,
+                detectedLanguageTag = detectedLang,
+                releaseTokens = releaseTokens
+            )
+        }
 
         @Volatile
         internal var allowedLocalCacheDir: File? = null

@@ -20,8 +20,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -31,10 +35,9 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -44,12 +47,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.remote.WyzieSubtitleOption
+import com.example.data.remote.WyzieSubtitleService
 import com.example.player.core.PlayerTrackManager
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.TrackItem
@@ -59,6 +66,37 @@ import com.example.ui.player.common.formatOnlineSubtitleLabel
 import com.example.ui.theme.AmberGold
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.roundToInt
+
+private const val SUBTITLE_SCALE_STEP = 0.15f
+
+private fun formatOnlineSubtitleMeta(option: WyzieSubtitleOption): String? {
+    val parts = buildList {
+        if (option.season != null && option.episode != null) {
+            add(String.format(Locale.US, "S%02dE%02d", option.season, option.episode))
+        }
+        val provider = option.source.trim()
+        if (provider.isNotEmpty()) {
+            add(provider)
+        }
+        val release = option.mediaName.trim()
+        if (release.isNotEmpty()) {
+            add(release)
+        }
+        if (option.isHearingImpaired) {
+            add("SDH")
+        }
+    }
+    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+private fun stepSubtitleScale(current: Float, delta: Float): Float {
+    val stepped = ((current + delta) * 100f).roundToInt() / 100f
+    return stepped.coerceIn(
+        PlayerTrackManager.MIN_SUBTITLE_SCALE,
+        PlayerTrackManager.MAX_SUBTITLE_SCALE
+    )
+}
 
 /**
  * Picker-First Phone Subtitle Panel rendered directly inside [PhonePanelHost] (`PhonePanel.SUBTITLES`).
@@ -66,10 +104,10 @@ import kotlin.math.abs
  *   1) "Off" [PlayerRadioOptionRow]
  *   2) "Embedded" section (when `uiState.subtitleTracks.isNotEmpty()`)
  *   3) "Online subtitles" section (activeWyzieOption + up to 6 unique clean curated matches formatted via [formatOnlineSubtitleLabel], plus "Search online subtitles..." action row)
- *   4) Compact inline Style & Sync footer (only when a subtitle is active): text size chips (`S` / `M` / `L`) and sync nudge (`-0.5s` / `Reset` / `+0.5s`).
+ *   4) Scrollable Style & Sync footer item (inside LazyColumn so landscape never squeezes L1): fine `- / % / +` text size stepper (`75%`–`175%`) and sync nudge (`-0.5s` / `Reset` / `+0.5s`).
  * - Level 2 (Online Search view when `isSearchMode == true`):
- *   - Compact Back row returning to Picker L1.
- *   - Clean title search input (no IMDb ID box exposed) + text-only language filter chips (zero flag emojis) + results list using [PlayerRadioOptionRow].
+ *   - Fully scrollable LazyColumn with `imePadding()` so portrait/landscape keyboards never clip the search bar.
+ *   - Compact Back row, 1-line Auto-search summary, clean pre-filled title input with clear (`×`) button & IME Search action, inline Season/Episode steppers for series, text-only language filter chips, and rich metadata result rows.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,8 +124,19 @@ fun PhoneSubtitlePanel(
     modifier: Modifier = Modifier
 ) {
     var isSearchMode by remember { mutableStateOf(false) }
-    var searchInput by remember(uiState.resolvedMediaQuery?.cleanTitle) {
-        mutableStateOf(uiState.resolvedMediaQuery?.cleanTitle ?: uiState.currentStream?.name.orEmpty())
+    val isSeries = uiState.currentStream?.streamType.equals("series", ignoreCase = true)
+    val cleanedFallbackTitle = remember(uiState.resolvedMediaQuery?.cleanTitle, uiState.currentStream?.name) {
+        uiState.resolvedMediaQuery?.cleanTitle?.takeIf { it.isNotBlank() }
+            ?: WyzieSubtitleService.extractMediaHints(uiState.currentStream?.name.orEmpty()).cleanTitle
+    }
+    var searchInput by remember(cleanedFallbackTitle) {
+        mutableStateOf(cleanedFallbackTitle)
+    }
+    var selectedSeason by remember(uiState.resolvedMediaQuery?.season, uiState.currentStream?.id) {
+        mutableStateOf((uiState.resolvedMediaQuery?.season ?: 1).coerceAtLeast(1))
+    }
+    var selectedEpisode by remember(uiState.resolvedMediaQuery?.episode, uiState.currentStream?.id) {
+        mutableStateOf((uiState.resolvedMediaQuery?.episode ?: 1).coerceAtLeast(1))
     }
 
     val activeWyzie = uiState.activeWyzieOption
@@ -146,23 +195,29 @@ fun PhoneSubtitlePanel(
         list
     }
 
-    Column(
+    val triggerManualSearch = {
+        onSearchCustom(
+            searchInput,
+            if (isSeries) selectedSeason else null,
+            if (isSeries) selectedEpisode else null
+        )
+    }
+
+    Box(
         modifier = modifier
             .fillMaxWidth()
             .imePadding()
-            .testTag("phone_subtitle_panel"),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .testTag("phone_subtitle_panel")
     ) {
         if (!isSearchMode) {
             // =========================================================================
-            // LEVEL 1: Picker-First View
+            // LEVEL 1: Picker-First View (Style & Sync lives inside LazyColumn so
+            // Online Subtitles is never squeezed to a sliver in landscape)
             // =========================================================================
             LazyColumn(
                 verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 8.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f, fill = false)
+                contentPadding = PaddingValues(bottom = 12.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
                 // 1) "Off" Radio Option Row
                 item(key = "subtitle_off_row") {
@@ -234,6 +289,7 @@ fun PhoneSubtitlePanel(
                         )
                         PlayerRadioOptionRow(
                             title = cleanLabel,
+                            subtitle = formatOnlineSubtitleMeta(option),
                             selected = isSelected,
                             onClick = { onSelectWyzieOption(option) }
                         )
@@ -253,11 +309,7 @@ fun PhoneSubtitlePanel(
                             .clickable {
                                 isSearchMode = true
                                 if (uiState.wyzieLanguageGroups.isEmpty() && !uiState.isSearchingOnlineSubtitles) {
-                                    onSearchCustom(
-                                        searchInput,
-                                        uiState.resolvedMediaQuery?.season,
-                                        uiState.resolvedMediaQuery?.episode
-                                    )
+                                    triggerManualSearch()
                                 }
                             }
                             .testTag("phone_subtitle_open_search_button")
@@ -284,237 +336,358 @@ fun PhoneSubtitlePanel(
                         }
                     }
                 }
-            }
 
-            // 4) Compact inline Style & Sync footer (only when a subtitle is active)
-            if (hasActiveSubtitle) {
-                HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color.White.copy(alpha = 0.05f))
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Size",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                // 4) Scrollable Style & Sync footer item (only when a subtitle is active)
+                if (hasActiveSubtitle) {
+                    item(key = "subtitle_style_sync_footer") {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+                        Spacer(modifier = Modifier.height(6.dp))
+                        val scalePercent = (uiState.subtitleScaleFactor * 100f).roundToInt()
+                        val isDefaultScale = abs(uiState.subtitleScaleFactor - PlayerTrackManager.DEFAULT_SUBTITLE_SCALE) < 0.02f
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color.White.copy(alpha = 0.05f))
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            listOf(0.85f to "S", 1.0f to "M", 1.2f to "L").forEach { (scale, label) ->
-                                val selected = abs(uiState.subtitleScaleFactor - scale) < 0.06f
-                                SubtitleFooterChip(
-                                    label = label,
-                                    selected = selected,
-                                    onClick = { onSelectScaleFactor(scale) }
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Size",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
                                 )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SubtitleFooterChip(
+                                        label = "−",
+                                        selected = false,
+                                        onClick = {
+                                            onSelectScaleFactor(stepSubtitleScale(uiState.subtitleScaleFactor, -SUBTITLE_SCALE_STEP))
+                                        },
+                                        modifier = Modifier.testTag("subtitle_size_decrease")
+                                    )
+                                    SubtitleFooterChip(
+                                        label = "$scalePercent%",
+                                        selected = isDefaultScale,
+                                        onClick = { onSelectScaleFactor(PlayerTrackManager.DEFAULT_SUBTITLE_SCALE) },
+                                        modifier = Modifier.testTag("subtitle_size_value")
+                                    )
+                                    SubtitleFooterChip(
+                                        label = "+",
+                                        selected = false,
+                                        onClick = {
+                                            onSelectScaleFactor(stepSubtitleScale(uiState.subtitleScaleFactor, SUBTITLE_SCALE_STEP))
+                                        },
+                                        modifier = Modifier.testTag("subtitle_size_increase")
+                                    )
+                                }
                             }
-                        }
-                    }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "Sync ${String.format(Locale.US, "%+.1fs", uiState.subtitleSyncOffsetMs / 1000f)}",
-                            color = Color.White.copy(alpha = 0.72f),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SubtitleFooterChip(
-                                label = "-0.5s",
-                                selected = false,
-                                onClick = { onAdjustSyncOffset(-500L) }
-                            )
-                            SubtitleFooterChip(
-                                label = "Reset",
-                                selected = uiState.subtitleSyncOffsetMs == 0L,
-                                onClick = onResetSyncOffset
-                            )
-                            SubtitleFooterChip(
-                                label = "+0.5s",
-                                selected = false,
-                                onClick = { onAdjustSyncOffset(500L) }
-                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Sync ${String.format(Locale.US, "%+.1fs", uiState.subtitleSyncOffsetMs / 1000f)}",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SubtitleFooterChip(
+                                        label = "-0.5s",
+                                        selected = false,
+                                        onClick = { onAdjustSyncOffset(-500L) }
+                                    )
+                                    SubtitleFooterChip(
+                                        label = "Reset",
+                                        selected = uiState.subtitleSyncOffsetMs == 0L,
+                                        onClick = onResetSyncOffset
+                                    )
+                                    SubtitleFooterChip(
+                                        label = "+0.5s",
+                                        selected = false,
+                                        onClick = { onAdjustSyncOffset(500L) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
         } else {
             // =========================================================================
-            // LEVEL 2: Online Search View
+            // LEVEL 2: Scrollable Online Search View (IME-safe in portrait & landscape)
             // =========================================================================
             val selectedGroup = remember(uiState.wyzieLanguageGroups, uiState.selectedWyzieLanguageCode) {
                 uiState.wyzieLanguageGroups.find { it.languageCode == uiState.selectedWyzieLanguageCode }
                     ?: uiState.wyzieLanguageGroups.firstOrNull()
             }
-
-            // Compact Back row returning to Picker L1
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .clickable { isSearchMode = false }
-                    .padding(horizontal = 4.dp, vertical = 6.dp)
-                    .testTag("phone_subtitle_back_to_picker"),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                    contentDescription = "Back to subtitles",
-                    tint = AmberGold,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = "Back to subtitle picker",
-                    color = AmberGold,
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-
-            // Clean title search input (no IMDb ID box exposed)
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                OutlinedTextField(
-                    value = searchInput,
-                    onValueChange = { searchInput = it },
-                    placeholder = {
-                        Text(
-                            text = "Search by movie or series title...",
-                            color = Color.White.copy(alpha = 0.50f),
-                            fontSize = 12.5.sp
-                        )
-                    },
-                    singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White,
-                        focusedBorderColor = AmberGold,
-                        unfocusedBorderColor = Color.White.copy(alpha = 0.16f),
-                        focusedContainerColor = Color.White.copy(alpha = 0.05f),
-                        unfocusedContainerColor = Color.White.copy(alpha = 0.05f)
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("wyzie_search_input")
-                )
-
-                Button(
-                    onClick = {
-                        onSearchCustom(
-                            searchInput,
-                            uiState.resolvedMediaQuery?.season,
-                            uiState.resolvedMediaQuery?.episode
-                        )
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AmberGold,
-                        contentColor = Color.Black
-                    ),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
-                    modifier = Modifier
-                        .heightIn(min = 48.dp)
-                        .testTag("wyzie_search_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = "Search",
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(4.dp))
-                    Text("Search", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+            val autoSummary = remember(cleanedFallbackTitle, isSeries, uiState.resolvedMediaQuery) {
+                val resolved = uiState.resolvedMediaQuery
+                val s = resolved?.season
+                val e = resolved?.episode
+                if (isSeries && s != null && e != null) {
+                    String.format(Locale.US, "Auto: %s · S%02dE%02d", cleanedFallbackTitle, s, e)
+                } else {
+                    "Auto: $cleanedFallbackTitle"
                 }
             }
 
-            // Text-only language filter chips (zero flag emojis)
-            if (uiState.wyzieLanguageGroups.isNotEmpty()) {
-                LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(vertical = 2.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    items(
-                        items = uiState.wyzieLanguageGroups,
-                        key = { it.languageCode }
-                    ) { group ->
-                        val isSelected = group.languageCode == selectedGroup?.languageCode
-                        val cleanLangName = formatOnlineSubtitleLabel(
-                            languageName = group.languageDisplay,
-                            format = null,
-                            hearingImpaired = false,
-                            isBestMatch = false
+            LazyColumn(
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                // Compact Back row returning to Picker L1
+                item(key = "l2_back_row") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { isSearchMode = false }
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                            .testTag("phone_subtitle_back_to_picker"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to subtitles",
+                            tint = AmberGold,
+                            modifier = Modifier.size(18.dp)
                         )
-                        FilterChip(
-                            selected = isSelected,
-                            onClick = { onSelectLanguage(group.languageCode) },
-                            label = {
-                                Text(
-                                    text = cleanLangName,
-                                    fontSize = 12.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            },
-                            colors = FilterChipDefaults.filterChipColors(
-                                selectedContainerColor = AmberGold.copy(alpha = 0.22f),
-                                selectedLabelColor = AmberGold,
-                                containerColor = Color.White.copy(alpha = 0.06f),
-                                labelColor = Color.White.copy(alpha = 0.85f)
-                            ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = isSelected,
-                                borderColor = Color.White.copy(alpha = 0.12f),
-                                selectedBorderColor = AmberGold
-                            ),
-                            modifier = Modifier.heightIn(min = 48.dp)
+                        Text(
+                            text = "Back to subtitle picker",
+                            color = AmberGold,
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold
                         )
                     }
                 }
-            }
 
-            // Search Results List using PlayerRadioOptionRow
-            if (uiState.isSearchingOnlineSubtitles || uiState.isDownloadingSubtitle) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(140.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = AmberGold, strokeWidth = 2.5.dp)
+                // Compact 1-line Auto-search summary
+                item(key = "l2_auto_summary") {
+                    Text(
+                        text = autoSummary,
+                        color = Color.White.copy(alpha = 0.62f),
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp)
+                    )
                 }
-            } else if (selectedGroup != null && selectedGroup.options.isNotEmpty()) {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f, fill = false)
-                ) {
+
+                // Clean compact title search input with Clear button + fixed-height Search button
+                item(key = "l2_search_bar") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            color = Color.White.copy(alpha = 0.06f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 12.dp, end = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier.weight(1f),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    if (searchInput.isEmpty()) {
+                                        Text(
+                                            text = "Movie or series title...",
+                                            color = Color.White.copy(alpha = 0.48f),
+                                            fontSize = 13.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    BasicTextField(
+                                        value = searchInput,
+                                        onValueChange = { searchInput = it },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            color = Color.White,
+                                            fontSize = 13.sp,
+                                            fontWeight = FontWeight.Medium
+                                        ),
+                                        cursorBrush = SolidColor(AmberGold),
+                                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                        keyboardActions = KeyboardActions(onSearch = { triggerManualSearch() }),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .testTag("wyzie_search_input")
+                                    )
+                                }
+                                if (searchInput.isNotEmpty()) {
+                                    Box(
+                                        contentAlignment = Alignment.Center,
+                                        modifier = Modifier
+                                            .minimumInteractiveComponentSize()
+                                            .size(32.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .clickable { searchInput = "" }
+                                            .testTag("wyzie_search_clear_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Clear search",
+                                            tint = Color.White.copy(alpha = 0.72f),
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        Button(
+                            onClick = triggerManualSearch,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = AmberGold,
+                                contentColor = Color.Black
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .height(46.dp)
+                                .testTag("wyzie_search_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Search,
+                                contentDescription = "Search",
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = "Search",
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+
+                // Inline Season & Episode steppers for Series
+                if (isSeries) {
+                    item(key = "l2_series_steppers") {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            SeriesNumberStepper(
+                                label = "Season",
+                                value = selectedSeason,
+                                onDecrement = { selectedSeason = (selectedSeason - 1).coerceAtLeast(1) },
+                                onIncrement = { selectedSeason = (selectedSeason + 1).coerceAtMost(99) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("subtitle_season_stepper")
+                            )
+                            SeriesNumberStepper(
+                                label = "Episode",
+                                value = selectedEpisode,
+                                onDecrement = { selectedEpisode = (selectedEpisode - 1).coerceAtLeast(1) },
+                                onIncrement = { selectedEpisode = (selectedEpisode + 1).coerceAtMost(999) },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("subtitle_episode_stepper")
+                            )
+                        }
+                    }
+                }
+
+                // Text-only language filter chips (zero flag emojis)
+                if (uiState.wyzieLanguageGroups.isNotEmpty()) {
+                    item(key = "l2_language_chips") {
+                        LazyRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            contentPadding = PaddingValues(vertical = 2.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            items(
+                                items = uiState.wyzieLanguageGroups,
+                                key = { it.languageCode }
+                            ) { group ->
+                                val isSelected = group.languageCode == selectedGroup?.languageCode
+                                val cleanLangName = formatOnlineSubtitleLabel(
+                                    languageName = group.languageDisplay,
+                                    format = null,
+                                    hearingImpaired = false,
+                                    isBestMatch = false
+                                )
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = { onSelectLanguage(group.languageCode) },
+                                    label = {
+                                        Text(
+                                            text = cleanLangName,
+                                            fontSize = 12.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        selectedContainerColor = AmberGold.copy(alpha = 0.22f),
+                                        selectedLabelColor = AmberGold,
+                                        containerColor = Color.White.copy(alpha = 0.06f),
+                                        labelColor = Color.White.copy(alpha = 0.85f)
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = isSelected,
+                                        borderColor = Color.White.copy(alpha = 0.12f),
+                                        selectedBorderColor = AmberGold
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Search Results List using PlayerRadioOptionRow with enriched secondary metadata
+                if (uiState.isSearchingOnlineSubtitles || uiState.isDownloadingSubtitle) {
+                    item(key = "l2_loading") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(100.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = AmberGold, strokeWidth = 2.5.dp)
+                        }
+                    }
+                } else if (selectedGroup != null && selectedGroup.options.isNotEmpty()) {
                     items(
                         items = selectedGroup.options.take(12),
                         key = { "l2_${it.id}" }
@@ -527,23 +700,69 @@ fun PhoneSubtitlePanel(
                             hearingImpaired = option.isHearingImpaired,
                             isBestMatch = isBest
                         )
-                        val cleanReleaseSubtitle = option.mediaName
-                            .takeIf { it.isNotBlank() }
                         PlayerRadioOptionRow(
                             title = cleanTitle,
-                            subtitle = cleanReleaseSubtitle,
+                            subtitle = formatOnlineSubtitleMeta(option),
                             selected = isSelected,
                             onClick = { onSelectWyzieOption(option) }
                         )
                     }
+                } else {
+                    item(key = "l2_empty") {
+                        Text(
+                            text = uiState.onlineSubtitleStatusMessage ?: "Search by title to load online subtitles.",
+                            color = Color.White.copy(alpha = 0.65f),
+                            fontSize = 13.sp,
+                            modifier = Modifier.padding(vertical = 12.dp)
+                        )
+                    }
                 }
-            } else {
+            }
+        }
+    }
+}
+
+@Composable
+private fun SeriesNumberStepper(
+    label: String,
+    value: Int,
+    onDecrement: () -> Unit,
+    onIncrement: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        color = Color.White.copy(alpha = 0.05f),
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+        modifier = modifier
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                color = Color.White.copy(alpha = 0.72f),
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                SubtitleFooterChip(label = "−", selected = false, onClick = onDecrement)
                 Text(
-                    text = uiState.onlineSubtitleStatusMessage ?: "Search by title to load online subtitles.",
-                    color = Color.White.copy(alpha = 0.65f),
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(vertical = 12.dp)
+                    text = value.toString(),
+                    color = AmberGold,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(horizontal = 4.dp)
                 )
+                SubtitleFooterChip(label = "+", selected = false, onClick = onIncrement)
             }
         }
     }
@@ -553,7 +772,8 @@ fun PhoneSubtitlePanel(
 private fun SubtitleFooterChip(
     label: String,
     selected: Boolean,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         color = if (selected) AmberGold.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.08f),
@@ -562,8 +782,9 @@ private fun SubtitleFooterChip(
             width = 1.dp,
             color = if (selected) AmberGold else Color.White.copy(alpha = 0.14f)
         ),
-        modifier = Modifier
-            .heightIn(min = 36.dp)
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 34.dp)
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
@@ -575,7 +796,9 @@ private fun SubtitleFooterChip(
                 text = label,
                 color = if (selected) AmberGold else Color.White.copy(alpha = 0.88f),
                 fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

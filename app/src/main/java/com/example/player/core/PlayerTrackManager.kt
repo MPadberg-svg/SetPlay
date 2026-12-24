@@ -57,6 +57,11 @@ object PlayerTrackManager {
     const val KEY_SUBTITLES_ENABLED = "subtitles_enabled"
     const val KEY_LIVE_BUFFER_PROFILE = "live_buffer_profile"
     const val KEY_BACKGROUND_LIVE_AUDIO_ENABLED = "background_live_audio_enabled"
+    const val KEY_SUBTITLE_SCALE_FACTOR = "subtitle_scale_factor"
+
+    const val DEFAULT_SUBTITLE_SCALE = 1.0f
+    const val MIN_SUBTITLE_SCALE = 0.75f
+    const val MAX_SUBTITLE_SCALE = 1.75f
 
     const val UNKNOWN_LANGUAGE_LABEL = "Unknown language"
 
@@ -163,6 +168,17 @@ object PlayerTrackManager {
 
     fun setBackgroundLiveAudioEnabled(playerPrefs: SharedPreferences, enabled: Boolean) {
         playerPrefs.edit().putBoolean(KEY_BACKGROUND_LIVE_AUDIO_ENABLED, enabled).apply()
+    }
+
+    fun readSubtitleScaleFactor(playerPrefs: SharedPreferences): Float {
+        return playerPrefs.getFloat(KEY_SUBTITLE_SCALE_FACTOR, DEFAULT_SUBTITLE_SCALE)
+            .coerceIn(MIN_SUBTITLE_SCALE, MAX_SUBTITLE_SCALE)
+    }
+
+    fun saveSubtitleScaleFactor(playerPrefs: SharedPreferences, scale: Float): Float {
+        val clamped = scale.coerceIn(MIN_SUBTITLE_SCALE, MAX_SUBTITLE_SCALE)
+        playerPrefs.edit().putFloat(KEY_SUBTITLE_SCALE_FACTOR, clamped).apply()
+        return clamped
     }
 
     /**

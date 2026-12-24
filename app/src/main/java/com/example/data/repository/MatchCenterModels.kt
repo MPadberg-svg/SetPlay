@@ -208,7 +208,8 @@ data class MenaBroadcastChannelInfo(
     val commentaryInfo: String,       // Blank when unverified
     val satelliteInfo: String,        // Blank when unverified
     val isPrimaryBroadcaster: Boolean,
-    val confidence: ChannelConfidence = ChannelConfidence.INFERRED
+    val confidence: ChannelConfidence = ChannelConfidence.INFERRED,
+    val isForeignBackup: Boolean = false
 )
 
 data class MatchFullDossier(
@@ -3793,6 +3794,11 @@ class MatchCenterEnricher(
         val normalizeKey: (String) -> String = { raw ->
             raw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
         }
+        val (regionalPlaylistChannels, foreignPlaylistChannels) =
+            FootballRepository.partitionRegionalVsForeignPlaylistChannels(
+                match.userPlaylistChannels,
+                countryZone
+            )
         val playlistKeys = match.userPlaylistChannels
             .map(normalizeKey)
             .filter { it.isNotBlank() }
@@ -3801,21 +3807,32 @@ class MatchCenterEnricher(
             .map(normalizeKey)
             .filter { it.isNotBlank() }
             .toSet()
+        val foreignKeys = foreignPlaylistChannels
+            .map(normalizeKey)
+            .filter { it.isNotBlank() }
+            .toSet()
 
         val allOrderedChannels = (
-            match.userPlaylistChannels +
+            regionalPlaylistChannels +
                 sofascoreTvChannels +
                 match.sourceTvChannels +
                 listOf(match.beinChannel) +
-                match.fallbackMenaChannels
+                match.fallbackMenaChannels +
+                foreignPlaylistChannels
             )
             .map { it.trim() }
             .filter { it.isNotBlank() }
             .distinctBy { normalizeKey(it) }
 
+        val firstNonForeignIndex = allOrderedChannels.indexOfFirst { chName ->
+            val key = normalizeKey(chName)
+            !(key in foreignKeys && key !in confirmedKeys)
+        }
+
         return allOrderedChannels.mapIndexed { index, chName ->
             val key = normalizeKey(chName)
             val lower = key
+            val isForeign = key in foreignKeys && key !in confirmedKeys
             val confidence = when {
                 key in playlistKeys -> ChannelConfidence.USER_PLAYLIST
                 key in confirmedKeys -> ChannelConfidence.CONFIRMED
@@ -3837,10 +3854,14 @@ class MatchCenterEnricher(
                 else ->
                     UserZoneRegistry.detectProviderNameForChannel(chName, countryZone)
             }
-            val provider = when (confidence) {
-                ChannelConfidence.INFERRED -> "Typical broadcaster"
-                ChannelConfidence.USER_PLAYLIST -> detectedProvider
-                ChannelConfidence.CONFIRMED -> detectedProvider
+            val provider = if (isForeign) {
+                "Other Playlist Feed"
+            } else {
+                when (confidence) {
+                    ChannelConfidence.INFERRED -> "Typical broadcaster"
+                    ChannelConfidence.USER_PLAYLIST -> detectedProvider
+                    ChannelConfidence.CONFIRMED -> detectedProvider
+                }
             }
             val quality = when {
                 lower.contains("4k") || lower.contains("uhd") || lower.contains("ultra") -> "4K UHD"
@@ -3857,8 +3878,9 @@ class MatchCenterEnricher(
                 qualityBadge = quality,
                 commentaryInfo = "",
                 satelliteInfo = "",
-                isPrimaryBroadcaster = index == 0,
-                confidence = confidence
+                isPrimaryBroadcaster = !isForeign && index == firstNonForeignIndex,
+                confidence = confidence,
+                isForeignBackup = isForeign
             )
         }
     }

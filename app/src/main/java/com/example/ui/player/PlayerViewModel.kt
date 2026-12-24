@@ -556,7 +556,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                 durationMs = dur
             )
             if (stream.id > 0L) {
-                repository.updatePlaybackPosition(stream.id, pos)
+                repository.updatePlaybackPosition(stream.id, pos, dur.coerceAtLeast(0L))
             }
         }
     }
@@ -1032,11 +1032,13 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     init {
         val persistedPrefs = PlayerTrackManager.readTrackPreferences(playerPrefs, subtitlePrefs)
         val persistedBuffer = PlayerTrackManager.readBufferProfile(playerPrefs)
+        val persistedSubtitleScale = PlayerTrackManager.readSubtitleScaleFactor(playerPrefs)
         _uiState.value = _uiState.value.copy(
             preferredAudioLanguageCode = persistedPrefs.preferredAudioLanguage,
             lastSelectedSubtitleLanguageCode = persistedPrefs.preferredSubtitleLanguage,
             subtitlesEnabled = persistedPrefs.subtitlesEnabled,
-            bufferProfile = persistedBuffer
+            bufferProfile = persistedBuffer,
+            subtitleScaleFactor = persistedSubtitleScale
         )
         syncInitialSystemVolume()
     }
@@ -1761,7 +1763,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                         durationMs = dur
                     )
                     if (s.id > 0L) {
-                        repository.updatePlaybackPosition(s.id, clamped)
+                        repository.updatePlaybackPosition(s.id, clamped, dur.coerceAtLeast(0L))
                     }
                 }
             }
@@ -2084,7 +2086,17 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun setSubtitleScaleFactor(scale: Float) {
-        _uiState.value = _uiState.value.copy(subtitleScaleFactor = scale.coerceIn(0.8f, 1.5f))
+        val saved = PlayerTrackManager.saveSubtitleScaleFactor(playerPrefs, scale)
+        _uiState.value = _uiState.value.copy(subtitleScaleFactor = saved)
+    }
+
+    fun stepSubtitleScaleFactor(delta: Float) {
+        val target = ((_uiState.value.subtitleScaleFactor + delta) * 100f).roundToInt() / 100f
+        setSubtitleScaleFactor(target)
+    }
+
+    fun resetSubtitleScaleFactor() {
+        setSubtitleScaleFactor(PlayerTrackManager.DEFAULT_SUBTITLE_SCALE)
     }
 
     /**
@@ -2592,6 +2604,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             } else if (group.type == C.TRACK_TYPE_TEXT) {
+                val streamLangHint = WyzieSubtitleService.extractMediaHints(
+                    _uiState.value.currentStream?.name.orEmpty()
+                ).detectedLanguageTag?.let { tag ->
+                    PlayerTrackManager.formatTrackLanguageDisplay(tag)
+                        .takeIf { it != PlayerTrackManager.UNKNOWN_LANGUAGE_LABEL }
+                }
                 for (tIndex in 0 until group.length) {
                     if (!group.isTrackSupported(tIndex)) continue
                     val format = group.getTrackFormat(tIndex)
@@ -2602,7 +2620,12 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                             !it.equals("und", ignoreCase = true) &&
                             !it.equals("unknown", ignoreCase = true)
                     }
-                    val label = rawLabel ?: "Subtitle ${subtitleList.size + 1} ($displayLang)"
+                    val displayQualifier = if (displayLang == PlayerTrackManager.UNKNOWN_LANGUAGE_LABEL && streamLangHint != null) {
+                        "Likely $streamLangHint"
+                    } else {
+                        displayLang
+                    }
+                    val label = rawLabel ?: "Subtitle ${subtitleList.size + 1} ($displayQualifier)"
                     subtitleList.add(
                         TrackItem(
                             id = format.id ?: "$gIndex-$tIndex",

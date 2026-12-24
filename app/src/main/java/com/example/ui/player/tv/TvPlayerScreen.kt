@@ -432,6 +432,9 @@ fun TvPlayerScreen(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
                     )
+                    subtitleView?.setFractionalTextSize(
+                        androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
+                    )
                 }
             },
             update = { pv ->
@@ -444,6 +447,9 @@ fun TvPlayerScreen(
                     AspectRatioMode.RATIO_16_9 -> AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH
                     AspectRatioMode.ZOOM -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                 }
+                pv.subtitleView?.setFractionalTextSize(
+                    androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
+                )
             },
             onRelease = { pv ->
                 pv.player = null
@@ -476,7 +482,8 @@ fun TvPlayerScreen(
                 Text(
                     text = activeCue,
                     color = Color.White,
-                    fontSize = (20f * uiState.subtitleScaleFactor).sp,
+                    fontSize = (22f * uiState.subtitleScaleFactor).sp,
+                    lineHeight = (28f * uiState.subtitleScaleFactor).sp,
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
@@ -1245,7 +1252,10 @@ fun TvPlayerScreen(
             },
             onAdjustSyncOffset = { delta -> viewModel.adjustSubtitleSyncOffset(delta) },
             onResetSyncOffset = { viewModel.resetSubtitleSyncOffset() },
-            onSelectScaleFactor = { scale -> viewModel.setSubtitleScaleFactor(scale) }
+            onSelectScaleFactor = { scale -> viewModel.setSubtitleScaleFactor(scale) },
+            onSearchCustom = { query, season, episode ->
+                viewModel.searchOnlineSubtitles(query, season, episode)
+            }
         )
 
         TvEpisodeDrawer(

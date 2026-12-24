@@ -59,8 +59,8 @@ class M3uScaleAndReleaseV2192Test {
     @Test
     fun gradleProperties_declaresVersion47And2_19_2_andZeroStaleV2191Pins() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=47"))
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.19.2"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=48"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3"))
 
         val staleCode = "SETPLAY_VERSION_CODE=" + "46"
         val staleName = "SETPLAY_VERSION_NAME=" + "2.19.1"

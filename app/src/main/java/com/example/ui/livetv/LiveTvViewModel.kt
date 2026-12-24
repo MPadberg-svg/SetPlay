@@ -554,6 +554,19 @@ class LiveTvViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun removeFromRecentlyWatched(stream: StreamEntity) {
+        viewModelScope.launch(Dispatchers.IO) {
+            repository.removeFromRecentlyWatched(stream.id)
+        }
+    }
+
+    fun clearRecentlyWatched() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val playlistId = repository.getActivePlaylistOnce()?.id ?: return@launch
+            repository.clearRecentlyWatchedLive(playlistId)
+        }
+    }
+
     private data class ChannelQueryParams(
         val playlistId: Long?,
         val selectedCategory: CategoryWithCount?,

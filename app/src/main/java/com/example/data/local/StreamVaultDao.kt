@@ -367,6 +367,15 @@ interface StreamDao {
     @Query("UPDATE streams SET lastPositionMs = :positionMs, watchHistoryTimestamp = :timestamp WHERE id = :id")
     suspend fun updatePlaybackPosition(id: Long, positionMs: Long, timestamp: Long)
 
+    @Query("UPDATE streams SET watchHistoryTimestamp = 0, lastPositionMs = 0 WHERE id = :id")
+    suspend fun clearWatchHistoryForStream(id: Long)
+
+    @Query("UPDATE streams SET watchHistoryTimestamp = 0, lastPositionMs = 0 WHERE playlistId = :playlistId AND streamType = :streamType AND canonicalGroupKey = :canonicalGroupKey AND canonicalGroupKey != ''")
+    suspend fun clearWatchHistoryForCanonicalGroup(playlistId: Long, streamType: String, canonicalGroupKey: String)
+
+    @Query("UPDATE streams SET watchHistoryTimestamp = 0 WHERE playlistId = :playlistId AND streamType = 'live' AND watchHistoryTimestamp > 0")
+    suspend fun clearLiveWatchHistoryForPlaylist(playlistId: Long)
+
     @Query("SELECT * FROM streams WHERE playlistId = :playlistId AND streamType = 'live' AND categoryId = :categoryId ORDER BY name ASC LIMIT 120")
     suspend fun getSiblingLiveChannels(playlistId: Long, categoryId: String): List<StreamEntity>
 
@@ -1560,6 +1569,9 @@ interface TitleUserStateDao {
         playlistId: Long,
         titleKey: String
     ): List<TitleUserStateEntity>
+
+    @Query("UPDATE title_user_state SET lastPositionMs = 0, watchHistoryTimestamp = 0 WHERE playlistId = :playlistId AND streamType = :streamType AND titleKey = :titleKey")
+    suspend fun clearWatchProgress(playlistId: Long, streamType: String, titleKey: String)
 
     @Query("DELETE FROM title_user_state WHERE playlistId = :playlistId")
     suspend fun deleteByPlaylist(playlistId: Long)

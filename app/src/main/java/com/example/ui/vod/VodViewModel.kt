@@ -1870,6 +1870,12 @@ class VodViewModel internal constructor(
         }
     }
 
+    fun removeFromContinueWatching(stream: StreamEntity) {
+        viewModelScope.launch(kotlinx.coroutines.Dispatchers.IO) {
+            repository.removeFromContinueWatching(stream)
+        }
+    }
+
     private fun extractPrimaryGenreKeyword(genresRaw: String): String {
         return genresRaw
             .split(Regex("[,/|•]+"))

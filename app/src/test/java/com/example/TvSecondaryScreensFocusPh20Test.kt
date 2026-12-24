@@ -142,9 +142,9 @@ class TvSecondaryScreensFocusPh20Test {
 
         val gradleProps = readProjectFile("../gradle.properties", "gradle.properties")
         assertTrue(
-            "Expected gradle.properties to declare 47 / 2.19.2",
-            gradleProps.contains("SETPLAY_VERSION_CODE=47") &&
-                gradleProps.contains("SETPLAY_VERSION_NAME=2.19.2")
+            "Expected gradle.properties to declare 48 / 2.19.3",
+            gradleProps.contains("SETPLAY_VERSION_CODE=48") &&
+                gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3")
         )
     }
 }

@@ -139,7 +139,7 @@ class XtreamExpirationAndInfoChannelPh35Test {
         assertTrue(panelHostSrc.contains("Color.Black.copy(alpha = 0.58f)"))
 
         val gradleProps = resolveProjectFile("gradle.properties").readText()
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=47"))
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.19.2"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=48"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3"))
     }
 }
