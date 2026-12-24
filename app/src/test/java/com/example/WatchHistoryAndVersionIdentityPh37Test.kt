@@ -47,7 +47,7 @@ class WatchHistoryAndVersionIdentityPh37Test {
             streamDao = db.streamDao(),
             epgDao = db.epgDao(),
             parentalDao = db.parentalSettingsDao(),
-            vodGroupDao = db.vodCatalogGroupDao(),
+            vodGroupDao = db.vodGroupDao(),
             database = db,
             appContext = context
         )
