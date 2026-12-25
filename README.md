@@ -1,177 +1,233 @@
+<div align="center">
+
 # SetPlay
 
-Dual-Edition Android Phone & Android TV IPTV Cinema & Live Football Companion engineered for 250K+ Xtream catalogs.
+### Dual-Edition Android Phone & Android TV IPTV Cinema & Live Football Companion
 
-[![Dual-APK Release](https://img.shields.io/github/actions/workflow/status/MPadberg-svg/SetPlay/android-apk-release.yml?label=Dual-APK%20Release&logo=githubactions&logoColor=white)](https://github.com/MPadberg-svg/SetPlay/actions/workflows/android-apk-release.yml)
-[![Daily Cloud Index](https://img.shields.io/github/actions/workflow/status/MPadberg-svg/SetPlay/update-popularity-index.yml?label=Daily%20Cloud%20Index&logo=githubactions&logoColor=white)](https://github.com/MPadberg-svg/SetPlay/actions/workflows/update-popularity-index.yml)
-[![Download SetPlay-Phone.apk](https://img.shields.io/badge/Download-SetPlay--Phone.apk-14919B?logo=android&logoColor=white)](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-Phone.apk)
-[![Download SetPlay-TV.apk](https://img.shields.io/badge/Download-SetPlay--TV.apk-FFB800?logo=androidtv&logoColor=black)](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-TV.apk)
+Engineered for **250K+ Xtream & M3U catalogs**, real-time **KickOff match intelligence**, **Media3 4K playback**, and **zero-cloud encrypted LAN Sync v3**.
 
-![Kotlin 2.2.10](https://img.shields.io/badge/Kotlin-2.2.10-7F52FF?logo=kotlin&logoColor=white)
-![Jetpack Compose](https://img.shields.io/badge/Jetpack%20Compose-BOM%202024.09.00-4285F4?logo=jetpackcompose&logoColor=white)
-![Room 2.7.0](https://img.shields.io/badge/Room-2.7.0%20(v13)-3DDC84?logo=android&logoColor=black)
-![Media3 1.5.1](https://img.shields.io/badge/Media3-1.5.1-0F9D58?logo=googleplay&logoColor=white)
-![WorkManager 2.10.0](https://img.shields.io/badge/WorkManager-2.10.0-4285F4?logo=android&logoColor=white)
-![Android SDK](https://img.shields.io/badge/Android%20SDK-Min%2024%20%7C%20Target%2036-34A853?logo=android&logoColor=white)
+<p>
+  <a href="https://github.com/MPadberg-svg/SetPlay/releases/latest">
+    <img src="https://img.shields.io/badge/Release-v2.20.0-FFB800?style=for-the-badge&logo=github&logoColor=black" alt="Release v2.20.0" />
+  </a>
+  <a href="https://github.com/MPadberg-svg/SetPlay/actions/workflows/android-apk-release.yml">
+    <img src="https://img.shields.io/github/actions/workflow/status/MPadberg-svg/SetPlay/android-apk-release.yml?style=for-the-badge&label=Dual-APK%20CI&logo=githubactions&logoColor=white" alt="Dual-APK CI" />
+  </a>
+  <a href="https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-Phone.apk">
+    <img src="https://img.shields.io/badge/Download-SetPlay--Phone.apk-14919B?style=for-the-badge&logo=android&logoColor=white" alt="Download Phone APK" />
+  </a>
+  <a href="https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-TV.apk">
+    <img src="https://img.shields.io/badge/Download-SetPlay--TV.apk-0F172A?style=for-the-badge&logo=androidtv&logoColor=FFB800" alt="Download TV APK" />
+  </a>
+</p>
+
+<p>
+  <img src="https://img.shields.io/badge/Kotlin-2.0.21-7F52FF?logo=kotlin&logoColor=white" alt="Kotlin 2.0.21" />
+  <img src="https://img.shields.io/badge/Jetpack%20Compose-BOM%202024.09.00-4285F4?logo=jetpackcompose&logoColor=white" alt="Jetpack Compose" />
+  <img src="https://img.shields.io/badge/Media3-1.8.0-0F9D58?logo=googleplay&logoColor=white" alt="Media3 1.8.0" />
+  <img src="https://img.shields.io/badge/Room-2.6.1%20(Schema%20v15)-3DDC84?logo=android&logoColor=black" alt="Room v15" />
+  <img src="https://img.shields.io/badge/WorkManager-2.10.0-4285F4?logo=android&logoColor=white" alt="WorkManager 2.10.0" />
+  <img src="https://img.shields.io/badge/Android%20SDK-Min%2024%20%7C%20Target%2035-34A853?logo=android&logoColor=white" alt="Android SDK 24-35" />
+  <img src="https://img.shields.io/badge/Unit%20%26%20Robolectric-100%20Test%20Suites-00C853?logo=junit5&logoColor=white" alt="100 Test Suites" />
+</p>
+
+<p>
+  <a href="#-screenshots">Screenshots</a> ·
+  <a href="#-dual-edition-architecture">Phone vs. TV</a> ·
+  <a href="#-highlights">Highlights</a> ·
+  <a href="#-encrypted-lan-sync-v3">Sync v3</a> ·
+  <a href="#-architecture">Architecture</a> ·
+  <a href="#-build--development">Build &amp; CI</a>
+</p>
+
+</div>
 
 ---
 
-## Download & Dual-Edition Architecture
+## 📸 Screenshots
 
-SetPlay compiles from a single codebase into two target-specific APKs selected at build time via `-PSETPLAY_TARGET` and exposed to runtime UI shells through `BuildConfig.DEVICE_EDITION` (`EditionResolver`).
+### Mobile Experience — KickOff, Live TV, Cinema Vault & LAN Sync
 
-| Capability | `SetPlay-Phone.apk` (`-PSETPLAY_TARGET=PHONE`) | `SetPlay-TV.apk` (`-PSETPLAY_TARGET=TV`) |
+<table>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_kickoff_slate.jpg" alt="KickOff Match Slate" width="100%" /><br />
+      <sub><b>KickOff Match Slate</b><br/>Regional broadcaster pills &amp; match reminders</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_match_center.jpg" alt="Match Center Overview" width="100%" /><br />
+      <sub><b>5-Tab Match Center</b><br/>Standings intelligence &amp; verified regional rights</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_live_tv_pip.jpg" alt="Live TV with Floating Mini-Player" width="100%" /><br />
+      <sub><b>Live TV &amp; Floating Mini-Player</b><br/>Instant bouquet filtering with live PiP</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_series_hub.jpg" alt="Series Cinema Hub" width="100%" /><br />
+      <sub><b>Cinema Hub &amp; Multi-Version Grouping</b><br/>Deduplicated titles with version badges</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_series_vault.jpg" alt="Series Details Vault" width="100%" /><br />
+      <sub><b>Series Vault</b><br/>Multi-language edition pills &amp; episode queue</sub>
+    </td>
+    <td align="center" width="33%">
+      <img src="docs/screenshots/phone_tv_sync.jpg" alt="Phone to TV Encrypted Sync" width="100%" /><br />
+      <sub><b>Phone ↔ TV Encrypted Sync v3</b><br/>QR camera pairing &amp; live capability diagnostics</sub>
+    </td>
+  </tr>
+</table>
+
+### Built-In Media3 Player — Hold-to-Speed, Smart Subtitles & Multi-Source Switching
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/phone_player_speed.jpg" alt="Hold-and-Slide Playback Speed Boost" width="100%" /><br />
+      <sub><b>Hold-and-Slide Speed Boost (1.25×–3.0×)</b><br/>Right-side long-press with 0.25× tactile detents &amp; instant release</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/phone_player_subtitles.jpg" alt="Online Subtitles Best Match Panel" width="100%" /><br />
+      <sub><b>Smart Online Subtitles</b><br/>Episode-locked confidence ranking, release metadata &amp; 75%–175% scale</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/phone_live_sources.jpg" alt="Live TV 4K and FHD Source Switcher" width="100%" /><br />
+      <sub><b>Live Multi-Source Switcher</b><br/>One-tap 4K UHD / 1080p FHD backup feed switching</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/phone_player_settings.jpg" alt="Player Settings Glass Overlay" width="100%" /><br />
+      <sub><b>Obsidian Glass Player Settings</b><br/>Sleep timer, aspect ratio &amp; sensor auto-rotate lock</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 📱📺 Dual-Edition Architecture
+
+SetPlay compiles from a single Kotlin codebase into two purpose-built APKs selected at build time via `-PSETPLAY_TARGET` and routed at runtime through `BuildConfig.DEVICE_EDITION` (`EditionResolver`). Each edition owns its own ergonomics without compromising shared data.
+
+| Capability | `SetPlay-Phone.apk` (`PHONE`) | `SetPlay-TV.apk` (`TV`) |
 | :--- | :--- | :--- |
-| **Target Devices** | Android Phones, Tablets & Foldables (API 24+) | Android TV, Google TV & Fire TV (API 24+) |
-| **Manifest Config** | Launcher label `SetPlay`, orientation `unspecified` | Launcher label `SetPlay TV`, orientation `sensorLandscape` |
-| **Navigation Shell** | Touch-first UI with floating "Liquid Prism Beam" morphing pill dock | 10-foot Collapsible Prism Glass Rail (`74dp <-> 236dp` expand-on-focus) with D-Pad focus rings |
-| **Version Picker** | Modal bottom sheet for switching audio/language/quality editions | Right-side D-Pad-navigable Version Drawer |
-| **Playback UX** | Draggable Picture-in-Picture (PiP) & touch swipe gestures | In-player Live TV Channel Zapper overlay & 2-stage Back exit guard |
-| **Phone ↔ TV Sync** | Encrypted Sync v2 Companion (ECDH P-256 + AES-256-GCM, 90s Crockford Base32 pairing, HLC delta sync, cast & zap) | Auto-started TV Sync Host (HTTP bootstrap + encrypted v2 WebSocket, NSD `_setplay._tcp`, parental lock gate & on-TV account confirmation) |
-| **Direct Release** | [Download `SetPlay-Phone.apk`](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-Phone.apk) | [Download `SetPlay-TV.apk`](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-TV.apk) |
-
-### Installation
-
-- **Phone & Tablet**: Download [`SetPlay-Phone.apk`](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-Phone.apk), enable installation from your browser or file manager if prompted, and install.
-- **Android TV / Google TV / Fire TV**: Transfer [`SetPlay-TV.apk`](https://github.com/MPadberg-svg/SetPlay/releases/latest/download/SetPlay-TV.apk) via *Downloader*, *Send Files to TV*, or `adb install SetPlay-TV.apk`, then launch **SetPlay TV** from the TV home screen.
+| **Target Hardware** | Android Phones, Tablets &amp; Foldables (API 24+) | Android TV, Google TV &amp; Fire TV (API 24+) |
+| **Navigation & Input** | Touch-first floating pill nav, gesture zones, camera QR scanner | 10-foot D-Pad focus architecture, Leanback launcher banner, remote shortcuts |
+| **KickOff Football** | Full 5-tab Match Center (Overview, Lineups, Stats, Table &amp; H2H, TV Guide), My Teams, reminders | Streamlined 7-day `TvSevenDayDateStrip`, 1-click `OK` direct regional broadcast playback |
+| **Media3 Player** | Hold-and-slide `1.25×–3.0×` VOD speed boost, brightness/volume edge swipes, pinch zoom, PiP, auto-rotate | 10-foot D-Pad OSD, channel number zapper, right-side translucent drawers, automatic TV Host server |
+| **Phone ↔ TV Sync v3** | Companion controller, QR/manual pairing, live remote &amp; delta sync | Always-ready LAN host (`_setplay._tcp.`), multi-phone per-device AES-GCM keys, rollback-safe stream switching |
 
 ---
 
-## Enterprise Catalog Engine, Sorting & Smart Sync (V17)
+## ✨ Highlights
 
-### 3-Level Movie Organization
+### 🎬 Multi-Format IPTV Engine (250K+ Catalog Scale)
 
-1. **Level 1 — Lossless Duplicate Versions**: An O(N) Union-Find grouping pass bridges duplicate provider feeds using TMDb ID, a zero-regex TMDb poster hash parser, and normalized `(cleanTitle, year)` keys. 100% of provider `streamId` entries are preserved; only multi-version groups are materialized into the `vod_group_members` join table. Representative selection uses pre-compiled language regexes with deterministic priority (`English > Arabic > French > Multi-Sub > Unmarked Latin`), while the Version Picker organizes all editions by Language, Quality, and Container.
-2. **Level 2 — Official Movie Franchises & Collections**: Independent installments (e.g., *James Bond*, *Mission: Impossible*, *Harry Potter*, *Lord of the Rings*) remain distinct catalog titles linked via `vod_collections`. Collections support **Release Order**, **Newest**, and **Top Rated** sorting plus an in-dossier franchise rail backed by a built-in offline seed of 25 iconic franchises and daily cloud collections from `docs/collections_index.json`.
-3. **Level 3 — Standalone Movies**: Unmatched single-edition movies stay ungrouped with zero false-positive merging.
+- **Unified Source Adapters (`IptvSourceAdapter`):** First-class support for **Xtream Codes API**, **M3U / M3U8 URLs** (including `.m3u.gz` and `Windows-1256` / `ISO-8859-1` charsets), and **Local SAF M3U Files** with disk-spooled NDJSON streaming (`m3u_spool_*.ndjson`) for flat-memory ingestion.
+- **3-Level Cinema Organization:** Automatic Union-Find multi-version title deduplication (`TitleIdentityEngine`), franchise/collection grouping, and zero-cost Inverted Cloud Ranking (`docs/popularity_index.json` + `docs/collections_index.json`).
+- **Watch History & Multi-Version Identity:** Real playback duration persistence, `>= 92%` auto-complete, compact version/language/quality badges on Continue Watching cards, and atomic history removal without losing favorites or catalog items.
 
-### Inverted Cloud Ranking ($0/month, Privacy-First)
+### ⚽ KickOff Live Football Intelligence
 
-- A daily GitHub Actions job runs `scripts/build_popularity_index.py` to publish `docs/popularity_index.json` and `docs/collections_index.json` via GitHub Pages.
-- `GlobalPopularityIndexManager` and `GlobalCollectionsIndexManager` fetch these static indices with 24-hour ETag conditional caching and match them locally on-device against the user's synced catalog.
-- No user playlists, M3U URLs, or Xtream credentials ever leave the device.
+- **Regional Broadcaster Priority:** Country-zone-aware channel ranking (`UserZoneRegistry`), bracketed ISO-date stale PPV rejection, and clear visual separation between confirmed regional feeds, typical competition rights, and non-regional playlist backups.
+- **Hybrid Edge + Static Schedule Window:** Powered by a lightweight Cloudflare Worker edge proxy (`cloudflare-worker/`) and GitHub Actions scheduled snapshots (`docs/kickoff/schedule_window.json`) with DST-safe timezone conversion (`KickoffTimeEngine`).
 
-### Playback-Safe Single-Queue Smart Sync
+### 🎞️ Media3 1.8.0 Cinema Player
 
-- **Serialized Execution**: `CatalogSyncScheduler` coordinates all `LIVE`, `SERIES`, and `MOVIE` refreshes through a single serialized WorkManager queue (`CatalogSyncWorker`) and a global `catalogProcessingMutex`, preventing overlapping syncs from competing for CPU or SQLite locks.
-- **Zero-Regex Fast Path**: `XtreamClient` computes a streaming FNV-1a `metadataHash` for every catalog entry. Unchanged items short-circuit before regex normalization or SQLite writes.
-- **Non-Destructive Incremental Diffs**: `CatalogDiffEngine` applies in-place metadata updates so user favorites, watch history, and playback resume positions remain intact, enforces a 50% safe-removal guard against truncated upstream payloads, and persists checkpoint progress in `SyncSectionStateEntity` for crash recovery.
-- **Background Update Checks**: `CatalogUpdateCheckWorker` runs a configurable 12-hour lightweight check before scheduling full diffs.
-- **Network & Resource Isolation**: Dedicated `playbackOkHttpClient` and `syncOkHttpClient` pools paired with `PlaybackResourceGovernor` throttle background sync work whenever ExoPlayer is actively streaming.
-
-### High-Scale Storage (Room v13)
-
-- SQLite runs in WAL mode with `PRAGMA busy_timeout` configured, explicit non-destructive schema migrations (`v3 → v13`), KSP-exported schema JSONs (`app/schemas/`), and a scoped destructive fallback strictly limited to legacy `v1–v2` installs.
-- Dedicated `playback_progress` and `sync_delta_records` tables decouple high-frequency player resume writes and HLC sync logs from bulk catalog tables.
-- Full-text search uses Room FTS4 virtual tables; catalog shelves and "See All →" views use keyset cursor pagination for constant-time deep scrolling across 250K+ entries.
-- Stage 2 catalog diffs commit atomically in a single Room transaction to prevent partial UI states.
+- **Hold-and-Slide Speed Boost (Phone VOD):** Long-press the right side of Movies or Series to temporarily boost playback (`2.0×` default), slide horizontally across `1.25×–3.0×` in `0.25×` tactile detents, and release to restore your exact base speed — gated against Live TV and Android `WindowInsets.systemGestures`.
+- **Smart Online Subtitles Overhaul:** Episode-locked Wyzie/SubDL search with IPTV prefix/release parsing (`extractMediaHints`), multi-signal confidence ranking, persisted `75%–175%` font scaling wired to both Media3 `SubtitleView` and Compose overlays, and IME-safe search panels.
 
 ---
 
-## Core Product Modules
+## 🔐 Encrypted LAN Sync v3
 
-- **KickOff Arena & Match Center**: Multi-source live fixture and score aggregation (`API-Football`, `Football-Data.org`, `SportAPI.ai`, `TheSportsDB`, `ESPN`) with quota guards (`KickoffSourceMonitor`), regional broadcast zone and timezone mapping (`UserCountryZone`), automatic Live TV playlist channel matching, and a 2D tactical pitch for lineups and match stats.
-- **Media3 Player HUD & Triple-Engine Subtitles**: ExoPlayer (`Media3 1.5.1`) HUD with 1-tap multi-feed quality switching (`4K UHD`, `FHD`, `HD`, `SD`), 15-minute halftime timer, audio boost, and parallel subtitle resolution across **Wyzie**, **SubDL** (5 MB-bounded in-memory `.zip` → `.srt` extraction with sandboxed cache reads & 64-entry LRU cache), and **OpenSubtitles v3** with live offset and font-scale controls.
-- **Encrypted Phone ↔ TV Sync v2**: LAN HTTP bootstrap + encrypted Sync v2 WebSocket transport using ephemeral ECDH P-256 key exchange and AES-256-GCM authenticated frames, 90-second Crockford Base32 pairing codes with brute-force lockout, Hybrid Logical Clock (HLC) delta synchronization, parental lock enforcement on remote playback, and on-TV confirmation before importing playlists/accounts.
-- **Security & Privacy**: Cached Android Keystore AES-GCM encryption at rest for saved Xtream credentials (`SecurityManager`), sensitive credential/token redaction in diagnostic logs (`SetPlayLog`), multi-layer adult content filtering, and persisted Parental PIN lock with lockout protection.
+Zero external cloud servers. Zero third-party accounts. Phone and TV synchronize directly over your home Wi-Fi using **ECDH key exchange + AES-GCM encrypted WebSockets**, **Hybrid Logical Clocks (HLC)**, and **capability negotiation**:
+
+```mermaid
+flowchart LR
+    Phone["SetPlay Phone<br/>(Controller · Edition: PHONE)"]
+    TV["SetPlay TV<br/>(LAN Host · Edition: TV)"]
+    Phone -- "1. NSD (_setplay._tcp. TXT: did, ws, pv=3)<br/>+ ECDH Pairing (Crockford 6-Char / QR)" --> TV
+    Phone <-- "2. Encrypted WebSocket (Per-Device AES-GCM Key)<br/>SYNC_HELLO Capability Negotiation" --> TV
+    Phone <-- "3. Paginated HLC Delta Sync + DELTA_ACK<br/>(400ms Debounced Live Push)" --> TV
+    Phone -- "4. Sequenced Remote Control<br/>(CMD_PLAY / PAUSE / SEEK / ROLLBACK)" --> TV
+```
+
+- **Capability-Driven Independence (`SyncCapabilities.kt` & `SyncCoordinator.kt`):** On connect, peers exchange a `SYNC_HELLO` frame advertising protocol version, edition, `installId`, supported navigation targets, and per-domain read/write permissions. TV advertises `kickoff.teams` as read-only and restricts match-day mirroring to `FORWARD_SEVEN_DAYS`, preventing simplified TV views from ever wiping Mobile data.
+- **Per-Device Multi-Key Trust Store:** Up to 5 paired phones connect/alternate seamlessly using individual ECDH-derived AES-GCM keys (`X-SetPlay-Device-Id` handshake header) with brute-force lockout and automatic DHCP IP recovery via NSD TXT records.
+- **Conflict-Free & Reinstall-Safe:** HLC clock-skew reception (`HybridLogicalClock.receive`), `originDeviceId` echo suppression, 30-day tombstones, 10-minute farthest-progress merge for watch state, and read-first bootstrap hydration on fresh installs.
 
 ---
 
-## Architecture & Project Structure
-
-For mandatory concurrency, finite-state-machine, priority, and lease/heartbeat invariants governing catalog synchronization, see **[`docs/TASK_ORCHESTRATION_RULES.md`](docs/TASK_ORCHESTRATION_RULES.md)**.
+## 🏗️ Architecture
 
 ```text
 SetPlay/
-├── app/
-│   ├── build.gradle.kts                     # Dual-edition (-PSETPLAY_TARGET=PHONE|TV), BuildConfig, Secrets plugin
-│   ├── schemas/                             # KSP-exported Room schema JSON snapshots (v13)
-│   └── src/
-│       ├── main/java/com/example/
-│       │   ├── MainActivity.kt              # Single-activity Compose host & edition shell router
-│       │   ├── data/
-│       │   │   ├── local/                   # StreamVaultDatabase (Room v13, WAL, FTS4, migrations v3→v13), StreamVaultDao
-│       │   │   ├── model/                   # Entities.kt (playback_progress, sync_delta_records), VodGroupingNormalizer
-│       │   │   ├── remote/                  # XtreamClient, XtreamDto, GlobalPopularityIndexManager,
-│       │   │   │                            # GlobalCollectionsIndexManager, WyzieSubtitleService
-│       │   │   ├── repository/              # IptvRepository, FootballRepository, MatchCenterModels,
-│       │   │   │                            # MatchClockEngine, InternationalRankingResolver,
-│       │   │   │                            # ProviderAuthorityEngine, KickoffSourceMonitor, UserCountryZone
-│       │   │   └── sync/                    # CatalogTaskOrchestrator, CatalogTaskStateMachine,
-│       │   │                                # CatalogSyncScheduler, CatalogSyncWorker, CatalogDiffEngine,
-│       │   │                                # CatalogUpdateCheckWorker, PlaybackResourceGovernor,
-│       │   │                                # SyncModels, TvSyncManager (Encrypted Sync v2 WS + HLC + _setplay._tcp)
-│       │   ├── ui/
-│       │   │   ├── components/              # Shared Prism glass components, Phone dock & TV rail
-│       │   │   ├── favorites/               # Saved Live TV, Movies & Series vault
-│       │   │   ├── home/                    # KickOff Arena & Match Center UI
-│       │   │   ├── livetv/                  # Live TV browser, 3-pane TV guide & channel zapper
-│       │   │   ├── parental/                # Parental PIN lock & content filter controls
-│       │   │   ├── player/                  # Media3 ExoPlayer HUD, subtitles & quality switcher
-│       │   │   ├── playlists/               # Xtream & M3U playlist onboarding/management
-│       │   │   ├── search/                  # FTS4 unified catalog search
-│       │   │   ├── sync/                    # Phone ↔ TV encrypted pairing & catalog sync status UI
-│       │   │   ├── theme/                   # Material 3 themes, typography & atmosphere tokens
-│       │   │   ├── viewmodel/               # Shared app & playback ViewModels
-│       │   │   └── vod/                     # Movies/Series shelves, collections, Version Picker & TV UX
-│       │   └── util/                        # EditionResolver/EditionPolicy, SecurityManager, SetPlayLog, StreamMetadataParser
-│       └── test/java/com/example/           # JUnit + Robolectric unit, Room migration, Sync v2 & Compose UI test suites
-├── docs/
-│   ├── TASK_ORCHESTRATION_RULES.md          # Mandatory Room SSOT, FSM, priority & lease orchestration rules
-│   ├── popularity_index.json                # Daily GitHub Pages global popularity index
-│   └── collections_index.json               # Daily GitHub Pages official movie collections index
-├── gradle/
-│   └── libs.versions.toml                   # Centralized Gradle version catalog
-├── scripts/
-│   └── build_popularity_index.py            # TMDb index generator for popularity & collections JSON
-└── .github/workflows/
-    ├── android-apk-release.yml              # Unit tests + Phone/TV APK build & GitHub Release publish
-    └── update-popularity-index.yml          # Daily 04:00 UTC cloud index builder
+├── app/src/main/java/com/example/
+│   ├── data/
+│   │   ├── local/          # Room v15 (StreamVaultDatabase, StreamVaultDao, migrations 13→15)
+│   │   ├── model/          # Entities, SyncSectionStateEntity, SyncDeltaRecordEntity
+│   │   ├── remote/         # Xtream API, M3U/XMLTV streaming parsers, WyzieSubtitleService, KickoffEdgeClient
+│   │   ├── repository/     # IptvRepository, FootballRepository, KickoffTimeEngine, MatchCenterModels
+│   │   └── sync/           # Sync v3 (TvSyncManager, SyncTransport, SyncCryptoEngine, SyncDeltaEngine,
+│   │                       #   SyncCapabilities, SyncCoordinator, SyncCommandProtocol, SyncPairingController)
+│   │                       # + CatalogTaskOrchestrator, CatalogDiffEngine, TitleIdentityEngine
+│   ├── player/             # Media3 1.8.0 PlaybackEngine, PlayerTrackManager, CatchupUrlResolver
+│   └── ui/
+│       ├── home/           # KickOff (Phone MatchCenterDialog + TV TvKickoffStadiumScreen)
+│       ├── livetv/         # Live TV bouquets, search, recent channels, EPG
+│       ├── vod/            # Movies & Series discovery hubs, Franchises, Continue Watching
+│       ├── player/         # Shared PlayerViewModel + Phone (GestureZones, HoldSpeed, Glass Panels) & TV shells
+│       ├── playlists/      # Multi-format IPTV Sources manager (Xtream, M3U URL, Local SAF)
+│       └── sync/           # TvSyncCompanionSheet, QR Scanner & Sync v3 Diagnostics Card
+├── app/schemas/            # Exported Room schemas (13.json, 14.json, 15.json)
+├── cloudflare-worker/      # Optional edge proxy for KickOff schedule & match intelligence
+├── scripts/                # CI Gradle normalizer + daily popularity & KickOff index builders
+└── .github/workflows/      # Dual-APK CI/CD release pipeline & automated daily index updates
 ```
 
 ---
 
-## Local Development, Testing & CI/CD
+## 🛠️ Build & Development
 
-### Prerequisites
+<details>
+<summary><b>Prerequisites & Local Gradle Commands</b></summary>
 
-- **JDK 17** (project compiles targeting `JavaVersion.VERSION_11`)
-- **Android SDK** (`compileSdk 36.1`, `minSdk 24`, `targetSdk 36`)
-
-### Build & Test Commands
+- JDK 17 (Kotlin JVM target 11)
+- Android SDK (`compileSdk 35`, `minSdk 24`, `targetSdk 35`)
 
 ```bash
-# Run the full JUnit + Robolectric suite (Room v13 migrations, Sync v2, Security, Union-Find, DiffEngine, Orchestrator, UI)
+# Run the full 100-suite JUnit + Robolectric test harness
 ./gradlew :app:testDebugUnitTest
 
-# Build the Phone & Tablet edition (default)
-./gradlew assembleDebug -PSETPLAY_TARGET=PHONE
+# Build SetPlay Phone & Tablet edition (default)
+./gradlew :app:assembleRelease -PSETPLAY_TARGET=PHONE
 
-# Build the Android TV / Google TV / Fire TV 10-foot edition
-./gradlew assembleDebug -PSETPLAY_TARGET=TV
+# Build SetPlay Android TV / Google TV / Fire TV edition
+./gradlew :app:assembleRelease -PSETPLAY_TARGET=TV
 ```
 
-### Release Versioning & Signed Packaging
+</details>
 
-- **SemVer + Monotonic `versionCode`**: Releases follow Semantic Versioning (`2.7.0` / next `2.8.0`) paired with a strictly monotonic Android `versionCode` configured centrally in `gradle.properties` (`SETPLAY_VERSION_CODE` / `SETPLAY_VERSION_NAME`).
-- **Signed R8 Release Packaging**: `.github/workflows/android-apk-release.yml` builds R8-minified, resource-shrunk release APKs when signing credentials (`KEYSTORE_BASE64`, `STORE_PASSWORD`, `KEY_PASSWORD`) are provided via GitHub Repository Secrets, with automatic debug-signed fallback when release signing secrets are omitted.
+<details>
+<summary><b>GitHub Actions CI/CD & Versioning</b></summary>
 
-### GitHub Actions Workflows
+- **Monotonic Release Versioning:** Controlled in `gradle.properties` via `SETPLAY_VERSION_CODE` and `SETPLAY_VERSION_NAME`.
+- **`android-apk-release.yml`:** Runs preflight validation, compiles and executes all 100 unit/Robolectric test suites, and assembles signed `SetPlay-Phone.apk` and `SetPlay-TV.apk` artifacts.
+- **`update-popularity-index.yml` & `update-kickoff-index.yml`:** Automated daily workflows keeping `docs/popularity_index.json`, `docs/collections_index.json`, and `docs/kickoff/schedule_window.json` fresh at $0/month.
 
-| Workflow | File | Triggers | Responsibility |
-| :--- | :--- | :--- | :--- |
-| **Build & Release SetPlay APK** | `.github/workflows/android-apk-release.yml` | Push (`**`, tags `v*`), PR (`main`, `master`), manual `workflow_dispatch` (`both` / `phone` / `tv`) | Runs `:app:testDebugUnitTest`, builds `SetPlay-Phone.apk` and `SetPlay-TV.apk` (with optional signed R8 release packaging via GitHub Secrets), uploads 90-day artifacts, and publishes to GitHub Releases. |
-| **Update Global Popularity Index** | `.github/workflows/update-popularity-index.yml` | Daily cron (`0 4 * * *` UTC), manual `workflow_dispatch` | Runs `python3 scripts/build_popularity_index.py` and commits updated `docs/popularity_index.json` and `docs/collections_index.json` to `main`. |
+</details>
 
-### Optional Secrets
+<details>
+<summary><b>Security & Privacy</b></summary>
 
-Both APKs build and run cleanly with **zero secrets configured** — unset keys fall back to safe placeholders via the Secrets Gradle Plugin (`2.0.1`), and core IPTV playback, KickOff free sources, and OpenSubtitles v3 remain functional. For optional enrichment in local `.env` or GitHub Repository Secrets:
+- IPTV credentials are encrypted at rest via `SecurityManager` and never logged in plaintext.
+- LAN Sync v3 uses ephemeral 90-second Crockford pairing codes, ECDH key exchange with fingerprint verification, per-device AES-GCM keys, and explicit user confirmation before importing any foreign IPTV source URL.
+- Local SAF M3U files (`M3U_LOCAL`) never leave the originating device.
 
-| Secret | Purpose |
-| :--- | :--- |
-| `TMDB_API_KEY` | TMDb movie/series metadata enrichment, external ID lookup, and `update-popularity-index.yml` index generation |
-| `API_FOOTBALL_KEY` | Official lineups, player cutouts, and match statistics (`v3.football.api-sports.io`) |
-| `FOOTBALL_DATA_KEY` | European and international fixtures and standings (`api.football-data.org/v4`) |
-| `WYZIE_API_KEY` | Wyzie multi-source subtitle search (`sub.wyzie.ru`) |
-| `SUBDL_API_KEY` | SubDL archive subtitle search (`api.subdl.com`) |
-| `SPORTAPI_AI_KEY` | Optional SportAPI.ai football data source (`SPORT_API_KEY` alias supported) |
+</details>
+
+---
+
+> **Disclaimer:** SetPlay is an independent IPTV media player and sports schedule companion. It does not provide, host, or distribute any media streams, playlists, or copyrighted content. Users must supply their own lawful Xtream Codes or M3U/M3U8 sources.
