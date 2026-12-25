@@ -138,7 +138,7 @@ class KickoffBroadcasterAccuracyPh38Test {
         assertTrue(dialogSrc.contains("OTHER PLAYLIST FEEDS (NON-REGIONAL)"))
 
         val gradleProps = resolveProjectFile("gradle.properties").readText()
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=48"))
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=49"))
+        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.20.0"))
     }
 }

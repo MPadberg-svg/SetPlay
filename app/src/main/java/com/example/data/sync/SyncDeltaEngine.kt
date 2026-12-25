@@ -53,6 +53,29 @@ data class HybridLogicalClock(
                 originDeviceId = localDeviceId
             )
         }
+
+        fun receive(
+            physicalNowMs: Long,
+            lastLocal: HybridLogicalClock?,
+            remote: HybridLogicalClock,
+            localDeviceId: String
+        ): HybridLogicalClock {
+            val localTs = lastLocal?.hlcTimestampMs ?: 0L
+            val remoteTs = remote.hlcTimestampMs
+            val nextTs = maxOf(physicalNowMs, localTs, remoteTs)
+            val nextCounter = when {
+                nextTs == localTs && nextTs == remoteTs ->
+                    maxOf(lastLocal?.hlcCounter ?: 0, remote.hlcCounter) + 1
+                nextTs == localTs -> (lastLocal?.hlcCounter ?: 0) + 1
+                nextTs == remoteTs -> remote.hlcCounter + 1
+                else -> 0
+            }
+            return HybridLogicalClock(
+                hlcTimestampMs = nextTs,
+                hlcCounter = nextCounter,
+                originDeviceId = localDeviceId
+            )
+        }
     }
 }
 
@@ -63,7 +86,8 @@ data class SyncDeltaPacket(
     val fromDeviceId: String,
     val sinceRevision: Long,
     val latestRevision: Long,
-    val entries: List<SyncDeltaRecordEntity>
+    val entries: List<SyncDeltaRecordEntity>,
+    val hasMore: Boolean = false
 ) {
     fun toJson(): JSONObject {
         val arr = JSONArray()
@@ -87,18 +111,21 @@ data class SyncDeltaPacket(
             put("sinceRevision", sinceRevision)
             put("latestRevision", latestRevision)
             put("entries", arr)
+            put("hasMore", hasMore)
         }
     }
 
     companion object {
         const val FRAME_KIND_REQ = "DELTA_SYNC_REQ"
         const val FRAME_KIND_BATCH = "DELTA_SYNC_BATCH"
+        const val FRAME_KIND_ACK = "DELTA_SYNC_ACK"
 
         fun fromJson(obj: JSONObject): SyncDeltaPacket? {
             val fromDeviceId = obj.optString("fromDeviceId", "").trim()
             if (fromDeviceId.isEmpty()) return null
             val sinceRevision = obj.optLong("sinceRevision", 0L).coerceAtLeast(0L)
             val latestRevision = obj.optLong("latestRevision", sinceRevision).coerceAtLeast(sinceRevision)
+            val hasMore = obj.optBoolean("hasMore", false)
             val arr = obj.optJSONArray("entries")
             val parsedEntries = mutableListOf<SyncDeltaRecordEntity>()
             if (arr != null) {
@@ -129,7 +156,44 @@ data class SyncDeltaPacket(
                 fromDeviceId = fromDeviceId,
                 sinceRevision = sinceRevision,
                 latestRevision = latestRevision,
-                entries = parsedEntries
+                entries = parsedEntries,
+                hasMore = hasMore
+            )
+        }
+    }
+}
+
+/**
+ * Receiver acknowledgment sent only after a [SyncDeltaPacket] batch has been persisted locally.
+ */
+data class SyncDeltaAck(
+    val fromDeviceId: String,
+    val ackedRevision: Long,
+    val appliedCount: Int = 0,
+    val skippedCount: Int = 0
+) {
+    fun toJson(): JSONObject {
+        return JSONObject().apply {
+            put("kind", SyncDeltaPacket.FRAME_KIND_ACK)
+            put("fromDeviceId", fromDeviceId)
+            put("ackedRevision", ackedRevision)
+            put("appliedCount", appliedCount)
+            put("skippedCount", skippedCount)
+        }
+    }
+
+    companion object {
+        fun fromJson(obj: JSONObject): SyncDeltaAck? {
+            val fromDeviceId = obj.optString("fromDeviceId", "").trim()
+            if (fromDeviceId.isEmpty()) return null
+            val ackedRevision = obj.optLong("ackedRevision", 0L).coerceAtLeast(0L)
+            val appliedCount = obj.optInt("appliedCount", 0).coerceAtLeast(0)
+            val skippedCount = obj.optInt("skippedCount", 0).coerceAtLeast(0)
+            return SyncDeltaAck(
+                fromDeviceId = fromDeviceId,
+                ackedRevision = ackedRevision,
+                appliedCount = appliedCount,
+                skippedCount = skippedCount
             )
         }
     }
@@ -303,22 +367,32 @@ object SyncDeltaEngine {
 
     /**
      * Builds an incremental [SyncDeltaPacket] containing ONLY records with `revision > sinceRevision`.
+     * Supports echo-loop suppression via [excludeOriginDeviceId] and cursor pagination via `hasMore`.
      */
     suspend fun buildOutgoingPacket(
         dao: SyncDeltaDao,
         localDeviceId: String,
         sinceRevision: Long,
-        limit: Int = DEFAULT_BATCH_LIMIT
+        limit: Int = DEFAULT_BATCH_LIMIT,
+        excludeOriginDeviceId: String? = null
     ): SyncDeltaPacket {
         val safeSince = sinceRevision.coerceAtLeast(0L)
-        val rawRows = dao.getDeltasSince(sinceRevision = safeSince, limit = limit)
-        val filtered = rawRows.filterNot { isDeviceLocalDeniedKey(it.recordKey) }
-        val latestRev = filtered.maxOfOrNull { it.revision } ?: safeSince
+        val safeLimit = limit.coerceAtLeast(1)
+        val rawRows = dao.getDeltasSince(sinceRevision = safeSince, limit = safeLimit + 1)
+        val hasMore = rawRows.size > safeLimit
+        val pageRows = rawRows.take(safeLimit)
+        val latestRev = pageRows.maxOfOrNull { it.revision } ?: safeSince
+        val excludedPeer = excludeOriginDeviceId?.trim().orEmpty()
+        val filtered = pageRows.filterNot { row ->
+            isDeviceLocalDeniedKey(row.recordKey) ||
+                (excludedPeer.isNotEmpty() && row.originDeviceId.equals(excludedPeer, ignoreCase = true))
+        }
         return SyncDeltaPacket(
             fromDeviceId = localDeviceId.trim(),
             sinceRevision = safeSince,
             latestRevision = latestRev,
-            entries = filtered
+            entries = filtered,
+            hasMore = hasMore
         )
     }
 

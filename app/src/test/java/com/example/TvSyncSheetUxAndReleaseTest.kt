@@ -38,8 +38,8 @@ class TvSyncSheetUxAndReleaseTest {
             versionCode >= 45
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.19.3 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3")
+            "Expected SETPLAY_VERSION_NAME=2.20.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.20.0")
         )
     }
 

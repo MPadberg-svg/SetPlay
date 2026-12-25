@@ -81,6 +81,7 @@ import okhttp3.Dispatcher
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
+import org.json.JSONObject
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -160,6 +161,11 @@ class IptvRepository(
     private val indexingScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val activeIndexJobs = ConcurrentHashMap<String, AtomicBoolean>()
     private val m3uSourceAdapter: M3uSourceAdapter = M3uSourceAdapter(syncOkHttpClient)
+
+    // PH-42: Decoupled Sync v3 delta producer hook (wired by MainViewModel)
+    @Volatile
+    var onLocalSyncDeltaEvent: (suspend (domain: String, recordKey: String, payloadJson: String, isDeleted: Boolean) -> Unit)? = null
+    private val lastWatchDeltaEmitMsByKey = ConcurrentHashMap<String, Long>()
 
     init {
         appContext?.let {
@@ -1897,8 +1903,24 @@ class IptvRepository(
 
     suspend fun toggleFavorite(streamId: Long, isFavorite: Boolean) {
         streamDao.toggleFavorite(streamId, isFavorite)
+        val stream = streamDao.getStreamByDbId(streamId)
+        if (stream != null && stream.streamId > 0L) {
+            val cleanWireType = stream.streamType.trim().lowercase(Locale.ROOT).ifBlank { "live" }
+            val deltaPayload = JSONObject()
+                .put("streamId", stream.streamId)
+                .put("streamType", stream.streamType)
+                .toString()
+            runCatching {
+                onLocalSyncDeltaEvent?.invoke(
+                    "FAVORITE",
+                    "fav:$cleanWireType:${stream.streamId}",
+                    deltaPayload,
+                    !isFavorite
+                )
+            }
+        }
         val userStateDao = database?.titleUserStateDao() ?: return
-        val stream = streamDao.getStreamByDbId(streamId) ?: return
+        if (stream == null) return
         val cleanType = stream.streamType.trim().lowercase(Locale.US)
         if (cleanType != "movie" && cleanType != "series") return
 
@@ -2000,7 +2022,7 @@ class IptvRepository(
         )
     }
 
-    suspend fun removeFromContinueWatching(stream: StreamEntity) {
+    suspend fun removeFromContinueWatching(stream: StreamEntity, emitSyncDelta: Boolean = true) {
         if (stream.id > 0L) {
             streamDao.clearWatchHistoryForStream(stream.id)
         }
@@ -2012,6 +2034,19 @@ class IptvRepository(
             val titleKey = resolveCanonicalTitleKeyForStream(stream)
             if (titleKey.isNotBlank()) {
                 database?.titleUserStateDao()?.clearWatchProgress(stream.playlistId, cleanType, titleKey)
+            }
+        }
+        if (emitSyncDelta && stream.streamId > 0L) {
+            val wireType = stream.streamType.trim().lowercase(Locale.ROOT).ifBlank { "movie" }
+            val recordKey = "resume:$wireType:${stream.streamId}"
+            lastWatchDeltaEmitMsByKey.remove(recordKey)
+            val deltaPayload = JSONObject()
+                .put("streamId", stream.streamId)
+                .put("streamType", stream.streamType)
+                .put("positionMs", 0L)
+                .toString()
+            runCatching {
+                onLocalSyncDeltaEvent?.invoke("RESUME", recordKey, deltaPayload, true)
             }
         }
     }
@@ -2044,7 +2079,8 @@ class IptvRepository(
         streamType: String,
         positionMs: Long,
         durationMs: Long,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        emitSyncDelta: Boolean = true
     ) {
         if (playlistId <= 0L || streamId <= 0L) return
         val normalizedType = streamType.trim().lowercase(Locale.ROOT).ifBlank { "vod" }
@@ -2062,6 +2098,31 @@ class IptvRepository(
                 updatedAtMs = nowMs
             )
         )
+
+        if (emitSyncDelta) {
+            val isCompleted = isPlaybackConsideredFinished(clampedPos, clampedDur)
+            val deltaKey = "resume:$normalizedType:$streamId"
+            val lastEmitMs = lastWatchDeltaEmitMsByKey[deltaKey]
+            val shouldEmit = isCompleted ||
+                clampedPos == 0L ||
+                lastEmitMs == null ||
+                (nowMs - lastEmitMs) >= 30_000L
+            if (shouldEmit) {
+                lastWatchDeltaEmitMsByKey[deltaKey] = nowMs
+                val payload = JSONObject()
+                    .put("streamId", streamId)
+                    .put("streamType", normalizedType)
+                    .put("positionMs", clampedPos)
+                    .put("durationMs", clampedDur)
+                    .put("isCompleted", isCompleted)
+                if (normalizedType.equals("series", ignoreCase = true)) {
+                    payload.put("episodeId", streamId)
+                }
+                runCatching {
+                    onLocalSyncDeltaEvent?.invoke("RESUME", deltaKey, payload.toString(), false)
+                }
+            }
+        }
 
         if (normalizedType == "movie" || normalizedType == "vod") {
             val userStateDao = database?.titleUserStateDao() ?: return

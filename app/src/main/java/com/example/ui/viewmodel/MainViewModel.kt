@@ -3,6 +3,7 @@ package com.example.ui.viewmodel
 import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.BuildConfig
 import com.example.data.local.StreamVaultDatabase
 import com.example.data.model.FavoriteTeamEntity
 import com.example.data.model.PlaylistEntity
@@ -34,16 +35,24 @@ import com.example.data.sync.PairedDeviceRecord
 import com.example.data.sync.RemoteControlCommand
 import com.example.data.sync.RemoteNavMirrorCommand
 import com.example.data.sync.RemotePlayCommand
+import com.example.data.sync.SyncCapabilityRegistry
 import com.example.data.sync.SyncCommandType
+import com.example.data.sync.SyncCoordinator
 import com.example.data.sync.SyncDeltaEngine
+import com.example.data.sync.SyncDomainHandler
+import com.example.data.sync.SyncDomainId
+import com.example.data.sync.SyncHelloFrame
 import com.example.data.sync.SyncPlaybackErrorCode
 import com.example.data.sync.SyncRole
 import com.example.data.sync.SyncSessionLifecycleState
 import com.example.data.sync.TransportConnectionState
 import com.example.data.sync.TvStateSnapshot
+import com.example.data.sync.SyncDiagnosticsState
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
 import com.example.data.sync.VaultSyncPayload
+import com.example.data.sync.formatSyncedDomainLabels
+import com.example.player.core.PlayerTrackManager
 import com.example.ui.home.KickoffUiPreferences
 import org.json.JSONObject
 import kotlinx.coroutines.Dispatchers
@@ -57,6 +66,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -357,6 +367,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val tvStateSnapshot: StateFlow<TvStateSnapshot> = tvSyncManager.tvStateSnapshot
     val tvSyncLifecycleState: StateFlow<SyncSessionLifecycleState> = tvSyncManager.lifecycleState
 
+    private val _syncDiagnostics = MutableStateFlow(SyncDiagnosticsState())
+    val syncDiagnostics: StateFlow<SyncDiagnosticsState> = _syncDiagnostics.asStateFlow()
+
     private val _pairedDevices = MutableStateFlow(tvSyncManager.pairingController.getPairedDevices())
     val pairedDevices: StateFlow<List<PairedDeviceRecord>> = _pairedDevices.asStateFlow()
 
@@ -379,6 +392,233 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val hlcLock = Any()
     private var lastLocalHlc: HybridLogicalClock? = null
 
+    private val localEditionName: String =
+        if (com.example.util.EditionResolver.resolveEdition(application) == com.example.util.SetPlayEdition.TV) {
+            "TV"
+        } else {
+            "PHONE"
+        }
+    @Volatile
+    private var lastKnownLocalMaxRevision: Long = 0L
+    @Volatile
+    private var pendingLivePushMinRevision: Long = Long.MAX_VALUE
+    @Volatile
+    private var suppressSubtitlePrefDelta: Boolean = false
+    @Volatile
+    private var lastAppliedRemoteSubtitleLang: String? = null
+    @Volatile
+    private var lastAppliedRemoteSubtitleScale: Float? = null
+
+    private val subtitlePrefs by lazy {
+        getApplication<Application>().getSharedPreferences(
+            com.example.ui.player.PlayerViewModel.SUBTITLE_PREFS_NAME,
+            android.content.Context.MODE_PRIVATE
+        )
+    }
+    private val playerPrefs by lazy {
+        getApplication<Application>().getSharedPreferences(
+            com.example.ui.player.PlayerViewModel.PLAYER_PREFS_NAME,
+            android.content.Context.MODE_PRIVATE
+        )
+    }
+    private val subtitlePrefChangeListener = android.content.SharedPreferences.OnSharedPreferenceChangeListener { prefs, key ->
+        if (suppressSubtitlePrefDelta) return@OnSharedPreferenceChangeListener
+        when (key) {
+            com.example.ui.player.PlayerViewModel.KEY_LAST_SUBTITLE_LANG -> {
+                val lang = prefs.getString(key, "").orEmpty().trim()
+                if (lang.isNotEmpty() && lang != lastAppliedRemoteSubtitleLang) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            recordSyncDeltaMutation(
+                                domain = SyncDeltaEngine.DOMAIN_PREFERENCE,
+                                recordKey = "pref:subtitle_lang",
+                                payloadJson = JSONObject().put("value", lang).toString(),
+                                isDeleted = false
+                            )
+                        }
+                    }
+                }
+            }
+            PlayerTrackManager.KEY_SUBTITLE_SCALE_FACTOR -> {
+                val scale = prefs.getFloat(key, PlayerTrackManager.DEFAULT_SUBTITLE_SCALE)
+                if (lastAppliedRemoteSubtitleScale == null || kotlin.math.abs(scale - (lastAppliedRemoteSubtitleScale ?: scale)) >= 0.001f) {
+                    viewModelScope.launch(Dispatchers.IO) {
+                        runCatching {
+                            recordSyncDeltaMutation(
+                                domain = SyncDeltaEngine.DOMAIN_PREFERENCE,
+                                recordKey = "pref:subtitle_scale",
+                                payloadJson = JSONObject().put("value", scale.toDouble()).toString(),
+                                isDeleted = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private val syncCoordinator: SyncCoordinator = SyncCoordinator(
+        handlers = listOf(
+            object : SyncDomainHandler {
+                override val domainId: String = SyncDomainId.LIBRARY_FAVORITES
+                override fun matchesRecord(record: SyncDeltaRecordEntity): Boolean =
+                    SyncDomainId.fromLegacyDomainAndKey(record.domain, record.recordKey) == domainId
+                override suspend fun applyRecord(record: SyncDeltaRecordEntity) {
+                    val activeId = (activePlaylist.value ?: repository.getActivePlaylistOnce())?.id ?: return
+                    val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull()
+                    val keyParts = record.recordKey.split(":")
+                    val providerStreamId = payloadObj?.optLong("streamId", 0L)?.takeIf { it > 0L }
+                        ?: keyParts.lastOrNull()?.toLongOrNull()
+                    if (providerStreamId != null && providerStreamId > 0L) {
+                        val localStream = database.streamDao().getStreamByProviderId(activeId, providerStreamId)
+                        if (localStream != null) {
+                            database.streamDao().toggleFavorite(localStream.id, !record.isDeleted)
+                        }
+                    }
+                }
+            },
+            object : SyncDomainHandler {
+                override val domainId: String = SyncDomainId.LIBRARY_WATCH_STATE
+                override fun matchesRecord(record: SyncDeltaRecordEntity): Boolean =
+                    SyncDomainId.fromLegacyDomainAndKey(record.domain, record.recordKey) == domainId
+                override suspend fun applyRecord(record: SyncDeltaRecordEntity) {
+                    val activeId = (activePlaylist.value ?: repository.getActivePlaylistOnce())?.id ?: return
+                    val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull()
+                    val keyParts = record.recordKey.split(":")
+                    val inferredType = payloadObj?.optString("streamType", "")?.trim().orEmpty()
+                        .ifBlank { keyParts.getOrNull(1).orEmpty() }
+                        .lowercase(Locale.ROOT)
+                    val providerStreamId = payloadObj?.optLong("streamId", 0L)?.takeIf { it > 0L }
+                        ?: payloadObj?.optLong("episodeId", 0L)?.takeIf { it > 0L }
+                        ?: keyParts.lastOrNull()?.toLongOrNull()
+                        ?: return
+                    if (providerStreamId <= 0L) return
+
+                    val isCompleted = payloadObj?.optBoolean("isCompleted", false) == true
+                    if (record.isDeleted || isCompleted) {
+                        val localStream = database.streamDao().getStreamByProviderId(activeId, providerStreamId)
+                        if (localStream != null) {
+                            repository.removeFromContinueWatching(localStream, emitSyncDelta = false)
+                        }
+                        return
+                    }
+
+                    val posMs = (payloadObj?.optLong("positionMs", payloadObj.optLong("lastPositionMs", 0L)) ?: 0L)
+                        .coerceAtLeast(0L)
+                    val durMs = (payloadObj?.optLong("durationMs", 0L) ?: 0L).coerceAtLeast(0L)
+                    val isSeries = inferredType == "series" || (payloadObj?.has("episodeId") == true)
+                    if (isSeries) {
+                        repository.saveEpisodePositionMs(activeId, providerStreamId, posMs)
+                        repository.savePlaybackProgressTick(
+                            playlistId = activeId,
+                            streamId = providerStreamId,
+                            streamType = "series",
+                            positionMs = posMs,
+                            durationMs = durMs,
+                            emitSyncDelta = false
+                        )
+                    } else {
+                        repository.savePlaybackProgressTick(
+                            playlistId = activeId,
+                            streamId = providerStreamId,
+                            streamType = "movie",
+                            positionMs = posMs,
+                            durationMs = durMs,
+                            emitSyncDelta = false
+                        )
+                        val localStream = database.streamDao().getStreamByProviderId(activeId, providerStreamId)
+                        if (localStream != null) {
+                            database.streamDao().updatePlaybackPosition(
+                                id = localStream.id,
+                                positionMs = posMs,
+                                timestamp = System.currentTimeMillis()
+                            )
+                        }
+                    }
+                }
+            },
+            object : SyncDomainHandler {
+                override val domainId: String = SyncDomainId.KICKOFF_TEAMS
+                override fun matchesRecord(record: SyncDeltaRecordEntity): Boolean =
+                    SyncDomainId.fromLegacyDomainAndKey(record.domain, record.recordKey) == domainId
+                override suspend fun applyRecord(record: SyncDeltaRecordEntity) {
+                    val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull()
+                    val teamId = payloadObj?.optString("teamId", "")?.takeIf { it.isNotBlank() }
+                        ?: record.recordKey.substringAfter("team:", "").trim()
+                    if (teamId.isNotEmpty()) {
+                        if (record.isDeleted) {
+                            database.favoriteTeamDao().removeFavoriteTeam(teamId)
+                        } else {
+                            val teamName = payloadObj?.optString("teamName", "").orEmpty().ifBlank { teamId }
+                            database.favoriteTeamDao().insertFavoriteTeam(
+                                FavoriteTeamEntity(
+                                    teamId = teamId,
+                                    teamName = teamName,
+                                    shortName = payloadObj?.optString("shortName", "").orEmpty(),
+                                    badgeUrl = payloadObj?.optString("badgeUrl", "").orEmpty(),
+                                    country = payloadObj?.optString("country", "").orEmpty(),
+                                    primaryLeague = payloadObj?.optString("primaryLeague", "").orEmpty()
+                                )
+                            )
+                        }
+                    }
+                }
+            },
+            object : SyncDomainHandler {
+                override val domainId: String = SyncDomainId.KICKOFF_REGION
+                override fun matchesRecord(record: SyncDeltaRecordEntity): Boolean =
+                    SyncDomainId.fromLegacyDomainAndKey(record.domain, record.recordKey) == domainId
+                override suspend fun applyRecord(record: SyncDeltaRecordEntity) {
+                    if (record.isDeleted) return
+                    val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull() ?: return
+                    val zoneCode = payloadObj.optString("value", payloadObj.optString("countryCode", "")).trim()
+                    if (zoneCode.isNotEmpty() && !zoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)) {
+                        selectCountryZone(zoneCode, recordDelta = false)
+                    }
+                }
+            },
+            object : SyncDomainHandler {
+                override val domainId: String = SyncDomainId.PLAYER_PREFERENCES
+                override fun matchesRecord(record: SyncDeltaRecordEntity): Boolean =
+                    SyncDomainId.fromLegacyDomainAndKey(record.domain, record.recordKey) == domainId
+                override suspend fun applyRecord(record: SyncDeltaRecordEntity) {
+                    if (record.isDeleted) return
+                    val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull() ?: return
+                    val prefKey = record.recordKey.trim().lowercase(Locale.ROOT)
+                    suppressSubtitlePrefDelta = true
+                    try {
+                        when (prefKey) {
+                            "pref:subtitle_lang" -> {
+                                val lang = payloadObj.optString("value", payloadObj.optString("lang", "")).trim()
+                                if (lang.isNotEmpty()) {
+                                    lastAppliedRemoteSubtitleLang = lang
+                                    subtitlePrefs.edit()
+                                        .putString(com.example.ui.player.PlayerViewModel.KEY_LAST_SUBTITLE_LANG, lang)
+                                        .commit()
+                                }
+                            }
+                            "pref:subtitle_scale" -> {
+                                val rawScale = payloadObj.optDouble("value", Double.NaN)
+                                if (!rawScale.isNaN() && rawScale > 0.0) {
+                                    val clamped = rawScale.toFloat().coerceIn(
+                                        PlayerTrackManager.MIN_SUBTITLE_SCALE,
+                                        PlayerTrackManager.MAX_SUBTITLE_SCALE
+                                    )
+                                    lastAppliedRemoteSubtitleScale = clamped
+                                    playerPrefs.edit()
+                                        .putFloat(PlayerTrackManager.KEY_SUBTITLE_SCALE_FACTOR, clamped)
+                                        .commit()
+                                }
+                            }
+                        }
+                    } finally {
+                        suppressSubtitlePrefDelta = false
+                    }
+                }
+            }
+        )
+    )
+
     private val _editionOverride = MutableStateFlow(com.example.util.EditionResolver.runtimeEditionOverride)
     val editionOverride: StateFlow<com.example.util.SetPlayEdition?> = _editionOverride.asStateFlow()
 
@@ -393,6 +633,64 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var isAppInBackground: Boolean = false
 
     init {
+        repository.onLocalSyncDeltaEvent = { domain, recordKey, payloadJson, isDeleted ->
+            recordSyncDeltaMutation(
+                domain = domain,
+                recordKey = recordKey,
+                payloadJson = payloadJson,
+                isDeleted = isDeleted
+            )
+        }
+        subtitlePrefs.registerOnSharedPreferenceChangeListener(subtitlePrefChangeListener)
+        playerPrefs.registerOnSharedPreferenceChangeListener(subtitlePrefChangeListener)
+        tvSyncManager.localHelloProvider = {
+            SyncHelloFrame(
+                protocolVersion = SyncHelloFrame.CURRENT_PROTOCOL_VERSION,
+                appVersionCode = BuildConfig.VERSION_CODE,
+                deviceId = tvSyncManager.getLocalSyncDeviceId(),
+                deviceName = TvSyncManager.getLocalDeviceName(),
+                edition = localEditionName,
+                installId = tvSyncManager.getLocalInstallId(),
+                isFreshInstall = (lastKnownLocalMaxRevision == 0L),
+                capabilities = SyncCapabilityRegistry.defaultCapabilitiesForEdition(localEditionName),
+                supportedMatchDays = SyncCapabilityRegistry.defaultSupportedMatchDaysForEdition(localEditionName)
+            )
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                lastKnownLocalMaxRevision = database.syncDeltaDao().getMaxRevision() ?: 0L
+                val pending = computePendingLocalChangesCount()
+                _syncDiagnostics.update { it.copy(pendingLocalChangesCount = pending) }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            combine(
+                tvSyncManager.negotiatedSession,
+                tvSyncManager.lifecycleState
+            ) { session, lifecycle ->
+                session to lifecycle
+            }.collect { (session, lifecycle) ->
+                val isConnected = lifecycle == SyncSessionLifecycleState.CONNECTED ||
+                    lifecycle == SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE ||
+                    lifecycle == SyncSessionLifecycleState.SWITCHING_MEDIA
+                val protocolVersion = when {
+                    session != null -> session.protocolVersion
+                    isConnected && (tvSyncState.value.v2WsPort > 0 || isTvSyncV2ServerActive()) ->
+                        SyncHelloFrame.MIN_SUPPORTED_PROTOCOL_VERSION
+                    else -> 0
+                }
+                val pending = computePendingLocalChangesCount(session?.peerDeviceId)
+                _syncDiagnostics.update { current ->
+                    current.copy(
+                        protocolVersion = protocolVersion,
+                        isConnected = isConnected,
+                        peerEdition = session?.peerEdition.orEmpty(),
+                        syncedDomainLabels = formatSyncedDomainLabels(session),
+                        pendingLocalChangesCount = pending
+                    )
+                }
+            }
+        }
         tvSyncManager.onV2PairingStateChanged = {
             _activePairingSession.value = if (tvSyncManager.syncV2Enabled && tvSyncManager.getV2WebSocketServer() != null) {
                 tvSyncManager.pairingController.getActivePairingSession()
@@ -405,26 +703,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             applyIncomingVaultPayload(incomingVault)
             buildCurrentVaultSyncPayload()
         }
-        // T-004: Wire incremental delta sync engine to Room v12 sync_delta_records
-        tvSyncManager.onDeltaSyncRequestReceived = { _, sinceRevision ->
-            SyncDeltaEngine.buildOutgoingPacket(
+        // T-004 / PH-40 / PH-41: Wire capability-aware incremental delta sync engine to Room sync_delta_records
+        tvSyncManager.onDeltaSyncRequestReceived = { fromDeviceId, sinceRevision ->
+            val rawPacket = SyncDeltaEngine.buildOutgoingPacket(
                 dao = database.syncDeltaDao(),
                 localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
-                sinceRevision = sinceRevision
+                sinceRevision = sinceRevision,
+                excludeOriginDeviceId = fromDeviceId
+            )
+            rawPacket.copy(
+                entries = syncCoordinator.filterOutgoingEntries(
+                    entries = rawPacket.entries,
+                    session = tvSyncManager.negotiatedSession.value
+                )
             )
         }
+        tvSyncManager.onDeltaAckReceived = { ack ->
+            viewModelScope.launch(Dispatchers.IO) {
+                val maxRev = runCatching { database.syncDeltaDao().getMaxRevision() ?: 0L }
+                    .getOrDefault(lastKnownLocalMaxRevision)
+                lastKnownLocalMaxRevision = maxOf(lastKnownLocalMaxRevision, maxRev)
+                val peerId = ack.fromDeviceId.ifBlank { resolveCurrentSyncPeerId() }
+                val ackedRev = maxOf(
+                    ack.ackedRevision,
+                    tvSyncManager.getLastSentAckedRevisionForPeer(peerId)
+                )
+                val pending = (maxRev - ackedRev).coerceAtLeast(0L).toInt()
+                _syncDiagnostics.update { current ->
+                    current.copy(
+                        lastSyncedAtMs = System.currentTimeMillis(),
+                        isSyncingNow = false,
+                        pendingLocalChangesCount = pending
+                    )
+                }
+            }
+        }
         tvSyncManager.onDeltaPacketReceived = { incomingPacket ->
+            if (incomingPacket.entries.isNotEmpty()) {
+                val localDeviceId = tvSyncManager.getLocalSyncDeviceId()
+                val nowMs = System.currentTimeMillis()
+                synchronized(hlcLock) {
+                    for (entry in incomingPacket.entries) {
+                        lastLocalHlc = HybridLogicalClock.receive(
+                            physicalNowMs = nowMs,
+                            lastLocal = lastLocalHlc,
+                            remote = HybridLogicalClock.fromRecord(entry),
+                            localDeviceId = localDeviceId
+                        )
+                    }
+                }
+            }
             val mergeResult = SyncDeltaEngine.applyIncomingPacket(
                 dao = database.syncDeltaDao(),
                 packet = incomingPacket
             )
             if (mergeResult.mergedRecords.isNotEmpty()) {
+                lastKnownLocalMaxRevision = mergeResult.mergedRecords.maxOfOrNull { it.revision }
+                    ?.coerceAtLeast(lastKnownLocalMaxRevision)
+                    ?: lastKnownLocalMaxRevision
                 applyMergedDeltaRecordsLocally(mergeResult.mergedRecords)
             }
             runCatching { SyncDeltaEngine.pruneExpiredTombstones(database.syncDeltaDao()) }
+            val pending = computePendingLocalChangesCount(incomingPacket.fromDeviceId)
+            _syncDiagnostics.update { current ->
+                current.copy(
+                    lastSyncedAtMs = System.currentTimeMillis(),
+                    isSyncingNow = false,
+                    pendingLocalChangesCount = pending
+                )
+            }
             null
         }
-        // Trigger incremental delta sync automatically whenever Sync v2 connects or reconnects
+        // Trigger Sync v3 HELLO handshake + incremental delta sync whenever Sync connects or reconnects
         viewModelScope.launch(Dispatchers.IO) {
             var previousLifecycle = tvSyncManager.lifecycleState.value
             tvSyncManager.lifecycleState.collect { nextLifecycle ->
@@ -435,18 +785,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 previousLifecycle = nextLifecycle
                 if (enteredConnected) {
                     runCatching {
-                        val peerId = tvSyncState.value.connectedPeerName.ifBlank { "default_peer" }
-                        val sinceRev = tvSyncManager.getLastAckedRevisionForPeer(peerId)
-                        val outgoing = SyncDeltaEngine.buildOutgoingPacket(
-                            dao = database.syncDeltaDao(),
-                            localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
-                            sinceRevision = sinceRev
+                        val localMaxRev = database.syncDeltaDao().getMaxRevision() ?: 0L
+                        lastKnownLocalMaxRevision = localMaxRev
+                        tvSyncManager.localHelloProvider?.invoke()?.let { hello ->
+                            tvSyncManager.sendHelloFrame(hello)
+                        }
+                        val peerId = tvSyncState.value.connectedPeerDeviceId
+                            .ifBlank { tvSyncManager.getSavedTvV2Target()?.third.orEmpty() }
+                            .ifBlank { "default_peer" }
+                        val deferOutgoing = syncCoordinator.shouldDeferOutgoingPushForFreshInstall(
+                            localIsFreshInstall = localMaxRev == 0L,
+                            localMaxRevision = localMaxRev
                         )
-                        tvSyncManager.requestDeltaSyncWithPeer(
-                            peerDeviceId = peerId,
-                            sinceRevisionOverride = sinceRev,
-                            outgoingPacket = outgoing.takeIf { it.entries.isNotEmpty() }
-                        )
+                        if (deferOutgoing) {
+                            tvSyncManager.requestDeltaSyncWithPeer(
+                                peerDeviceId = peerId,
+                                sinceRevisionOverride = 0L,
+                                outgoingPacket = null
+                            )
+                        } else {
+                            val sinceRev = tvSyncManager.getLastAckedRevisionForPeer(peerId)
+                            val rawOutgoing = SyncDeltaEngine.buildOutgoingPacket(
+                                dao = database.syncDeltaDao(),
+                                localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
+                                sinceRevision = sinceRev,
+                                excludeOriginDeviceId = peerId.takeIf { it != "default_peer" }
+                            )
+                            val filteredOutgoing = rawOutgoing.copy(
+                                entries = syncCoordinator.filterOutgoingEntries(
+                                    entries = rawOutgoing.entries,
+                                    session = tvSyncManager.negotiatedSession.value
+                                )
+                            )
+                            tvSyncManager.requestDeltaSyncWithPeer(
+                                peerDeviceId = peerId,
+                                sinceRevisionOverride = sinceRev,
+                                outgoingPacket = filteredOutgoing.takeIf { it.entries.isNotEmpty() }
+                            )
+                        }
                     }
                     _pairedDevices.value = tvSyncManager.pairingController.getPairedDevices()
                 }
@@ -466,10 +842,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 runCatching { AppScreen.valueOf(cmd.screenName) }.getOrNull()?.let { screen ->
                     _currentScreen.value = screen
                 }
+                val supportedDays = SyncCapabilityRegistry.defaultSupportedMatchDaysForEdition(localEditionName)
                 cmd.matchDayName?.let { dayName ->
-                    runCatching { MatchDayTab.valueOf(dayName) }.getOrNull()?.let { tab ->
-                        if (_selectedMatchDay.value != tab) {
-                            _selectedMatchDay.value = tab
+                    if (supportedDays.any { it.equals(dayName.trim(), ignoreCase = true) }) {
+                        runCatching { MatchDayTab.valueOf(dayName.trim()) }.getOrNull()?.let { tab ->
+                            if (_selectedMatchDay.value != tab) {
+                                _selectedMatchDay.value = tab
+                            }
                         }
                     }
                 }
@@ -1799,7 +2178,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             lastLocalHlc = next
             next
         }
-        return SyncDeltaEngine.recordLocalMutation(
+        val recorded = SyncDeltaEngine.recordLocalMutation(
             dao = database.syncDeltaDao(),
             recordKey = recordKey,
             domain = domain,
@@ -1809,92 +2188,110 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hlcCounter = tickedClock.hlcCounter,
             originDeviceId = tickedClock.originDeviceId
         )
+        if (recorded != null) {
+            lastKnownLocalMaxRevision = maxOf(lastKnownLocalMaxRevision, recorded.revision)
+            val peerId = resolveCurrentSyncPeerId()
+            val ackedRev = tvSyncManager.getLastSentAckedRevisionForPeer(peerId)
+            val pending = (lastKnownLocalMaxRevision - ackedRev).coerceAtLeast(0L).toInt()
+            _syncDiagnostics.update { it.copy(pendingLocalChangesCount = pending) }
+            synchronized(hlcLock) {
+                if (recorded.revision < pendingLivePushMinRevision) {
+                    pendingLivePushMinRevision = recorded.revision
+                }
+            }
+            tvSyncManager.scheduleDebouncedDeltaPush(400L) { pushPeerId ->
+                val baseRevision = synchronized(hlcLock) {
+                    val captured = pendingLivePushMinRevision
+                    pendingLivePushMinRevision = Long.MAX_VALUE
+                    captured
+                }
+                val sinceRev = ((if (baseRevision == Long.MAX_VALUE) recorded.revision else baseRevision) - 1L)
+                    .coerceAtLeast(0L)
+                val rawPacket = SyncDeltaEngine.buildOutgoingPacket(
+                    dao = database.syncDeltaDao(),
+                    localDeviceId = localDeviceId,
+                    sinceRevision = sinceRev,
+                    excludeOriginDeviceId = pushPeerId.takeIf { it.isNotBlank() && it != "default_peer" }
+                )
+                rawPacket.copy(
+                    entries = syncCoordinator.filterOutgoingEntries(
+                        entries = rawPacket.entries,
+                        session = tvSyncManager.negotiatedSession.value
+                    )
+                )
+            }
+        }
+        return recorded
+    }
+
+    private fun resolveCurrentSyncPeerId(): String {
+        return tvSyncState.value.connectedPeerDeviceId
+            .ifBlank { tvSyncManager.negotiatedSession.value?.peerDeviceId.orEmpty() }
+            .ifBlank { tvSyncManager.getSavedTvV2Target()?.third.orEmpty() }
+            .ifBlank { "default_peer" }
+    }
+
+    private suspend fun computePendingLocalChangesCount(peerIdOverride: String? = null): Int {
+        val maxRev = runCatching { database.syncDeltaDao().getMaxRevision() ?: 0L }
+            .getOrDefault(lastKnownLocalMaxRevision)
+        lastKnownLocalMaxRevision = maxOf(lastKnownLocalMaxRevision, maxRev)
+        val peerId = peerIdOverride?.takeIf { it.isNotBlank() } ?: resolveCurrentSyncPeerId()
+        val ackedRev = tvSyncManager.getLastSentAckedRevisionForPeer(peerId)
+        return (maxRev - ackedRev).coerceAtLeast(0L).toInt()
     }
 
     /**
-     * Applies winning merged incremental delta records (favorites, resume points, teams, synced preferences)
-     * to local Room/SharedPreferences storage without ever mutating device-local keys (ADR-004).
+     * Triggers an immediate encrypted Sync v3 delta exchange (pull + capability-filtered push)
+     * with the currently paired peer and refreshes [syncDiagnostics].
      */
-    private suspend fun applyMergedDeltaRecordsLocally(records: List<SyncDeltaRecordEntity>) {
-        val activeId = (activePlaylist.value ?: repository.getActivePlaylistOnce())?.id
-        val app = getApplication<Application>()
-
-        for (record in records) {
-            if (SyncDeltaEngine.isDeviceLocalDeniedKey(record.recordKey)) {
-                continue
-            }
-            val payloadObj = runCatching { JSONObject(record.payloadJson) }.getOrNull()
-            when (record.domain.uppercase(Locale.ROOT)) {
-                SyncDeltaEngine.DOMAIN_FAVORITE -> {
-                    if (activeId != null) {
-                        val keyParts = record.recordKey.split(":")
-                        val providerStreamId = payloadObj?.optLong("streamId", 0L)?.takeIf { it > 0L }
-                            ?: keyParts.lastOrNull()?.toLongOrNull()
-                        if (providerStreamId != null && providerStreamId > 0L) {
-                            val localStream = database.streamDao().getStreamByProviderId(activeId, providerStreamId)
-                            if (localStream != null) {
-                                database.streamDao().toggleFavorite(localStream.id, !record.isDeleted)
-                            }
-                        }
-                    }
-                }
-                SyncDeltaEngine.DOMAIN_RESUME -> {
-                    if (activeId != null && !record.isDeleted && payloadObj != null) {
-                        val posMs = payloadObj.optLong("positionMs", payloadObj.optLong("lastPositionMs", 0L))
-                        val epId = payloadObj.optLong("episodeId", 0L).takeIf { it > 0L }
-                            ?: record.recordKey.substringAfterLast(":").toLongOrNull()
-                        if (epId != null && epId > 0L && posMs >= 0L) {
-                            repository.saveEpisodePositionMs(activeId, epId, posMs)
-                        }
-                    }
-                }
-                SyncDeltaEngine.DOMAIN_TEAM -> {
-                    val teamId = payloadObj?.optString("teamId", "")?.takeIf { it.isNotBlank() }
-                        ?: record.recordKey.substringAfter("team:", "").trim()
-                    if (teamId.isNotEmpty()) {
-                        if (record.isDeleted) {
-                            database.favoriteTeamDao().removeFavoriteTeam(teamId)
-                        } else {
-                            val teamName = payloadObj?.optString("teamName", "").orEmpty().ifBlank { teamId }
-                            database.favoriteTeamDao().insertFavoriteTeam(
-                                FavoriteTeamEntity(
-                                    teamId = teamId,
-                                    teamName = teamName,
-                                    shortName = payloadObj?.optString("shortName", "").orEmpty(),
-                                    badgeUrl = payloadObj?.optString("badgeUrl", "").orEmpty(),
-                                    country = payloadObj?.optString("country", "").orEmpty(),
-                                    primaryLeague = payloadObj?.optString("primaryLeague", "").orEmpty()
-                                )
-                            )
-                        }
-                    }
-                }
-                SyncDeltaEngine.DOMAIN_PREFERENCE -> {
-                    if (!record.isDeleted && payloadObj != null) {
-                        val prefKey = record.recordKey.lowercase(Locale.ROOT)
-                        when {
-                            prefKey == "pref:subtitle_lang" -> {
-                                val lang = payloadObj.optString("value", payloadObj.optString("lang", "")).trim()
-                                if (lang.isNotEmpty()) {
-                                    app.getSharedPreferences(
-                                        com.example.ui.player.PlayerViewModel.SUBTITLE_PREFS_NAME,
-                                        android.content.Context.MODE_PRIVATE
-                                    ).edit()
-                                        .putString(com.example.ui.player.PlayerViewModel.KEY_LAST_SUBTITLE_LANG, lang)
-                                        .apply()
-                                }
-                            }
-                            prefKey == "pref:country_zone" -> {
-                                val zoneCode = payloadObj.optString("value", payloadObj.optString("countryCode", "")).trim()
-                                if (zoneCode.isNotEmpty() && !zoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)) {
-                                    selectCountryZone(zoneCode, recordDelta = false)
-                                }
-                            }
-                        }
-                    }
+    fun triggerManualSyncNow() {
+        viewModelScope.launch(Dispatchers.IO) {
+            _syncDiagnostics.update { it.copy(isSyncingNow = true) }
+            var syncSucceeded = false
+            try {
+                val peerId = resolveCurrentSyncPeerId()
+                val pullSinceRev = tvSyncManager.getLastAckedRevisionForPeer(peerId)
+                val pushSinceRev = tvSyncManager.getLastSentAckedRevisionForPeer(peerId)
+                val rawOutgoing = SyncDeltaEngine.buildOutgoingPacket(
+                    dao = database.syncDeltaDao(),
+                    localDeviceId = tvSyncManager.getLocalSyncDeviceId(),
+                    sinceRevision = pushSinceRev,
+                    excludeOriginDeviceId = peerId.takeIf { it != "default_peer" }
+                )
+                val filteredOutgoing = rawOutgoing.copy(
+                    entries = syncCoordinator.filterOutgoingEntries(
+                        entries = rawOutgoing.entries,
+                        session = tvSyncManager.negotiatedSession.value
+                    )
+                )
+                val result = tvSyncManager.requestDeltaSyncWithPeer(
+                    peerDeviceId = peerId,
+                    sinceRevisionOverride = pullSinceRev,
+                    outgoingPacket = filteredOutgoing.takeIf { it.entries.isNotEmpty() }
+                )
+                syncSucceeded = result.isSuccess
+            } finally {
+                val pending = computePendingLocalChangesCount()
+                _syncDiagnostics.update { current ->
+                    current.copy(
+                        isSyncingNow = false,
+                        pendingLocalChangesCount = pending,
+                        lastSyncedAtMs = if (syncSucceeded) System.currentTimeMillis() else current.lastSyncedAtMs
+                    )
                 }
             }
         }
+    }
+
+    /**
+     * Delegates winning merged incremental delta records to the capability-aware [SyncCoordinator]
+     * so unsupported/unknown domains are ignored safely and ADR-004 device-local keys are never mutated.
+     */
+    private suspend fun applyMergedDeltaRecordsLocally(records: List<SyncDeltaRecordEntity>) {
+        syncCoordinator.applyIncomingRecords(
+            records = records,
+            session = tvSyncManager.negotiatedSession.value
+        )
     }
 
     // =========================================================================
@@ -1996,10 +2393,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     existing
                 }
-                if (previousActiveId != null && previousActiveId != updatedPlaylist.id) {
-                    CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+                // ADR-004: preserve device-local active playlist unless none is active yet
+                if (previousActiveId == null) {
+                    repository.setActivePlaylist(updatedPlaylist.id)
                 }
-                repository.setActivePlaylist(updatedPlaylist.id)
                 targetPlaylist = updatedPlaylist
             } else {
                 // Require explicit on-TV user confirmation before importing a foreign M3U URL
@@ -2017,10 +2414,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     it.username.equals(incomingUser, ignoreCase = true)
             }
             if (existing != null) {
-                if (previousActiveId != null && previousActiveId != existing.id) {
-                    CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
+                // ADR-004: preserve device-local active playlist unless none is active yet
+                if (previousActiveId == null) {
+                    repository.setActivePlaylist(existing.id)
                 }
-                repository.setActivePlaylist(existing.id)
                 targetPlaylist = existing
             } else if (payload.password.isNotBlank()) {
                 val isKnownServerUrl = knownPlaylists.any {
@@ -2631,6 +3028,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         super.onCleared()
+        runCatching { subtitlePrefs.unregisterOnSharedPreferenceChangeListener(subtitlePrefChangeListener) }
+        runCatching { playerPrefs.unregisterOnSharedPreferenceChangeListener(subtitlePrefChangeListener) }
+        repository.onLocalSyncDeltaEvent = null
         tvSyncManager.shutdown()
     }
 }

@@ -375,6 +375,7 @@ fun MainAppContent(
     val tvSyncErrorMessage by mainViewModel.tvSyncErrorMessage.collectAsStateWithLifecycle()
     val tvStateSnapshot by mainViewModel.tvSyncManager.tvStateSnapshot.collectAsStateWithLifecycle()
     val tvSyncLifecycleState by mainViewModel.tvSyncManager.lifecycleState.collectAsStateWithLifecycle()
+    val syncDiagnostics by mainViewModel.syncDiagnostics.collectAsStateWithLifecycle()
     val pairedPhoneDevices by mainViewModel.pairedDevices.collectAsStateWithLifecycle()
     val activeTvPairingSession by mainViewModel.activePairingSession.collectAsStateWithLifecycle()
     val pendingIncomingAccountImport by mainViewModel.pendingIncomingAccountImport.collectAsStateWithLifecycle()
@@ -1506,6 +1507,10 @@ fun MainAppContent(
             },
             onDismiss = {
                 showTvSyncSheet = false
+            },
+            syncDiagnostics = syncDiagnostics,
+            onTriggerManualSyncNow = {
+                mainViewModel.triggerManualSyncNow()
             }
         )
     }

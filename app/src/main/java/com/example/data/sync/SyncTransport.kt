@@ -169,13 +169,16 @@ internal object Rfc6455FrameCodec {
  */
 class LanWebSocketServer(
     private val sharedKeyProvider: () -> ByteArray,
-    private val frameAad: String = DEFAULT_FRAME_AAD
+    private val frameAad: String = DEFAULT_FRAME_AAD,
+    private val clientKeyResolver: ((headers: Map<String, String>) -> ByteArray?)? = null
 ) : SyncTransport {
 
     private class ClientConnection(
         val clientId: String,
         val socket: Socket,
-        val output: OutputStream
+        val output: OutputStream,
+        val peerDeviceId: String = "",
+        val sessionKey: ByteArray
     ) {
         val writeLock = Any()
         @Volatile
@@ -241,16 +244,12 @@ class LanWebSocketServer(
         if (activeClients.isEmpty()) {
             return@withContext Result.failure(IllegalStateException("No connected WebSocket clients"))
         }
-        val encrypted = try {
-            SyncCryptoEngine.encryptAesGcm(sharedKeyProvider(), plaintextJson, frameAad)
-        } catch (e: Exception) {
-            return@withContext Result.failure(e)
-        }
-        val payloadBytes = encrypted.toByteArray(Charsets.UTF_8)
         var delivered = 0
         var lastFailure: Exception? = null
         for (client in activeClients) {
             try {
+                val encrypted = SyncCryptoEngine.encryptAesGcm(client.sessionKey, plaintextJson, frameAad)
+                val payloadBytes = encrypted.toByteArray(Charsets.UTF_8)
                 synchronized(client.writeLock) {
                     Rfc6455FrameCodec.writeFrame(client.output, Rfc6455FrameCodec.OPCODE_TEXT, payloadBytes)
                 }
@@ -272,7 +271,7 @@ class LanWebSocketServer(
             val client = clients[clientId]
                 ?: return@withContext Result.failure(IllegalStateException("Client not connected"))
             try {
-                val encrypted = SyncCryptoEngine.encryptAesGcm(sharedKeyProvider(), plaintextJson, frameAad)
+                val encrypted = SyncCryptoEngine.encryptAesGcm(client.sessionKey, plaintextJson, frameAad)
                 val payloadBytes = encrypted.toByteArray(Charsets.UTF_8)
                 synchronized(client.writeLock) {
                     Rfc6455FrameCodec.writeFrame(client.output, Rfc6455FrameCodec.OPCODE_TEXT, payloadBytes)
@@ -325,7 +324,15 @@ class LanWebSocketServer(
             }
 
             socket.soTimeout = 0 // Long-lived WebSocket connection
-            val activeConn = ClientConnection(clientId = clientId, socket = socket, output = output)
+            val peerDeviceId = headers[HEADER_DEVICE_ID.lowercase(Locale.ROOT)].orEmpty().trim()
+            val resolvedSessionKey = (clientKeyResolver?.invoke(headers) ?: sharedKeyProvider()).copyOf()
+            val activeConn = ClientConnection(
+                clientId = clientId,
+                socket = socket,
+                output = output,
+                peerDeviceId = peerDeviceId,
+                sessionKey = resolvedSessionKey
+            )
             connection = activeConn
             clients[clientId] = activeConn
             writeWebSocketHandshakeResponse(acceptKey, output)
@@ -365,7 +372,7 @@ class LanWebSocketServer(
 
                     Rfc6455FrameCodec.OPCODE_TEXT -> {
                         if (frame.fin) {
-                            dispatchEncryptedTextPayload(clientId, frame.payload)
+                            dispatchEncryptedTextPayload(activeConn, frame.payload)
                         } else {
                             fragmentedBuffer.reset()
                             fragmentedBuffer.write(frame.payload)
@@ -384,7 +391,7 @@ class LanWebSocketServer(
                                 collectingTextFragments = false
                                 val assembled = fragmentedBuffer.toByteArray()
                                 fragmentedBuffer.reset()
-                                dispatchEncryptedTextPayload(clientId, assembled)
+                                dispatchEncryptedTextPayload(activeConn, assembled)
                             }
                         }
                     }
@@ -396,15 +403,15 @@ class LanWebSocketServer(
         }
     }
 
-    private suspend fun dispatchEncryptedTextPayload(clientId: String, payloadBytes: ByteArray) {
+    private suspend fun dispatchEncryptedTextPayload(client: ClientConnection, payloadBytes: ByteArray) {
         val encodedText = String(payloadBytes, Charsets.UTF_8)
         val decrypted = try {
-            SyncCryptoEngine.decryptAesGcm(sharedKeyProvider(), encodedText, frameAad)
+            SyncCryptoEngine.decryptAesGcm(client.sessionKey, encodedText, frameAad)
         } catch (_: SecurityException) {
             return
         }
         _incomingFrames.tryEmit(decrypted)
-        onClientDecryptedFrame?.invoke(clientId, decrypted)
+        onClientDecryptedFrame?.invoke(client.clientId, decrypted)
     }
 
     private fun sendCloseFrame(client: ClientConnection, statusCode: Int) {
@@ -492,6 +499,7 @@ class LanWebSocketServer(
 
     companion object {
         const val DEFAULT_FRAME_AAD = "setplay-sync-v2-frame"
+        const val HEADER_DEVICE_ID = "X-SetPlay-Device-Id"
         private const val HANDSHAKE_TIMEOUT_MS = 5_000
         private const val MAX_UPGRADE_HEADER_BYTES = 8 * 1024
         private const val MAX_UPGRADE_HEADER_LINES = 64
@@ -510,7 +518,8 @@ class LanWebSocketClient(
     baseHttpClient: OkHttpClient = defaultWebSocketHttpClient(),
     private val reconnectInitialDelayMs: Long = 1_000L,
     private val reconnectMaxDelayMs: Long = 15_000L,
-    private val maxReconnectAttempts: Int = 8
+    private val maxReconnectAttempts: Int = 8,
+    private val clientDeviceIdProvider: (() -> String)? = null
 ) : SyncTransport {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -562,7 +571,12 @@ class LanWebSocketClient(
             TransportConnectionState.CONNECTING
         }
 
-        val request = Request.Builder().url(wsUrl).build()
+        val requestBuilder = Request.Builder().url(wsUrl)
+        val deviceId = clientDeviceIdProvider?.invoke()?.trim()
+        if (!deviceId.isNullOrBlank()) {
+            requestBuilder.header(LanWebSocketServer.HEADER_DEVICE_ID, deviceId)
+        }
+        val request = requestBuilder.build()
         val listener = object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (connectionGeneration.get() != generation || manualDisconnect.get()) {

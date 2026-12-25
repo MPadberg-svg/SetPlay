@@ -5,8 +5,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * Pure JVM release gate for SetPlay AND v2.19.3 (versionCode 48) capping PH-35..PH-38:
- * - Confirms gradle.properties declares SETPLAY_VERSION_CODE=48 and SETPLAY_VERSION_NAME=2.19.3.
+ * Pure JVM release gate for SetPlay AND v2.20.0 (versionCode 49; capping PH-35..PH-38):
+ * - Confirms gradle.properties declares SETPLAY_VERSION_CODE=49 and SETPLAY_VERSION_NAME=2.20.0.
  * - Guards against stale 47 / 2.19.2 version pins anywhere under app/src/test/.
  * - Verifies PH-35, PH-36, PH-37, and PH-38 contract markers remain intact in main sources.
  */
@@ -24,12 +24,12 @@ class MobileTestingPolishReleaseV2193Test {
     fun gradleProperties_declaresVersion48And2_19_3_andZeroStaleV2192Pins() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
         assertTrue(
-            "Expected SETPLAY_VERSION_CODE=48 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=48")
+            "Expected SETPLAY_VERSION_CODE=49 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_CODE=49")
         )
         assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.19.3 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.19.3")
+            "Expected SETPLAY_VERSION_NAME=2.20.0 in gradle.properties",
+            gradleProps.contains("SETPLAY_VERSION_NAME=2.20.0")
         )
 
         val staleCode = "SETPLAY_VERSION_CODE=" + "47"

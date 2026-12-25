@@ -26,6 +26,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -114,6 +116,7 @@ import com.example.data.sync.EphemeralPairingSession
 import com.example.data.sync.PairedDeviceRecord
 import com.example.data.sync.PairingQrPayloadV2
 import com.example.data.sync.SyncCryptoEngine
+import com.example.data.sync.SyncDiagnosticsState
 import com.example.data.sync.SyncPairingController
 import com.example.data.sync.SyncPlaybackErrorCode
 import com.example.data.sync.SyncRole
@@ -122,6 +125,7 @@ import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
 import com.example.data.sync.VaultSyncPayload
+import com.example.data.sync.formatLastSyncedRelativeLabel
 import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvModalHost
 import com.example.ui.theme.AmberGold
@@ -646,7 +650,9 @@ fun TvSyncModalSheet(
     onRotatePin: () -> Unit = onRotatePairingSession,
     pendingIncomingAccountImport: VaultSyncPayload? = null,
     onConfirmIncomingAccountImport: () -> Unit = {},
-    onDismissIncomingAccountImport: () -> Unit = {}
+    onDismissIncomingAccountImport: () -> Unit = {},
+    syncDiagnostics: SyncDiagnosticsState = SyncDiagnosticsState(),
+    onTriggerManualSyncNow: () -> Unit = {}
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val effectiveEdition = if (defaultToTvHostTab) SetPlayEdition.TV else activeEdition
@@ -699,7 +705,10 @@ fun TvSyncModalSheet(
                     onRotatePin = onRotatePin,
                     onRevokePairedDevice = onRevokePairedDevice,
                     onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
-                    onDismissIncomingAccountImport = onDismissIncomingAccountImport
+                    onDismissIncomingAccountImport = onDismissIncomingAccountImport,
+                    lifecycleState = lifecycleState,
+                    syncDiagnostics = syncDiagnostics,
+                    onTriggerManualSyncNow = onTriggerManualSyncNow
                 )
             }
         }
@@ -746,7 +755,9 @@ fun TvSyncModalSheet(
                 onRotatePin = onRotatePin,
                 pendingIncomingAccountImport = pendingIncomingAccountImport,
                 onConfirmIncomingAccountImport = onConfirmIncomingAccountImport,
-                onDismissIncomingAccountImport = onDismissIncomingAccountImport
+                onDismissIncomingAccountImport = onDismissIncomingAccountImport,
+                syncDiagnostics = syncDiagnostics,
+                onTriggerManualSyncNow = onTriggerManualSyncNow
             )
         }
     }
@@ -770,7 +781,10 @@ private fun TvHostWidescreenSyncContent(
     onRotatePin: () -> Unit,
     onRevokePairedDevice: (String) -> Unit,
     onConfirmIncomingAccountImport: () -> Unit,
-    onDismissIncomingAccountImport: () -> Unit
+    onDismissIncomingAccountImport: () -> Unit,
+    lifecycleState: SyncSessionLifecycleState = SyncSessionLifecycleState.UNPAIRED,
+    syncDiagnostics: SyncDiagnosticsState = SyncDiagnosticsState(),
+    onTriggerManualSyncNow: () -> Unit = {}
 ) {
     val currentV2Session = activePairingSession
     val isV2SessionActive = (isV2WebSocketActive || syncState.v2WsPort > 0) && currentV2Session != null
@@ -973,6 +987,16 @@ private fun TvHostWidescreenSyncContent(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.fillMaxWidth()
                 )
+
+                if (syncDiagnostics.isConnected || syncDiagnostics.pendingLocalChangesCount > 0) {
+                    val tvIsReconnecting = lifecycleState == SyncSessionLifecycleState.DISCONNECTED ||
+                        lifecycleState == SyncSessionLifecycleState.RECONNECTING
+                    SyncV3DiagnosticsCard(
+                        diagnostics = syncDiagnostics,
+                        onSyncNow = onTriggerManualSyncNow,
+                        isReconnecting = tvIsReconnecting
+                    )
+                }
             }
 
             // RIGHT COLUMN (60%): Pairing Code Card + Paired Phones Card
@@ -1304,7 +1328,9 @@ fun TvSyncSheetContent(
     onRotatePin: () -> Unit = onRotatePairingSession,
     pendingIncomingAccountImport: VaultSyncPayload? = null,
     onConfirmIncomingAccountImport: () -> Unit = {},
-    onDismissIncomingAccountImport: () -> Unit = {}
+    onDismissIncomingAccountImport: () -> Unit = {},
+    syncDiagnostics: SyncDiagnosticsState = SyncDiagnosticsState(),
+    onTriggerManualSyncNow: () -> Unit = {}
 ) {
     val effectiveIsPlaying = if (tvStateSnapshot.stateVersion > 0L) {
         tvStateSnapshot.isPlaying
@@ -1510,6 +1536,14 @@ fun TvSyncSheetContent(
                     }
                 }
             }
+        }
+
+        if (syncState.isSyncActive || syncDiagnostics.isConnected || syncDiagnostics.pendingLocalChangesCount > 0) {
+            SyncV3DiagnosticsCard(
+                diagnostics = syncDiagnostics,
+                onSyncNow = onTriggerManualSyncNow,
+                isReconnecting = isReconnecting
+            )
         }
 
         if (activeEdition == SetPlayEdition.PHONE && syncState.isSyncActive) {
@@ -3248,3 +3282,190 @@ fun TvQrCodeCanvas(
         }
     }
 }
+
+/**
+ * Compact dark-glass Sync v3 diagnostics card surfaced on both Phone and Android TV,
+ * displaying negotiated protocol status, pending local delta count, active synced-domain pills,
+ * last-synced relative timestamp, and a 1-tap D-Pad focusable "Sync Now" action.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SyncV3DiagnosticsCard(
+    diagnostics: SyncDiagnosticsState,
+    onSyncNow: () -> Unit,
+    isReconnecting: Boolean = false
+) {
+    val statusColor = when {
+        isReconnecting -> AmberGold
+        diagnostics.isConnected && diagnostics.protocolVersion >= 3 -> ArenaFloodlightLime
+        diagnostics.isConnected -> KickoffTropicalTeal
+        else -> Champagne.copy(alpha = 0.65f)
+    }
+    val statusTitle = when {
+        isReconnecting -> "Reconnecting…"
+        diagnostics.isConnected && diagnostics.protocolVersion >= 3 -> "Encrypted Sync v3"
+        diagnostics.isConnected && diagnostics.protocolVersion == 2 -> "Encrypted Sync v2"
+        diagnostics.isConnected -> "Connected"
+        diagnostics.pendingLocalChangesCount > 0 -> "Offline · ${diagnostics.pendingLocalChangesCount} queued"
+        else -> "Offline"
+    }
+    val lastSyncedLabel = formatLastSyncedRelativeLabel(diagnostics.lastSyncedAtMs)
+    val syncNowEnabled = diagnostics.isConnected && !diagnostics.isSyncingNow
+
+    Card(
+        colors = CardDefaults.cardColors(containerColor = KickoffOceanElevated.copy(alpha = 0.92f)),
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (diagnostics.isConnected) {
+                KickoffTropicalTeal.copy(alpha = 0.55f)
+            } else {
+                Color.White.copy(alpha = 0.14f)
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("sync_v3_diagnostics_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(8.dp)
+                            .clip(CircleShape)
+                            .background(statusColor)
+                    )
+                    Text(
+                        text = statusTitle,
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (diagnostics.pendingLocalChangesCount > 0) {
+                        Surface(
+                            color = AmberGold.copy(alpha = 0.18f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.8.dp, AmberGold.copy(alpha = 0.7f))
+                        ) {
+                            Text(
+                                text = "${diagnostics.pendingLocalChangesCount} pending",
+                                color = PaleGold,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                style = TabularNumeralTextStyle,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = lastSyncedLabel,
+                    color = Champagne,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    style = TabularNumeralTextStyle,
+                    maxLines = 1
+                )
+            }
+
+            if (diagnostics.syncedDomainLabels.isNotEmpty()) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    diagnostics.syncedDomainLabels.forEach { domainLabel ->
+                        Surface(
+                            color = DarkGraphite.copy(alpha = 0.85f),
+                            shape = RoundedCornerShape(50),
+                            border = BorderStroke(0.8.dp, KickoffTropicalTeal.copy(alpha = 0.45f))
+                        ) {
+                            Text(
+                                text = domainLabel,
+                                color = PaleGold,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = if (syncNowEnabled) {
+                        KickoffTropicalTeal.copy(alpha = 0.22f)
+                    } else {
+                        Color.White.copy(alpha = 0.06f)
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(
+                        width = 1.dp,
+                        color = if (syncNowEnabled) {
+                            KickoffTropicalTeal
+                        } else {
+                            Color.White.copy(alpha = 0.16f)
+                        }
+                    ),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(
+                            if (syncNowEnabled) {
+                                Modifier.tvFocusableAction(
+                                    accentColor = KickoffTropicalTeal,
+                                    shape = RoundedCornerShape(10.dp),
+                                    onClick = onSyncNow
+                                )
+                            } else {
+                                Modifier.clickable(enabled = false, onClick = {})
+                            }
+                        )
+                        .testTag("sync_now_button")
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = if (diagnostics.isSyncingNow) "Syncing" else "Sync Now",
+                            tint = if (syncNowEnabled) ArenaFloodlightLime else Champagne.copy(alpha = 0.5f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (diagnostics.isSyncingNow) "Syncing…" else "Sync Now",
+                            color = if (syncNowEnabled) Color.White else Champagne.copy(alpha = 0.55f),
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+

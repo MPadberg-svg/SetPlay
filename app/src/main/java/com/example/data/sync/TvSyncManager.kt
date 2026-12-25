@@ -60,7 +60,10 @@ enum class SyncRole {
 data class DiscoveredTvHost(
     val serviceName: String,
     val hostIp: String,
-    val port: Int
+    val port: Int,
+    val deviceId: String = "",
+    val wsPort: Int = 0,
+    val protocolVersion: Int = 2
 )
 
 data class TvSyncSessionState(
@@ -83,7 +86,8 @@ data class TvSyncSessionState(
     val savedTvHostPin: String = "",
     val savedTvHostName: String = "",
     val lastSyncStatusMessage: String = "",
-    val v2WsPort: Int = 0
+    val v2WsPort: Int = 0,
+    val connectedPeerDeviceId: String = ""
 )
 
 data class VaultSyncPayload(
@@ -374,15 +378,42 @@ class TvSyncManager(
         }
     }
 
+    private val cachedLocalInstallId: String by lazy {
+        val existing = prefs.getString(KEY_LOCAL_INSTALL_ID, "").orEmpty().trim()
+        if (existing.isNotEmpty()) {
+            existing
+        } else {
+            val generated = "install-${UUID.randomUUID()}"
+            prefs.edit().putString(KEY_LOCAL_INSTALL_ID, generated).apply()
+            generated
+        }
+    }
+
+    fun getLocalInstallId(): String = cachedLocalInstallId
+
+    // Sync v3 capability negotiation state (PH-41)
+    private val _negotiatedSession = MutableStateFlow<NegotiatedSyncSession?>(null)
+    val negotiatedSession: StateFlow<NegotiatedSyncSession?> = _negotiatedSession.asStateFlow()
+    var localHelloProvider: (() -> SyncHelloFrame)? = null
+    var onNegotiatedSessionChanged: ((NegotiatedSyncSession) -> Unit)? = null
+    private val serverHelloRepliedClients = ConcurrentHashMap.newKeySet<String>()
+
+    fun isMatchDayAllowedByPeer(dayName: String): Boolean {
+        return _negotiatedSession.value?.isPeerMatchDaySupported(dayName) ?: true
+    }
+
     // Sync v2 TV Host callbacks wired by MainActivity
     var onV2StopAndReleaseCurrent: (suspend () -> Unit)? = null
     var onV2StartStream: (suspend (RemotePlayCommand) -> SyncPlaybackErrorCode)? = null
     var onV2NonPlayCommand: (suspend (SyncCommandEnvelope) -> SyncPlaybackErrorCode)? = null
 
-    // Sync v2 incremental delta sync callbacks (T-003)
+    // Sync v2 incremental delta sync callbacks (T-003 / PH-40 / PH-42)
     var onDeltaPacketReceived: (suspend (SyncDeltaPacket) -> SyncDeltaPacket?)? = null
     var onDeltaSyncRequestReceived: (suspend (fromDeviceId: String, sinceRevision: Long) -> SyncDeltaPacket)? = null
+    var onDeltaAckReceived: ((SyncDeltaAck) -> Unit)? = null
     private val deltaRevisionLock = Any()
+    @Volatile
+    private var liveDeltaPushJob: Job? = null
 
     val playbackSwitchCoordinator: TvPlaybackSwitchCoordinator = TvPlaybackSwitchCoordinator(
         scope = scope,
@@ -1205,7 +1236,14 @@ class TvSyncManager(
                 activeTargetHostIp = cleanIp
                 activeTargetPort = bootstrapPort
                 activeTargetPin = cleanCode
-                saveLastPairedTvHost(cleanIp, bootstrapPort, cleanCode, tvName)
+                saveLastPairedTvHost(
+                    ip = cleanIp,
+                    port = bootstrapPort,
+                    pin = cleanCode,
+                    hostName = tvName,
+                    deviceId = tvDeviceId,
+                    wsPort = wsPort
+                )
 
                 val localLanIp = detectLocalLanIpv4()
                 val newState = _sessionState.updateAndGet { current ->
@@ -1217,6 +1255,7 @@ class TvSyncManager(
                         v2WsPort = wsPort,
                         pairingPin = cleanCode,
                         connectedPeerName = tvName,
+                        connectedPeerDeviceId = tvDeviceId,
                         savedTvHostIp = cleanIp,
                         savedTvHostPort = bootstrapPort,
                         savedTvHostPin = cleanCode,
@@ -1572,6 +1611,10 @@ class TvSyncManager(
         stopNsdDiscovery()
         stopV2WebSocketTransport()
         activeV2SharedKey = null
+        liveDeltaPushJob?.cancel()
+        liveDeltaPushJob = null
+        _negotiatedSession.value = null
+        serverHelloRepliedClients.clear()
         _sessionState.update { current ->
             TvSyncSessionState(
                 role = SyncRole.STANDALONE,
@@ -1627,10 +1670,96 @@ class TvSyncManager(
         return prefs.getString(KEY_LAST_TV_NAME, "Living Room TV").orEmpty().ifBlank { "Living Room TV" }
     }
 
+    fun getSavedTvV2Target(): Triple<String, Int, String>? {
+        val savedIp = prefs.getString(KEY_LAST_TV_IP, "").orEmpty().trim()
+        val savedWsPort = prefs.getInt(KEY_LAST_TV_WS_PORT, 0)
+        val savedDeviceId = prefs.getString(KEY_LAST_TV_DEVICE_ID, "").orEmpty().trim()
+        if (savedIp.isEmpty() || savedWsPort !in 1..65535 || savedDeviceId.isEmpty()) return null
+        if (pairingController.getPairedDevice(savedDeviceId) == null) return null
+        return Triple(savedIp, savedWsPort, savedDeviceId)
+    }
+
     suspend fun rejoinLastTvHost(
         localVault: VaultSyncPayload,
         onRemoteVaultReceived: (suspend (VaultSyncPayload) -> Unit)? = null
     ): Result<TvSyncSessionState> {
+        if (syncV2Enabled) {
+            val v2Target = getSavedTvV2Target()
+            if (v2Target != null) {
+                val (savedIp, savedWsPort, tvDeviceId) = v2Target
+                val liveNsdMatch = _sessionState.value.discoveredTvHosts.firstOrNull {
+                    it.deviceId.equals(tvDeviceId, ignoreCase = true)
+                }
+                val targetIp = liveNsdMatch?.hostIp?.takeIf { it.isNotBlank() } ?: savedIp
+                val targetWsPort = liveNsdMatch?.wsPort?.takeIf { it in 1..65535 } ?: savedWsPort
+                val pairedRecord = pairingController.getPairedDevice(tvDeviceId)
+                val decodedKey = pairedRecord?.let {
+                    runCatching { SyncCryptoEngine.decodeKeyBase64(it.sharedKeyBase64) }.getOrNull()
+                }
+                if (decodedKey != null && decodedKey.size == 32) {
+                    val v2State = withContext(Dispatchers.IO) {
+                        activeV2SharedKey = decodedKey.copyOf()
+                        val wsUrl = "ws://$targetIp:$targetWsPort/ws/sync/v2"
+                        val wsClient = connectV2WebSocketClient(
+                            wsUrl = wsUrl,
+                            sharedKeyProvider = { resolveActiveV2SharedKey() }
+                        )
+                        val connected = withTimeoutOrNull(5_000L) {
+                            wsClient.connectionState.first { it == TransportConnectionState.CONNECTED }
+                        } != null
+                        if (!connected) {
+                            stopV2WebSocketTransport()
+                            null
+                        } else {
+                            val savedSummary = getSavedTvHostSummary()
+                            val savedBootstrapPort = liveNsdMatch?.port?.takeIf { it in 1..65535 }
+                                ?: savedSummary?.second
+                                ?: DEFAULT_PORT
+                            val savedPin = savedSummary?.third.orEmpty()
+                            val savedName = getSavedTvHostName()
+                            activeTargetHostIp = targetIp
+                            activeTargetPort = savedBootstrapPort
+                            activeTargetPin = savedPin
+                            saveLastPairedTvHost(
+                                ip = targetIp,
+                                port = savedBootstrapPort,
+                                pin = savedPin,
+                                hostName = savedName,
+                                deviceId = tvDeviceId,
+                                wsPort = targetWsPort
+                            )
+                            val localLanIp = detectLocalLanIpv4()
+                            val newState = _sessionState.updateAndGet { current ->
+                                current.copy(
+                                    role = SyncRole.PHONE_CONTROLLER,
+                                    isSyncActive = true,
+                                    localIpAddress = localLanIp,
+                                    serverPort = savedBootstrapPort,
+                                    v2WsPort = targetWsPort,
+                                    pairingPin = savedPin,
+                                    connectedPeerName = savedName,
+                                    connectedPeerDeviceId = tvDeviceId,
+                                    savedTvHostIp = targetIp,
+                                    savedTvHostPort = savedBootstrapPort,
+                                    savedTvHostPin = savedPin,
+                                    savedTvHostName = savedName,
+                                    lastSyncStatusMessage = "Reconnected to $savedName via Encrypted Sync v2"
+                                )
+                            }
+                            _lifecycleState.value = if (_tvStateSnapshot.value.isPlaying) {
+                                SyncSessionLifecycleState.TV_PLAYBACK_ACTIVE
+                            } else {
+                                SyncSessionLifecycleState.CONNECTED
+                            }
+                            newState
+                        }
+                    }
+                    if (v2State != null) {
+                        return Result.success(v2State)
+                    }
+                }
+            }
+        }
         val (savedIp, savedPort, savedPin) = getSavedTvHostSummary()
             ?: return Result.failure(IllegalStateException("No previously paired TV found"))
         return connectToTvHost(
@@ -1642,12 +1771,21 @@ class TvSyncManager(
         )
     }
 
-    private fun saveLastPairedTvHost(ip: String, port: Int, pin: String, hostName: String) {
+    private fun saveLastPairedTvHost(
+        ip: String,
+        port: Int,
+        pin: String,
+        hostName: String,
+        deviceId: String = "",
+        wsPort: Int = 0
+    ) {
         prefs.edit()
             .putString(KEY_LAST_TV_IP, ip)
             .putInt(KEY_LAST_TV_PORT, port)
             .putString(KEY_LAST_TV_PIN, pin)
             .putString(KEY_LAST_TV_NAME, hostName)
+            .putString(KEY_LAST_TV_DEVICE_ID, deviceId.trim())
+            .putInt(KEY_LAST_TV_WS_PORT, wsPort.coerceIn(0, 65535))
             .apply()
     }
 
@@ -1671,7 +1809,19 @@ class TvSyncManager(
         stopV2WebSocketTransportLocked()
         val wsServer = LanWebSocketServer(
             sharedKeyProvider = sharedKeyProvider,
-            frameAad = frameAad
+            frameAad = frameAad,
+            clientKeyResolver = { headers ->
+                val headerDeviceId = headers[LanWebSocketServer.HEADER_DEVICE_ID.lowercase(Locale.ROOT)].orEmpty().trim()
+                if (headerDeviceId.isNotEmpty()) {
+                    pairingController.getPairedDevice(headerDeviceId)?.let { record ->
+                        runCatching { SyncCryptoEngine.decodeKeyBase64(record.sharedKeyBase64) }
+                            .getOrNull()
+                            ?.takeIf { it.size == 32 }
+                    }
+                } else {
+                    null
+                }
+            }
         )
         wsServer.onClientDecryptedFrame = { clientId, plaintextJson ->
             handleIncomingV2ServerFrame(wsServer, clientId, plaintextJson)
@@ -1740,7 +1890,8 @@ class TvSyncManager(
             sharedKeyProvider = sharedKeyProvider,
             frameAad = frameAad,
             reconnectInitialDelayMs = reconnectInitialDelayMs,
-            maxReconnectAttempts = maxReconnectAttempts
+            maxReconnectAttempts = maxReconnectAttempts,
+            clientDeviceIdProvider = { localDeviceId }
         )
         v2WebSocketClient = client
 
@@ -1909,12 +2060,38 @@ class TvSyncManager(
         }
     }
 
-    fun clearLastAckedRevisionsByPeer() = synchronized(deltaRevisionLock) {
-        prefs.edit().remove(KEY_LAST_ACKED_REVISIONS_BY_PEER).apply()
+    fun getLastSentAckedRevisionForPeer(peerDeviceId: String): Long = synchronized(deltaRevisionLock) {
+        val cleanPeer = peerDeviceId.trim().ifEmpty { DEFAULT_DELTA_PEER_ID }
+        val map = loadRevisionMapLocked(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER)
+        map[cleanPeer] ?: 0L
     }
 
-    private fun loadLastAckedRevisionsLocked(): Map<String, Long> {
-        val raw = prefs.getString(KEY_LAST_ACKED_REVISIONS_BY_PEER, "").orEmpty()
+    fun updateLastSentAckedRevisionForPeer(peerDeviceId: String, revision: Long) = synchronized(deltaRevisionLock) {
+        val cleanPeer = peerDeviceId.trim().ifEmpty { DEFAULT_DELTA_PEER_ID }
+        val safeRev = revision.coerceAtLeast(0L)
+        val map = loadRevisionMapLocked(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER).toMutableMap()
+        val prev = map[cleanPeer] ?: 0L
+        if (safeRev > prev) {
+            map[cleanPeer] = safeRev
+            persistRevisionMapLocked(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER, map)
+        }
+    }
+
+    fun clearLastAckedRevisionsByPeer() = synchronized(deltaRevisionLock) {
+        prefs.edit()
+            .remove(KEY_LAST_ACKED_REVISIONS_BY_PEER)
+            .remove(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER)
+            .apply()
+    }
+
+    private fun loadLastAckedRevisionsLocked(): Map<String, Long> =
+        loadRevisionMapLocked(KEY_LAST_ACKED_REVISIONS_BY_PEER)
+
+    private fun persistLastAckedRevisionsLocked(map: Map<String, Long>) =
+        persistRevisionMapLocked(KEY_LAST_ACKED_REVISIONS_BY_PEER, map)
+
+    private fun loadRevisionMapLocked(prefKey: String): Map<String, Long> {
+        val raw = prefs.getString(prefKey, "").orEmpty()
         if (raw.isBlank()) return emptyMap()
         return runCatching {
             val obj = JSONObject(raw)
@@ -1931,12 +2108,12 @@ class TvSyncManager(
         }.getOrDefault(emptyMap())
     }
 
-    private fun persistLastAckedRevisionsLocked(map: Map<String, Long>) {
+    private fun persistRevisionMapLocked(prefKey: String, map: Map<String, Long>) {
         val obj = JSONObject()
         for ((k, v) in map) {
             obj.put(k, v)
         }
-        prefs.edit().putString(KEY_LAST_ACKED_REVISIONS_BY_PEER, obj.toString()).apply()
+        prefs.edit().putString(prefKey, obj.toString()).apply()
     }
 
     /**
@@ -1981,6 +2158,77 @@ class TvSyncManager(
         sendResult
     }
 
+    suspend fun sendHelloFrame(hello: SyncHelloFrame): Result<Unit> = withContext(Dispatchers.IO) {
+        val payload = hello.toJson().toString()
+        val client = v2WebSocketClient
+        val server = v2WebSocketServer
+        when {
+            client != null && client.connectionState.value == TransportConnectionState.CONNECTED -> {
+                client.sendEncryptedFrame(payload)
+            }
+            server != null && server.connectedClientCount > 0 -> {
+                server.sendEncryptedFrame(payload)
+            }
+            else -> Result.failure(IllegalStateException("No active Sync v2 WebSocket transport for SYNC_HELLO"))
+        }
+    }
+
+    private fun handlePeerInstallReinstallCheck(peerDeviceId: String, peerInstallId: String) = synchronized(deltaRevisionLock) {
+        val cleanPeer = peerDeviceId.trim()
+        val cleanInstall = peerInstallId.trim()
+        if (cleanPeer.isEmpty() || cleanInstall.isEmpty()) return@synchronized
+
+        val raw = prefs.getString(KEY_PEER_INSTALL_IDS, "").orEmpty()
+        val installMap = runCatching {
+            val obj = if (raw.isBlank()) JSONObject() else JSONObject(raw)
+            val result = mutableMapOf<String, String>()
+            val keys = obj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                val value = obj.optString(key, "").trim()
+                if (key.isNotBlank() && value.isNotEmpty()) {
+                    result[key] = value
+                }
+            }
+            result
+        }.getOrDefault(mutableMapOf())
+
+        val previousInstall = installMap[cleanPeer]
+        if (!previousInstall.isNullOrBlank() && previousInstall != cleanInstall) {
+            val ackMap = loadLastAckedRevisionsLocked().toMutableMap()
+            ackMap[cleanPeer] = 0L
+            persistLastAckedRevisionsLocked(ackMap)
+
+            val sentAckMap = loadRevisionMapLocked(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER).toMutableMap()
+            sentAckMap[cleanPeer] = 0L
+            persistRevisionMapLocked(KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER, sentAckMap)
+        }
+        if (previousInstall != cleanInstall) {
+            installMap[cleanPeer] = cleanInstall
+            val outObj = JSONObject()
+            for ((k, v) in installMap) {
+                outObj.put(k, v)
+            }
+            prefs.edit().putString(KEY_PEER_INSTALL_IDS, outObj.toString()).apply()
+        }
+    }
+
+    private fun applyRemoteHelloFrame(remoteHello: SyncHelloFrame): SyncHelloFrame? {
+        handlePeerInstallReinstallCheck(remoteHello.deviceId, remoteHello.installId)
+        _sessionState.update { current ->
+            current.copy(
+                connectedPeerDeviceId = remoteHello.deviceId,
+                connectedPeerName = current.connectedPeerName.ifBlank { remoteHello.deviceName }
+            )
+        }
+        val provider = localHelloProvider ?: return null
+        val localHello = provider.invoke()
+        val negotiated = SyncCapabilityRegistry.negotiate(localHello, remoteHello)
+        _negotiatedSession.value = negotiated
+        onNegotiatedSessionChanged?.invoke(negotiated)
+        return localHello
+    }
+
     private suspend fun handleIncomingV2ServerFrame(
         wsServer: LanWebSocketServer,
         clientId: String,
@@ -1988,6 +2236,14 @@ class TvSyncManager(
     ) {
         val obj = runCatching { JSONObject(plaintextJson) }.getOrNull() ?: return
         when (obj.optString("kind", "")) {
+            SyncHelloFrame.FRAME_KIND_HELLO -> {
+                val remoteHello = SyncHelloFrame.fromJson(obj) ?: return
+                val localHello = applyRemoteHelloFrame(remoteHello)
+                if (localHello != null && serverHelloRepliedClients.add(clientId)) {
+                    wsServer.sendEncryptedFrameToClient(clientId, localHello.toJson().toString())
+                }
+            }
+
             SyncProtocolFrameKind.STATE_REQUEST -> {
                 val latest = buildLiveTvSnapshotForPush()
                 wsServer.sendEncryptedFrameToClient(clientId, latest.toJson().toString())
@@ -1995,6 +2251,9 @@ class TvSyncManager(
 
             SyncDeltaPacket.FRAME_KIND_REQ -> {
                 val fromDeviceId = obj.optString("fromDeviceId", "").trim()
+                if (fromDeviceId.isNotBlank()) {
+                    _sessionState.update { it.copy(connectedPeerDeviceId = fromDeviceId) }
+                }
                 val sinceRev = obj.optLong("sinceRevision", 0L).coerceAtLeast(0L)
                 val packet = onDeltaSyncRequestReceived?.invoke(fromDeviceId, sinceRev)
                     ?: SyncDeltaPacket(
@@ -2008,15 +2267,44 @@ class TvSyncManager(
 
             SyncDeltaPacket.FRAME_KIND_BATCH -> {
                 val packet = SyncDeltaPacket.fromJson(obj) ?: return
+                if (packet.fromDeviceId.isNotBlank()) {
+                    _sessionState.update { it.copy(connectedPeerDeviceId = packet.fromDeviceId) }
+                }
                 val replyPacket = onDeltaPacketReceived?.invoke(packet)
                 updateLastAckedRevisionForPeer(packet.fromDeviceId, packet.latestRevision)
+                val ackFrame = SyncDeltaAck(
+                    fromDeviceId = localDeviceId,
+                    ackedRevision = packet.latestRevision
+                ).toJson().toString()
+                wsServer.sendEncryptedFrameToClient(clientId, ackFrame)
                 if (replyPacket != null) {
                     wsServer.sendEncryptedFrameToClient(clientId, replyPacket.toJson().toString())
                 }
+                if (packet.hasMore) {
+                    val nextReq = JSONObject()
+                        .put("kind", SyncDeltaPacket.FRAME_KIND_REQ)
+                        .put("fromDeviceId", localDeviceId)
+                        .put("sinceRevision", packet.latestRevision)
+                        .toString()
+                    wsServer.sendEncryptedFrameToClient(clientId, nextReq)
+                }
+            }
+
+            SyncDeltaPacket.FRAME_KIND_ACK -> {
+                val ack = SyncDeltaAck.fromJson(obj) ?: return
+                if (ack.fromDeviceId.isNotBlank()) {
+                    _sessionState.update { it.copy(connectedPeerDeviceId = ack.fromDeviceId) }
+                }
+                updateLastSentAckedRevisionForPeer(ack.fromDeviceId, ack.ackedRevision)
+                onDeltaAckReceived?.invoke(ack)
             }
 
             SyncProtocolFrameKind.COMMAND -> {
                 val envelope = SyncCommandEnvelope.fromJson(obj) ?: return
+                val incomingDeviceId = envelope.deviceId.trim()
+                if (incomingDeviceId.isNotBlank()) {
+                    _sessionState.update { it.copy(connectedPeerDeviceId = incomingDeviceId) }
+                }
                 val gateAck = commandGate.validate(envelope, stateVersionCounter.get())
                 if (!gateAck.accepted) {
                     wsServer.sendEncryptedFrameToClient(clientId, gateAck.toJson().toString())
@@ -2081,6 +2369,11 @@ class TvSyncManager(
     private fun handleIncomingV2ClientFrame(plaintextJson: String) {
         val obj = runCatching { JSONObject(plaintextJson) }.getOrNull() ?: return
         when (obj.optString("kind", "")) {
+            SyncHelloFrame.FRAME_KIND_HELLO -> {
+                val remoteHello = SyncHelloFrame.fromJson(obj) ?: return
+                applyRemoteHelloFrame(remoteHello)
+            }
+
             SyncProtocolFrameKind.ACK -> {
                 val ack = SyncCommandAck.fromJson(obj) ?: return
                 pendingAckWaiters.remove(ack.cmdId)?.complete(ack)
@@ -2108,10 +2401,31 @@ class TvSyncManager(
                 scope.launch(Dispatchers.IO) {
                     val replyPacket = onDeltaPacketReceived?.invoke(packet)
                     updateLastAckedRevisionForPeer(packet.fromDeviceId, packet.latestRevision)
-                    if (replyPacket != null && client != null && client.connectionState.value == TransportConnectionState.CONNECTED) {
-                        client.sendEncryptedFrame(replyPacket.toJson().toString())
+                    if (client != null && client.connectionState.value == TransportConnectionState.CONNECTED) {
+                        val ackFrame = SyncDeltaAck(
+                            fromDeviceId = localDeviceId,
+                            ackedRevision = packet.latestRevision
+                        ).toJson().toString()
+                        client.sendEncryptedFrame(ackFrame)
+                        if (replyPacket != null) {
+                            client.sendEncryptedFrame(replyPacket.toJson().toString())
+                        }
+                        if (packet.hasMore) {
+                            val nextReq = JSONObject()
+                                .put("kind", SyncDeltaPacket.FRAME_KIND_REQ)
+                                .put("fromDeviceId", localDeviceId)
+                                .put("sinceRevision", packet.latestRevision)
+                                .toString()
+                            client.sendEncryptedFrame(nextReq)
+                        }
                     }
                 }
+            }
+
+            SyncDeltaPacket.FRAME_KIND_ACK -> {
+                val ack = SyncDeltaAck.fromJson(obj) ?: return
+                updateLastSentAckedRevisionForPeer(ack.fromDeviceId, ack.ackedRevision)
+                onDeltaAckReceived?.invoke(ack)
             }
 
             SyncProtocolFrameKind.STATE_SNAPSHOT -> {
@@ -2220,7 +2534,42 @@ class TvSyncManager(
         _sessionState.update { current ->
             if (current.v2WsPort != 0) current.copy(v2WsPort = 0) else current
         }
+        liveDeltaPushJob?.cancel()
+        liveDeltaPushJob = null
+        _negotiatedSession.value = null
+        serverHelloRepliedClients.clear()
         _lifecycleState.value = SyncSessionLifecycleState.DISCONNECTED
+    }
+
+    /**
+     * Schedules a debounced live delta push over the currently active encrypted WebSocket session
+     * so local favorites, watch-state checkpoints, and preference updates sync automatically
+     * without waiting for a reconnect.
+     */
+    fun scheduleDebouncedDeltaPush(
+        debounceMs: Long = 400L,
+        packetProvider: suspend (peerDeviceId: String) -> SyncDeltaPacket?
+    ) {
+        liveDeltaPushJob?.cancel()
+        liveDeltaPushJob = scope.launch(Dispatchers.IO) {
+            delay(debounceMs.coerceAtLeast(0L))
+            val client = v2WebSocketClient
+            val server = v2WebSocketServer
+            val clientActive = client != null && client.connectionState.value == TransportConnectionState.CONNECTED
+            val serverActive = server != null && server.connectedClientCount > 0
+            if (!clientActive && !serverActive) return@launch
+
+            val peerId = _sessionState.value.connectedPeerDeviceId
+                .ifBlank { getSavedTvV2Target()?.third.orEmpty() }
+            val packet = runCatching { packetProvider(peerId) }.getOrNull() ?: return@launch
+            if (packet.entries.isEmpty()) return@launch
+            val payload = packet.toJson().toString()
+            if (clientActive) {
+                client?.sendEncryptedFrame(payload)
+            } else if (serverActive) {
+                server?.sendEncryptedFrame(payload)
+            }
+        }
     }
 
     fun buildQrPairingPayloadV2(
@@ -2318,17 +2667,26 @@ class TvSyncManager(
                         @Suppress("DEPRECATION")
                         val hostIp = resolved.host?.hostAddress ?: return
                         val port = resolved.port
+                        val attrs = resolved.attributes
+                        val discoveredDeviceId = attrs["did"]?.let { String(it, Charsets.UTF_8).trim() }.orEmpty()
+                        val discoveredWsPort = attrs["ws"]?.let { String(it, Charsets.UTF_8).trim().toIntOrNull() }
+                            ?.takeIf { it in 1..65535 } ?: 0
+                        val discoveredProtocolVersion = attrs["pv"]?.let { String(it, Charsets.UTF_8).trim().toIntOrNull() }
+                            ?.coerceAtLeast(2) ?: 2
                         val hostItem = DiscoveredTvHost(
                             serviceName = resolved.serviceName ?: "SetPlay TV",
                             hostIp = hostIp,
-                            port = port
+                            port = port,
+                            deviceId = discoveredDeviceId,
+                            wsPort = discoveredWsPort,
+                            protocolVersion = discoveredProtocolVersion
                         )
                         _sessionState.update { current ->
-                            if (current.discoveredTvHosts.none { it.hostIp == hostIp && it.port == port }) {
-                                current.copy(discoveredTvHosts = current.discoveredTvHosts + hostItem)
-                            } else {
-                                current
+                            val filtered = current.discoveredTvHosts.filterNot { existing ->
+                                (existing.hostIp == hostIp && existing.port == port) ||
+                                    (discoveredDeviceId.isNotEmpty() && existing.deviceId.equals(discoveredDeviceId, ignoreCase = true))
                             }
+                            current.copy(discoveredTvHosts = filtered + hostItem)
                         }
                     } finally {
                         drainNextNsdResolve(nsdManager)
@@ -2360,6 +2718,11 @@ class TvSyncManager(
                 serviceName = "SetPlay-TV-${Build.MODEL.take(12)}"
                 serviceType = NSD_SERVICE_TYPE
                 setPort(port)
+                setAttribute("did", localDeviceId)
+                if (v2WebSocketPort > 0) {
+                    setAttribute("ws", v2WebSocketPort.toString())
+                }
+                setAttribute("pv", SyncHelloFrame.CURRENT_PROTOCOL_VERSION.toString())
             }
             val regListener = object : NsdManager.RegistrationListener {
                 override fun onServiceRegistered(nsdServiceInfo: NsdServiceInfo?) {}
@@ -2395,13 +2758,18 @@ class TvSyncManager(
         private const val MAX_CONCURRENT_HTTP_CLIENTS = 8
         private const val PREFS_NAME = "setplay_tv_sync_prefs"
         private const val KEY_LOCAL_DEVICE_ID = "sync_v2_local_device_id"
+        private const val KEY_LOCAL_INSTALL_ID = "sync_v3_local_install_id"
+        private const val KEY_PEER_INSTALL_IDS = "sync_v3_peer_install_ids"
         private const val KEY_LAST_ACKED_REVISIONS_BY_PEER = "sync_v2_last_acked_revisions_by_peer"
+        private const val KEY_LAST_SENT_ACKED_REVISIONS_BY_PEER = "sync_v2_last_sent_acked_revisions_by_peer"
         private const val DEFAULT_DELTA_PEER_ID = "default_peer"
         private const val KEY_PERSISTENT_TV_PIN = "persistent_tv_host_pin"
         private const val KEY_LAST_TV_IP = "last_tv_ip"
         private const val KEY_LAST_TV_PORT = "last_tv_port"
         private const val KEY_LAST_TV_PIN = "last_tv_pin"
         private const val KEY_LAST_TV_NAME = "last_tv_name"
+        private const val KEY_LAST_TV_DEVICE_ID = "last_tv_device_id"
+        private const val KEY_LAST_TV_WS_PORT = "last_tv_ws_port"
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         fun defaultSyncHttpClient(): OkHttpClient {
