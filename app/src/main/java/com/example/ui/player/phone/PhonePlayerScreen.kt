@@ -1165,7 +1165,7 @@ fun PhoneHoldSpeedBoostPill(
         color = Color(0xCC0C1018),
         shape = RoundedCornerShape(24.dp),
         border = BorderStroke(0.8.dp, AmberGold.copy(alpha = 0.55f)),
-        shadowElevation = 10.dp,
+        shadowElevation = 6.dp,
         modifier = modifier.testTag("phone_hold_speed_boost_pill")
     ) {
         Column(
