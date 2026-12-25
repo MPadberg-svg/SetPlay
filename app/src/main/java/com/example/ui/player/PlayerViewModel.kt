@@ -51,6 +51,8 @@ import com.example.player.core.PlaybackRecoveryAction
 import com.example.player.core.PlaybackService
 import com.example.player.core.PlayerTrackManager
 import com.example.player.core.StreamUrlBuilder
+import com.example.ui.player.phone.GestureZones
+import com.example.ui.player.phone.HoldSpeedGestureController
 import com.example.util.BouquetArchetype
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
@@ -341,6 +343,7 @@ data class PlayerUiState(
     val currentPositionMs: Long = 0L,
     val durationMs: Long = 0L,
     val playbackSpeed: Float = 1.0f,
+    val temporaryBoostSpeed: Float? = null,
     val aspectRatioMode: AspectRatioMode = AspectRatioMode.FIT,
     val bufferProfile: BufferProfile = BufferProfile.BALANCED,
     val resolutionLabel: String = "",
@@ -402,7 +405,10 @@ data class PlayerUiState(
     // Movie completion & Live TV debounced zap preview (ADR-014, ADR-017)
     val isMovieComplete: Boolean = false,
     val zapPreviewLabel: String? = null
-)
+) {
+    val isHoldSpeedBoostActive: Boolean
+        get() = temporaryBoostSpeed != null
+}
 
 /**
  * Pure orientation policy resolver for the Phone media player:
@@ -632,6 +638,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             if (isPlaying) {
                 startProgressTracking()
             } else {
+                endTemporarySpeedBoost()
                 stopProgressTracking()
             }
         }
@@ -658,6 +665,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
                 Player.STATE_ENDED -> {
+                    endTemporarySpeedBoost()
                     stopProgressTracking()
                     _uiState.value = _uiState.value.copy(isPlaying = false, isBuffering = false)
                     val endedState = _uiState.value
@@ -1124,9 +1132,10 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         }
         val effectiveStream = stream.copy(lastPositionMs = resolvedResumePositionMs)
 
-        // Reset playback speed to 1.0x when switching to a Live TV stream
-        if (isLiveStream && _uiState.value.playbackSpeed != 1.0f) {
-            player.playbackParameters = PlaybackParameters(1.0f)
+        // Clear any active temporary speed boost and align player speed to the stream's base speed
+        val targetBaseSpeed = if (isLiveStream) 1.0f else _uiState.value.playbackSpeed
+        if (_uiState.value.temporaryBoostSpeed != null || (isLiveStream && _uiState.value.playbackSpeed != 1.0f)) {
+            player.playbackParameters = PlaybackParameters(targetBaseSpeed)
         }
         if (isLiveStream) {
             liveSessionController.onChannelPlaying(effectiveStream)
@@ -1156,6 +1165,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             currentStream = effectiveStream,
             previousStream = previous,
             isLive = isLiveStream,
+            temporaryBoostSpeed = null,
             bufferProfile = effectiveBufferProfile,
             alternateQualityFeeds = if (isLiveStream) listOf(effectiveStream) else emptyList(),
             resolvedChannelSources = if (isLiveStream) {
@@ -1723,6 +1733,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun togglePlayPause() {
+        endTemporarySpeedBoost()
         if (player.isPlaying) {
             player.pause()
         } else {
@@ -1773,7 +1784,50 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
     fun setPlaybackSpeed(speed: Float) {
         if (_uiState.value.isLive) return
         player.playbackParameters = PlaybackParameters(speed)
-        _uiState.value = _uiState.value.copy(playbackSpeed = speed)
+        _uiState.value = _uiState.value.copy(
+            playbackSpeed = speed,
+            temporaryBoostSpeed = null
+        )
+    }
+
+    private fun isVodHoldSpeedEligible(state: PlayerUiState): Boolean {
+        return !state.isLive &&
+            state.currentStream?.streamType?.let {
+                it.equals("movie", ignoreCase = true) || it.equals("series", ignoreCase = true)
+            } == true
+    }
+
+    fun beginTemporarySpeedBoost(): Float? {
+        val state = _uiState.value
+        if (!isVodHoldSpeedEligible(state) || !state.isPlaying || state.isTouchLocked) {
+            return null
+        }
+        val entrySpeed = HoldSpeedGestureController().resolveEntrySpeed(state.playbackSpeed)
+        player.playbackParameters = PlaybackParameters(entrySpeed)
+        _uiState.value = state.copy(temporaryBoostSpeed = entrySpeed)
+        return entrySpeed
+    }
+
+    fun updateTemporarySpeedBoost(speed: Float) {
+        val state = _uiState.value
+        val activeBoost = state.temporaryBoostSpeed
+        if (activeBoost == null || !isVodHoldSpeedEligible(state) || !state.isPlaying || state.isTouchLocked) {
+            endTemporarySpeedBoost()
+            return
+        }
+        val clamped = speed.coerceIn(GestureZones.HOLD_SPEED_MIN, GestureZones.HOLD_SPEED_MAX)
+        if (kotlin.math.abs(clamped - activeBoost) >= 0.01f) {
+            player.playbackParameters = PlaybackParameters(clamped)
+            _uiState.value = state.copy(temporaryBoostSpeed = clamped)
+        }
+    }
+
+    fun endTemporarySpeedBoost() {
+        val state = _uiState.value
+        if (state.temporaryBoostSpeed == null) return
+        val baseSpeed = if (state.isLive) 1.0f else state.playbackSpeed
+        player.playbackParameters = PlaybackParameters(baseSpeed)
+        _uiState.value = state.copy(temporaryBoostSpeed = null)
     }
 
     fun toggleAspectRatio() {
@@ -2826,6 +2880,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        endTemporarySpeedBoost()
         PlaybackResourceGovernor.setPlaybackActive(false)
         stopProgressTracking()
         controlsFadeJob?.cancel()

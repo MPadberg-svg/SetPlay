@@ -1,7 +1,9 @@
 package com.example.ui.player.phone
 
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.atan2
+import kotlin.math.round
 
 /**
  * Horizontal zone classification for mobile touch gestures (ADR-016):
@@ -40,6 +42,17 @@ object GestureZones {
     const val HUD_FADE_DELAY_MS = 800L
     const val TOUCH_LOCK_HOLD_DURATION_MS = 600L
     const val TOUCH_LOCK_PILL_VISIBLE_MS = 3_000L
+
+    const val HOLD_SPEED_LANDSCAPE_MIN_X_FRACTION = 0.65f
+    const val HOLD_SPEED_PORTRAIT_MIN_X_FRACTION = 0.60f
+    const val HOLD_SPEED_ACTIVATION_DELAY_MS = 320L
+    const val HOLD_SPEED_SLOP_DP = 12f
+    const val HOLD_SPEED_DEADBAND_DP = 14f
+    const val HOLD_SPEED_DP_PER_STEP = 28f
+    const val HOLD_SPEED_MIN = 1.25f
+    const val HOLD_SPEED_MAX = 3.0f
+    const val HOLD_SPEED_STEP = 0.25f
+    const val HOLD_SPEED_DEFAULT = 2.0f
 
     fun isInEdgeDeadZone(
         touchX: Float,
@@ -187,6 +200,59 @@ object GestureZones {
             DragCommitDirection.REJECTED_DIAGONAL
         }
     }
+
+    /**
+     * Returns true when a touch coordinate lies inside the right-hand Hold-and-Slide speed boost
+     * activation region (outside edge/system-gesture dead zones and inside portrait video bounds).
+     */
+    fun isInHoldSpeedZone(
+        touchX: Float,
+        touchY: Float,
+        containerWidthPx: Float,
+        containerHeightPx: Float,
+        isLandscape: Boolean,
+        density: Float,
+        videoBoxTopPx: Float = 0f,
+        videoBoxBottomPx: Float = containerHeightPx,
+        topSystemGestureInsetPx: Float = 0f,
+        bottomSystemGestureInsetPx: Float = 0f,
+        leftSystemGestureInsetPx: Float = 0f,
+        rightSystemGestureInsetPx: Float = 0f
+    ): Boolean {
+        if (containerWidthPx <= 0f || containerHeightPx <= 0f || density <= 0f) {
+            return false
+        }
+        if (isInEdgeDeadZone(
+                touchX = touchX,
+                touchY = touchY,
+                containerWidthPx = containerWidthPx,
+                containerHeightPx = containerHeightPx,
+                density = density,
+                topSystemGestureInsetPx = topSystemGestureInsetPx,
+                bottomSystemGestureInsetPx = bottomSystemGestureInsetPx,
+                leftSystemGestureInsetPx = leftSystemGestureInsetPx,
+                rightSystemGestureInsetPx = rightSystemGestureInsetPx
+            )
+        ) {
+            return false
+        }
+        if (!isLandscape) {
+            val videoBoxHeightPx = (videoBoxBottomPx - videoBoxTopPx).coerceAtLeast(0f)
+            val minVideoBoxHeightPx = MIN_PORTRAIT_VIDEO_BOX_HEIGHT_DP * density
+            if (videoBoxHeightPx < minVideoBoxHeightPx ||
+                touchY < videoBoxTopPx ||
+                touchY > videoBoxBottomPx
+            ) {
+                return false
+            }
+        }
+        val minFraction = if (isLandscape) {
+            HOLD_SPEED_LANDSCAPE_MIN_X_FRACTION
+        } else {
+            HOLD_SPEED_PORTRAIT_MIN_X_FRACTION
+        }
+        return (touchX / containerWidthPx) >= minFraction
+    }
 }
 
 /**
@@ -260,3 +326,83 @@ class DoubleTapSeekAccumulator(
         lastDirectionSign = 0
     }
 }
+
+/**
+ * Pure deterministic controller for Mobile VOD Hold-and-Slide Temporary Playback Speed Boost
+ * (`1.25x`..`3.0x` in `0.25x` detents with a `14dp` anti-jitter deadband and `28dp` step spacing).
+ */
+class HoldSpeedGestureController {
+    private var entrySpeed: Float = GestureZones.HOLD_SPEED_DEFAULT
+    private var currentSpeed: Float = GestureZones.HOLD_SPEED_DEFAULT
+    private var anchorXPx: Float = 0f
+    private var hasClearedDeadband: Boolean = false
+    private var active: Boolean = false
+
+    fun resolveEntrySpeed(baseSpeed: Float): Float {
+        if (baseSpeed < 1.75f) return GestureZones.HOLD_SPEED_DEFAULT
+        val rawTarget = (baseSpeed + 0.5f).coerceIn(GestureZones.HOLD_SPEED_MIN, GestureZones.HOLD_SPEED_MAX)
+        val quarters = round(rawTarget / GestureZones.HOLD_SPEED_STEP).toInt().coerceIn(5, 12)
+        return (quarters * 25) / 100f
+    }
+
+    fun begin(baseSpeed: Float, anchorX: Float): Float {
+        entrySpeed = resolveEntrySpeed(baseSpeed)
+        currentSpeed = entrySpeed
+        anchorXPx = anchorX
+        hasClearedDeadband = false
+        active = true
+        return currentSpeed
+    }
+
+    fun updateDragX(currentX: Float, density: Float): Float {
+        if (!active) return currentSpeed
+        val safeDensity = density.coerceAtLeast(0.5f)
+        val dxDp = (currentX - anchorXPx) / safeDensity
+        if (!hasClearedDeadband) {
+            if (abs(dxDp) < GestureZones.HOLD_SPEED_DEADBAND_DP) {
+                return currentSpeed
+            }
+            hasClearedDeadband = true
+        }
+        val effectiveDxDp = when {
+            dxDp > GestureZones.HOLD_SPEED_DEADBAND_DP -> dxDp - GestureZones.HOLD_SPEED_DEADBAND_DP
+            dxDp < -GestureZones.HOLD_SPEED_DEADBAND_DP -> dxDp + GestureZones.HOLD_SPEED_DEADBAND_DP
+            else -> 0f
+        }
+        val steps = if (effectiveDxDp >= 0f) {
+            ((effectiveDxDp + 1e-4f) / GestureZones.HOLD_SPEED_DP_PER_STEP).toInt()
+        } else {
+            ((effectiveDxDp - 1e-4f) / GestureZones.HOLD_SPEED_DP_PER_STEP).toInt()
+        }
+        val entryQuarters = round(entrySpeed / GestureZones.HOLD_SPEED_STEP).toInt().coerceIn(5, 12)
+        val targetQuarters = (entryQuarters + steps).coerceIn(5, 12)
+        currentSpeed = (targetQuarters * 25) / 100f
+        return currentSpeed
+    }
+
+    fun currentSpeed(): Float = currentSpeed
+
+    fun isActive(): Boolean = active
+
+    fun reset() {
+        entrySpeed = GestureZones.HOLD_SPEED_DEFAULT
+        currentSpeed = GestureZones.HOLD_SPEED_DEFAULT
+        anchorXPx = 0f
+        hasClearedDeadband = false
+        active = false
+    }
+}
+
+/**
+ * Formats temporary hold-speed values cleanly with US decimal separators (`2.0×`, `1.25×`, `3.0×`).
+ */
+fun formatHoldSpeedLabel(speed: Float): String {
+    val quarters = round(speed / GestureZones.HOLD_SPEED_STEP).toInt()
+    val snapped = (quarters * 25) / 100f
+    return if (quarters % 2 != 0) {
+        String.format(Locale.US, "%.2f×", snapped)
+    } else {
+        String.format(Locale.US, "%.1f×", snapped)
+    }
+}
+

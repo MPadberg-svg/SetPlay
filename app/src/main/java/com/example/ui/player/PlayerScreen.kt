@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -42,6 +43,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -129,6 +131,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.onKeyEvent
 import com.example.ui.theme.tvFocusableControl
 import com.example.ui.theme.tvFocusablePill
@@ -136,6 +139,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
@@ -148,6 +153,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -167,6 +175,7 @@ import com.example.ui.player.phone.PhoneBackAction
 import com.example.ui.player.phone.PhoneChannelPanel
 import com.example.ui.player.phone.PhoneEdgeLevelBarHud
 import com.example.ui.player.phone.PhoneEpisodePanel
+import com.example.ui.player.phone.PhoneHoldSpeedBoostPill
 import com.example.ui.player.phone.PhonePanel
 import com.example.ui.player.phone.PhonePanelHost
 import com.example.ui.player.phone.PhonePlayerBottomActionBar
@@ -176,6 +185,7 @@ import com.example.ui.player.phone.PhoneSettingsPanel
 import com.example.ui.player.phone.PhoneSubtitlePanel
 import com.example.ui.player.phone.PhoneTouchLockOverlay
 import com.example.ui.player.phone.RememberAndRestoreWindowBrightnessEffect
+import com.example.ui.player.phone.phoneHoldSpeedGesture
 import com.example.ui.player.phone.phoneSafeDragGestures
 import com.example.ui.player.phone.resolveBrightnessHudLevel
 import com.example.ui.player.phone.resolvePhoneBackAction
@@ -317,6 +327,20 @@ fun PlayerScreen(
     }
 
     RememberAndRestoreWindowBrightnessEffect(activity)
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                viewModel.endTemporarySpeedBoost()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            viewModel.endTemporarySpeedBoost()
+        }
+    }
 
     var activePhonePanel by rememberSaveable { mutableStateOf(PhonePanel.NONE) }
     var touchLockPillPeekTick by remember { mutableIntStateOf(0) }
@@ -495,15 +519,62 @@ fun PlayerScreen(
         val currentIsLive by rememberUpdatedState(uiState.isLive)
         val currentIsTouchLocked by rememberUpdatedState(uiState.isTouchLocked)
         val currentIsChannelZapperOpen by rememberUpdatedState(uiState.isChannelZapperOpen)
-        val densityValue = LocalDensity.current.density
+        val currentIsHoldSpeedBoostActive by rememberUpdatedState(uiState.isHoldSpeedBoostActive)
+        val densityObj = LocalDensity.current
+        val densityValue = densityObj.density
+        val layoutDirection = LocalLayoutDirection.current
+        val haptic = LocalHapticFeedback.current
+        val systemGestureInsets = WindowInsets.systemGestures
+        val topSystemGestureInsetPx = systemGestureInsets.getTop(densityObj).toFloat()
+        val bottomSystemGestureInsetPx = systemGestureInsets.getBottom(densityObj).toFloat()
+        val leftSystemGestureInsetPx = systemGestureInsets.getLeft(densityObj, layoutDirection).toFloat()
+        val rightSystemGestureInsetPx = systemGestureInsets.getRight(densityObj, layoutDirection).toFloat()
         val isLandscapeViewport = screenWidth >= screenHeight
+        val isVodHoldSpeedEligible = !currentIsLive && (
+            uiState.currentStream?.streamType.equals("movie", ignoreCase = true) ||
+                uiState.currentStream?.streamType.equals("series", ignoreCase = true)
+            )
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                .phoneHoldSpeedGesture(
+                    enabled = activeEdition == SetPlayEdition.PHONE,
+                    isEligibleVod = isVodHoldSpeedEligible,
+                    isPlaying = uiState.isPlaying,
+                    isTouchLocked = currentIsTouchLocked,
+                    isZoomedIn = currentVideoZoomScale > 1.05f,
+                    hasOpenPanel = hasOpenMenuDrawerOrZapper,
+                    isLandscape = isLandscapeViewport,
+                    screenWidthPx = screenWidth,
+                    screenHeightPx = screenHeight,
+                    density = densityValue,
+                    topSystemGestureInsetPx = topSystemGestureInsetPx,
+                    bottomSystemGestureInsetPx = bottomSystemGestureInsetPx,
+                    leftSystemGestureInsetPx = leftSystemGestureInsetPx,
+                    rightSystemGestureInsetPx = rightSystemGestureInsetPx,
+                    videoBoxTopPx = 0f,
+                    videoBoxBottomPx = screenHeight,
+                    basePlaybackSpeed = uiState.playbackSpeed,
+                    onBoostStart = {
+                        val startedSpeed = viewModel.beginTemporarySpeedBoost()
+                        if (startedSpeed != null) {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        }
+                        startedSpeed
+                    },
+                    onBoostSpeedChange = { speed ->
+                        viewModel.updateTemporarySpeedBoost(speed)
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    },
+                    onBoostEnd = {
+                        viewModel.endTemporarySpeedBoost()
+                    }
+                )
                 .pointerInput(activeEdition) {
                     detectTapGestures(
                         onTap = {
+                            if (currentIsHoldSpeedBoostActive) return@detectTapGestures
                             if (currentIsTouchLocked) {
                                 touchLockPillPeekTick++
                                 isTouchLockPillVisible = true
@@ -552,10 +623,10 @@ fun PlayerScreen(
                     screenWidthPx = screenWidth,
                     screenHeightPx = screenHeight,
                     density = densityValue,
-                    topSystemGestureInsetPx = 0f,
-                    bottomSystemGestureInsetPx = 0f,
-                    leftSystemGestureInsetPx = 0f,
-                    rightSystemGestureInsetPx = 0f,
+                    topSystemGestureInsetPx = topSystemGestureInsetPx,
+                    bottomSystemGestureInsetPx = bottomSystemGestureInsetPx,
+                    leftSystemGestureInsetPx = leftSystemGestureInsetPx,
+                    rightSystemGestureInsetPx = rightSystemGestureInsetPx,
                     videoBoxTopPx = 0f,
                     videoBoxBottomPx = screenHeight,
                     onBrightnessDelta = { delta ->
@@ -569,7 +640,8 @@ fun PlayerScreen(
                     },
                     onScrubFinished = {
                         viewModel.onScrubComplete()
-                    }
+                    },
+                    isHoldSpeedActive = uiState.isHoldSpeedBoostActive
                 )
         )
 
@@ -642,6 +714,21 @@ fun PlayerScreen(
                     )
                 }
             }
+        }
+
+        // 2c. Mobile VOD Hold-and-Slide Temporary Playback Speed Boost Pill (PH-39)
+        AnimatedVisibility(
+            visible = activeEdition == SetPlayEdition.PHONE && uiState.temporaryBoostSpeed != null,
+            enter = fadeIn(tween(120)),
+            exit = fadeOut(tween(160)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 18.dp)
+        ) {
+            PhoneHoldSpeedBoostPill(
+                speed = uiState.temporaryBoostSpeed ?: 2.0f
+            )
         }
 
         // 3. Clean Cinema Subtitle Overlay (Movies & Series)

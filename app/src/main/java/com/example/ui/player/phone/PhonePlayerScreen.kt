@@ -3,7 +3,11 @@ package com.example.ui.player.phone
 import android.app.Activity
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -12,6 +16,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -53,6 +59,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Tv
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -77,6 +84,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -88,6 +96,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -113,6 +122,7 @@ import com.example.ui.theme.PaleGold
 import com.example.util.StreamMetadataParser
 import kotlinx.coroutines.delay
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.roundToInt
 import kotlin.math.sin
@@ -165,7 +175,8 @@ fun Modifier.phoneSafeDragGestures(
     onBrightnessDelta: (Float) -> Unit,
     onVolumeDelta: (Float) -> Unit,
     onScrubDeltaSeconds: (Long) -> Unit,
-    onScrubFinished: () -> Unit
+    onScrubFinished: () -> Unit,
+    isHoldSpeedActive: Boolean = false
 ): Modifier {
     if (!enabled) return this
     return this.pointerInput(
@@ -173,9 +184,14 @@ fun Modifier.phoneSafeDragGestures(
         isZoomedIn,
         isLive,
         isLandscape,
+        isHoldSpeedActive,
         screenWidthPx,
         screenHeightPx,
-        density
+        density,
+        topSystemGestureInsetPx,
+        bottomSystemGestureInsetPx,
+        leftSystemGestureInsetPx,
+        rightSystemGestureInsetPx
     ) {
         val scrubAccumulator = FloatScrubAccumulator()
         var startZone = PhoneGestureZone.DEAD_ZONE
@@ -189,7 +205,7 @@ fun Modifier.phoneSafeDragGestures(
                 totalDy = 0f
                 commitDirection = DragCommitDirection.NONE
                 scrubAccumulator.reset()
-                startZone = if (isTouchLocked || isZoomedIn) {
+                startZone = if (isTouchLocked || isZoomedIn || isHoldSpeedActive) {
                     PhoneGestureZone.DEAD_ZONE
                 } else {
                     GestureZones.classifyZone(
@@ -229,7 +245,7 @@ fun Modifier.phoneSafeDragGestures(
                 commitDirection = DragCommitDirection.NONE
             },
             onDrag = { change, dragAmount ->
-                if (isTouchLocked || isZoomedIn || startZone == PhoneGestureZone.DEAD_ZONE) {
+                if (isTouchLocked || isZoomedIn || isHoldSpeedActive || startZone == PhoneGestureZone.DEAD_ZONE) {
                     return@detectDragGestures
                 }
                 change.consume()
@@ -269,6 +285,171 @@ fun Modifier.phoneSafeDragGestures(
                 }
             }
         )
+    }
+}
+
+/**
+ * Interactive Mobile VOD Hold-and-Slide Temporary Playback Speed Boost modifier (PH-39):
+ * - Long-press (320ms inside 12dp slop) on the right-hand video zone temporarily boosts speed.
+ * - Horizontal slide adjusts speed across 1.25x..3.0x in 0.25x detents after a 14dp deadband.
+ * - Releasing, cancelling, or adding a second finger immediately restores the user's base speed.
+ * - Does not consume pointer events during the 320ms wait window so taps, double-taps, vertical
+ *   volume drags, and pinch-to-zoom continue working cleanly.
+ */
+fun Modifier.phoneHoldSpeedGesture(
+    enabled: Boolean,
+    isEligibleVod: Boolean,
+    isPlaying: Boolean,
+    isTouchLocked: Boolean,
+    isZoomedIn: Boolean,
+    hasOpenPanel: Boolean,
+    isLandscape: Boolean,
+    screenWidthPx: Float,
+    screenHeightPx: Float,
+    density: Float,
+    topSystemGestureInsetPx: Float,
+    bottomSystemGestureInsetPx: Float,
+    leftSystemGestureInsetPx: Float,
+    rightSystemGestureInsetPx: Float,
+    videoBoxTopPx: Float = 0f,
+    videoBoxBottomPx: Float = screenHeightPx,
+    basePlaybackSpeed: Float,
+    onBoostStart: () -> Float?,
+    onBoostSpeedChange: (Float) -> Unit,
+    onBoostEnd: () -> Unit
+): Modifier = composed {
+    if (!enabled) return@composed this
+
+    val currentIsEligibleVod by rememberUpdatedState(isEligibleVod)
+    val currentIsPlaying by rememberUpdatedState(isPlaying)
+    val currentIsTouchLocked by rememberUpdatedState(isTouchLocked)
+    val currentIsZoomedIn by rememberUpdatedState(isZoomedIn)
+    val currentHasOpenPanel by rememberUpdatedState(hasOpenPanel)
+    val currentIsLandscape by rememberUpdatedState(isLandscape)
+    val currentScreenWidthPx by rememberUpdatedState(screenWidthPx)
+    val currentScreenHeightPx by rememberUpdatedState(screenHeightPx)
+    val currentDensity by rememberUpdatedState(density)
+    val currentTopInsetPx by rememberUpdatedState(topSystemGestureInsetPx)
+    val currentBottomInsetPx by rememberUpdatedState(bottomSystemGestureInsetPx)
+    val currentLeftInsetPx by rememberUpdatedState(leftSystemGestureInsetPx)
+    val currentRightInsetPx by rememberUpdatedState(rightSystemGestureInsetPx)
+    val currentVideoBoxTopPx by rememberUpdatedState(videoBoxTopPx)
+    val currentVideoBoxBottomPx by rememberUpdatedState(videoBoxBottomPx)
+    val currentBaseSpeed by rememberUpdatedState(basePlaybackSpeed)
+    val currentOnBoostStart by rememberUpdatedState(onBoostStart)
+    val currentOnBoostSpeedChange by rememberUpdatedState(onBoostSpeedChange)
+    val currentOnBoostEnd by rememberUpdatedState(onBoostEnd)
+
+    this.pointerInput(enabled) {
+        val controller = HoldSpeedGestureController()
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false)
+            if (!currentIsEligibleVod ||
+                !currentIsPlaying ||
+                currentIsTouchLocked ||
+                currentIsZoomedIn ||
+                currentHasOpenPanel
+            ) {
+                return@awaitEachGesture
+            }
+            val activeDensity = currentDensity
+            if (!GestureZones.isInHoldSpeedZone(
+                    touchX = down.position.x,
+                    touchY = down.position.y,
+                    containerWidthPx = currentScreenWidthPx,
+                    containerHeightPx = currentScreenHeightPx,
+                    isLandscape = currentIsLandscape,
+                    density = activeDensity,
+                    videoBoxTopPx = currentVideoBoxTopPx,
+                    videoBoxBottomPx = currentVideoBoxBottomPx,
+                    topSystemGestureInsetPx = currentTopInsetPx,
+                    bottomSystemGestureInsetPx = currentBottomInsetPx,
+                    leftSystemGestureInsetPx = currentLeftInsetPx,
+                    rightSystemGestureInsetPx = currentRightInsetPx
+                )
+            ) {
+                return@awaitEachGesture
+            }
+
+            val pointerId = down.id
+            val downPos = down.position
+            val slopPx = GestureZones.HOLD_SPEED_SLOP_DP * activeDensity
+            var lastX = downPos.x
+            val deadlineNs = System.nanoTime() + GestureZones.HOLD_SPEED_ACTIVATION_DELAY_MS * 1_000_000L
+            var aborted = false
+            var waiting = true
+
+            while (waiting && !aborted) {
+                val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                if (remainingMs <= 0L) {
+                    waiting = false
+                } else {
+                    val event = this.withTimeoutOrNull(remainingMs) {
+                        awaitPointerEvent(PointerEventPass.Main)
+                    }
+                    if (event == null) {
+                        waiting = false
+                    } else if (event.changes.count { it.pressed } > 1) {
+                        aborted = true
+                    } else {
+                        val tracked = event.changes.firstOrNull { it.id == pointerId }
+                        if (tracked == null || !tracked.pressed || tracked.isConsumed) {
+                            aborted = true
+                        } else {
+                            lastX = tracked.position.x
+                            val dist = (tracked.position - downPos).getDistance()
+                            if (dist > slopPx) {
+                                aborted = true
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (aborted ||
+                !currentIsEligibleVod ||
+                !currentIsPlaying ||
+                currentIsTouchLocked ||
+                currentIsZoomedIn ||
+                currentHasOpenPanel
+            ) {
+                return@awaitEachGesture
+            }
+
+            val startSpeed = currentOnBoostStart() ?: return@awaitEachGesture
+            controller.begin(baseSpeed = currentBaseSpeed, anchorX = lastX)
+            var lastEmittedSpeed = startSpeed
+
+            try {
+                var holding = true
+                while (holding) {
+                    val event = awaitPointerEvent(PointerEventPass.Main)
+                    val tracked = event.changes.firstOrNull { it.id == pointerId }
+                    if (event.changes.count { it.pressed } > 1 ||
+                        !currentIsEligibleVod ||
+                        !currentIsPlaying ||
+                        currentIsTouchLocked ||
+                        currentHasOpenPanel
+                    ) {
+                        tracked?.consume()
+                        holding = false
+                    } else if (tracked == null || !tracked.pressed) {
+                        tracked?.consume()
+                        holding = false
+                    } else {
+                        tracked.consume()
+                        val nextSpeed = controller.updateDragX(tracked.position.x, currentDensity)
+                        if (abs(nextSpeed - lastEmittedSpeed) >= 0.01f) {
+                            lastEmittedSpeed = nextSpeed
+                            currentOnBoostSpeedChange(nextSpeed)
+                        }
+                    }
+                }
+            } finally {
+                controller.reset()
+                currentOnBoostEnd()
+            }
+        }
     }
 }
 
@@ -937,4 +1118,114 @@ private fun PhoneBottomActionChip(
         }
     }
 }
+
+/**
+ * Obsidian Glass & Amber Gold floating HUD pill displayed at top-center during an active
+ * Mobile VOD Hold-and-Slide Temporary Playback Speed Boost (PH-39).
+ */
+@Composable
+fun PhoneHoldSpeedBoostPill(
+    speed: Float,
+    modifier: Modifier = Modifier
+) {
+    val initialSpeed = remember { speed }
+    var showSlideHint by remember { mutableStateOf(true) }
+    LaunchedEffect(speed) {
+        if (abs(speed - initialSpeed) >= 0.01f) {
+            showSlideHint = false
+        }
+    }
+    LaunchedEffect(Unit) {
+        delay(1_200L)
+        showSlideHint = false
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "hold_speed_chevron_pulse")
+    val chevronAlpha by pulseTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 1.0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 480),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "hold_speed_chevron_alpha"
+    )
+
+    val progressFraction = (
+        (speed - GestureZones.HOLD_SPEED_MIN) /
+            (GestureZones.HOLD_SPEED_MAX - GestureZones.HOLD_SPEED_MIN)
+        ).coerceIn(0f, 1f)
+    val animatedProgress by animateFloatAsState(
+        targetValue = progressFraction,
+        animationSpec = tween(durationMillis = 90),
+        label = "hold_speed_progress"
+    )
+
+    Surface(
+        color = Color(0xCC0C1018),
+        shape = RoundedCornerShape(24.dp),
+        border = BorderStroke(0.8.dp, AmberGold.copy(alpha = 0.55f)),
+        shadowElevation = 10.dp,
+        modifier = modifier.testTag("phone_hold_speed_boost_pill")
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FastForward,
+                    contentDescription = "Fast-forward speed boost",
+                    tint = AmberGold.copy(alpha = chevronAlpha),
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = formatHoldSpeedLabel(speed),
+                    color = Color.White,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
+                    softWrap = false
+                )
+            }
+
+            Spacer(modifier = Modifier.height(5.dp))
+
+            Box(
+                modifier = Modifier
+                    .width(96.dp)
+                    .height(3.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.White.copy(alpha = 0.16f))
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth(animatedProgress.coerceAtLeast(0.08f))
+                        .fillMaxHeight()
+                        .clip(RoundedCornerShape(50))
+                        .background(AmberGold)
+                )
+            }
+
+            AnimatedVisibility(
+                visible = showSlideHint,
+                enter = fadeIn(tween(120)),
+                exit = fadeOut(tween(220))
+            ) {
+                Text(
+                    text = "← Slide →",
+                    color = Champagne.copy(alpha = 0.78f),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+    }
+}
+
 
