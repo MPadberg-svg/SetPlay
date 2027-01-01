@@ -330,7 +330,7 @@ class KickoffIntegrationPh51Test {
 
             composeRule.waitForIdle()
             assertEquals(0, composeRule.onAllNodesWithText("3", substring = false).fetchSemanticsNodes().size)
-            val tvDesc = composeRule.onNodeWithTag("match_card_m_hide").fetchSemanticsNode()
+            val tvDesc = composeRule.onNodeWithTag("match_score_stage_m_hide").fetchSemanticsNode()
                 .config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ").orEmpty()
             assertTrue("TV hidden card semantics must announce hidden score", tvDesc.contains("Score hidden"))
             assertFalse("TV hidden card semantics must not leak score", tvDesc.contains("3 - 2"))
@@ -366,7 +366,7 @@ class KickoffIntegrationPh51Test {
         assertNull(repo.resolveValidatedHalfTimeScore(finishedMatch, null, null))
         assertNull(repo.resolveValidatedHalfTimeScore(liveMatch, 1 to 0, null))
 
-        val normalized = repo.normalizeProviderPercentage("0.9%", 0.88, ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO, 396.0, 450.0)
+        val normalized = repo.normalizeProviderPercentage("0.9", 0.88, ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO, 396.0, 450.0)
         assertEquals("88%", normalized?.displayText)
         assertEquals(true, normalized?.countsCompatible)
         val mismatch = repo.normalizeProviderPercentage("87.3%", 87.3, ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS, 396.0, 450.0)

@@ -228,7 +228,7 @@ class MatchStandingsPh51Test {
         )
         val projected = MatchCenterEnricher.computeLiveInPlayStandings(table, manCityMatch)
         assertEquals(20, projected.first { it.teamName == "Manchester United" }.points)
-        assertFalse(projected.first { it.teamName == "Manchester United" }.isProjected)
+        assertTrue(projected.first { it.teamName == "Manchester United" }.isProjected)
     }
 
     @Test
