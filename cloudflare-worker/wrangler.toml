@@ -20,3 +20,7 @@ crons = ["*/2 * * * *"]
 # Configure upstream provider API keys as encrypted Cloudflare Worker secrets (never commit values here):
 #   wrangler secret put API_FOOTBALL_KEY
 #   wrangler secret put FOOTBALL_DATA_KEY
+
+[[kv_namespaces]]
+binding = "KICKOFF_KV"
+id = "1b59d103142a4a328ad95656b9918fc7"
