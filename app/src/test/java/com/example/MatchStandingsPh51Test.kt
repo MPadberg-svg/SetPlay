@@ -223,8 +223,8 @@ class MatchStandingsPh51Test {
 
         val manCityMatch = buildMatch(status = MatchStatus.LIVE, homeScore = 2, awayScore = 0, homeTeamId = "mc", homeTeamName = "Manchester City", awayTeamId = "ars", awayTeamName = "Arsenal")
         val table = listOf(
-            LeagueStandingRow(1, "Manchester United", "", 10, 6, 2, 2, "+5", 20, teamId = "mu"),
-            LeagueStandingRow(2, "Arsenal", "", 10, 6, 1, 3, "+4", 19, teamId = "ars")
+            LeagueStandingRow(1, "Manchester United", "", 10, 6, 2, 2, "+5", 20, emptyList(), teamId = "mu"),
+            LeagueStandingRow(2, "Arsenal", "", 10, 6, 1, 3, "+4", 19, emptyList(), teamId = "ars")
         )
         val projected = MatchCenterEnricher.computeLiveInPlayStandings(table, manCityMatch)
         assertEquals(20, projected.first { it.teamName == "Manchester United" }.points)
@@ -337,7 +337,7 @@ class MatchStandingsPh51Test {
             )
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
-                    MatchCenterFullDialog(dossier = dossier, isLive = false, onDismiss = {}, onWatchOnMenaChannel = {})
+                    MatchCenterFullDialog(dossier = dossier, onDismiss = {}, onWatchOnMenaChannel = {})
                 }
             }
             composeTestRule.onNodeWithTag("tv_widescreen_match_center_studio").assertIsDisplayed()

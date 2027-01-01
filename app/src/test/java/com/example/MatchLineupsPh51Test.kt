@@ -362,7 +362,7 @@ class MatchLineupsPh51Test {
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
-                        dossier = dossier, isLive = false, onDismiss = {},
+                        dossier = dossier, onDismiss = {},
                         onWatchOnMenaChannel = {}, onRefreshLineups = {}
                     )
                 }

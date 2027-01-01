@@ -145,8 +145,8 @@ class KickoffSpoilerProtectionPh51Test {
             awayFormLast5 = listOf("W", "L", "W", "W", "D"),
             h2hMeetings = emptyList(),
             standingsTable = listOf(
-                LeagueStandingRow(1, "h1", "Al Hilal", "", 23, 19, 3, 1, 55, 16, 39, 60, isCurrentMatchTeam = true),
-                LeagueStandingRow(2, "a1", "Al Nassr", "", 23, 16, 4, 3, 48, 22, 26, 52, isCurrentMatchTeam = true)
+                LeagueStandingRow(1, "Al Hilal", "", 23, 19, 3, 1, "+39", 60, emptyList(), isHomeTeam = true, teamId = "h1"),
+                LeagueStandingRow(2, "Al Nassr", "", 23, 16, 4, 3, "+26", 52, emptyList(), isAwayTeam = true, teamId = "a1")
             ),
             menaBroadcastGuide = listOf(
                 MenaBroadcastChannelInfo("beIN Sports 1 HD", "beIN Sports", "HD", "", "", true, ChannelConfidence.CONFIRMED)

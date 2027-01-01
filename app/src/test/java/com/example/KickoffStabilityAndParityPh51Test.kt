@@ -203,6 +203,10 @@ class KickoffStabilityAndParityPh51Test {
                 FlashscoreMatchCard(
                     match = noValidBroadcaster,
                     selectedCountryZone = UserZoneRegistry.getZoneByCode("GB"),
+                    isHomeTeamFavorite = false,
+                    isAwayTeamFavorite = false,
+                    onToggleHomeFavorite = {},
+                    onToggleAwayFavorite = {},
                     onOpenDossier = {},
                     onWatchBeinClicked = { watchClicks++ },
                     onTogglePinMatch = {}
@@ -310,7 +314,16 @@ class KickoffStabilityAndParityPh51Test {
             // 2. External playlist switch during suspended lookup dismisses matcher & prevents stale playback
             activePl = playlist(2L)
             vm.onObservedActivePlaylistIdChanged(2L)
-            pendingLookup.complete(MenaChannelMatchResult(listOf(stream(10L, 1L, isFavorite = true)), emptyList(), "beIN Sports 1 HD", "beIN"))
+            pendingLookup.complete(
+                MenaChannelMatchResult(
+                    favoriteMatches = listOf(stream(10L, 1L, isFavorite = true)),
+                    livePlaylistCandidates = emptyList(),
+                    resolvedChannelLabel = "beIN Sports 1 HD",
+                    resolvedProviderName = "beIN",
+                    usedMenaFallbackProvider = false,
+                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
+                )
+            )
             ShadowLooper.idleMainLooper()
             assertNull(vm.beinChannelMatcherState.value)
             assertTrue(played.isEmpty())
@@ -318,7 +331,14 @@ class KickoffStabilityAndParityPh51Test {
             // 3. External deletion during suspended Favorite persistence cancels & prevents playback
             val candidate = stream(20L, 2L, isFavorite = false)
             vm.matcherLookupExecutorOverride = { _, _, _ ->
-                MenaChannelMatchResult(emptyList(), listOf(candidate), "beIN Sports 1 HD", "beIN")
+                MenaChannelMatchResult(
+                    favoriteMatches = emptyList(),
+                    livePlaylistCandidates = listOf(candidate),
+                    resolvedChannelLabel = "beIN Sports 1 HD",
+                    resolvedProviderName = "beIN",
+                    usedMenaFallbackProvider = false,
+                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
+                )
             }
             val pendingSave = CompletableDeferred<Unit>()
             vm.matcherPersistFavoriteOverride = { _, _ -> pendingSave.await() }

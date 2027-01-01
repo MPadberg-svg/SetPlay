@@ -103,10 +103,10 @@ class MatchCenterHeaderPh51Test {
                 channelName = "SSC 1 HD",
                 providerGroup = "SSC Sports",
                 qualityBadge = "HD",
-                commentatorInfo = "",
+                commentaryInfo = "",
                 satelliteInfo = "",
                 isPrimaryBroadcaster = true,
-                confidence = ChannelConfidence.PLAYLIST_MATCHED
+                confidence = ChannelConfidence.USER_PLAYLIST
             )
         )
     ) = MatchFullDossier(
@@ -178,7 +178,7 @@ class MatchCenterHeaderPh51Test {
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
-                        dossier = dossier, isLive = false,
+                        dossier = dossier,
                         onDismiss = { dismissedCount++ }, onWatchOnMenaChannel = { watchedChannel = it }
                     )
                 }
@@ -228,7 +228,7 @@ class MatchCenterHeaderPh51Test {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
                         dossier = buildDossier(match = liveMatch, fullTimeScoreLabel = null),
-                        isLive = true, onDismiss = {}, onWatchOnMenaChannel = { watchedChannel = it }
+                        onDismiss = {}, onWatchOnMenaChannel = { watchedChannel = it }
                     )
                 }
             }
@@ -251,7 +251,7 @@ class MatchCenterHeaderPh51Test {
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
-                        dossier = currentDossier, isLive = false,
+                        dossier = currentDossier,
                         onDismiss = { dismissedCount++ }, onWatchOnMenaChannel = {}
                     )
                 }
@@ -305,7 +305,7 @@ class MatchCenterHeaderPh51Test {
                             refereeName = "", attendanceLabel = "", homeFormation = "", awayFormation = "",
                             guide = emptyList()
                         ),
-                        isLive = false, onDismiss = {}, onWatchOnMenaChannel = {}
+                        onDismiss = {}, onWatchOnMenaChannel = {}
                     )
                 }
             }
@@ -345,7 +345,7 @@ class MatchCenterHeaderPh51Test {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
                         dossier = buildDossier(buildMatch(status = MatchStatus.FINISHED)),
-                        isLive = false, onDismiss = { dismissedCount++ }, onWatchOnMenaChannel = {}
+                        onDismiss = { dismissedCount++ }, onWatchOnMenaChannel = {}
                     )
                 }
             }

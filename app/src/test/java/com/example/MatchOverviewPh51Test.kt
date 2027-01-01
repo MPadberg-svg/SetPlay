@@ -225,7 +225,7 @@ class MatchOverviewPh51Test {
 
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
-                    MatchCenterFullDialog(dossier = dossier, isLive = false, onDismiss = {}, onWatchOnMenaChannel = {})
+                    MatchCenterFullDialog(dossier = dossier, onDismiss = {}, onWatchOnMenaChannel = {})
                 }
             }
 
@@ -276,7 +276,7 @@ class MatchOverviewPh51Test {
                 ) {
                     MatchCenterFullDialog(
                         dossier = buildDossier(match = upcoming, halfTimeScoreLabel = "HT - : -", fullTimeScoreLabel = null),
-                        isLive = false, onDismiss = {}, onWatchOnMenaChannel = {}
+                        onDismiss = {}, onWatchOnMenaChannel = {}
                     )
                 }
             }
@@ -307,7 +307,7 @@ class MatchOverviewPh51Test {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
                         dossier = buildDossier(match = liveUnknownScores, halfTimeScoreLabel = "HT - : -", fullTimeScoreLabel = null, events = events),
-                        isLive = true, onDismiss = {}, onWatchOnMenaChannel = {}
+                        onDismiss = {}, onWatchOnMenaChannel = {}
                     )
                 }
             }

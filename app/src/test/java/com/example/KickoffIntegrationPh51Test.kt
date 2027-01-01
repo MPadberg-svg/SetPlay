@@ -20,7 +20,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.repository.FootballMatch
 import com.example.data.repository.LeagueStandingRow
-import com.example.data.repository.MatchCenterRepository
+import com.example.data.repository.MatchCenterEnricher
 import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchLineupsData
 import com.example.data.repository.MatchStatus
@@ -41,6 +41,7 @@ import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -342,7 +343,7 @@ class KickoffIntegrationPh51Test {
 
     @Test
     fun sharedDataIntegrity_standingsShotMapHalftimeAndPercentagePipelineStayHonest() {
-        val repo = MatchCenterRepository()
+        val repo = MatchCenterEnricher(OkHttpClient())
         val liveMatch = sampleMatch(matchId = "m_s1", status = MatchStatus.LIVE, homeScore = 2, awayScore = 0, minute = "30'")
         val finishedMatch = liveMatch.copy(matchId = "m_s2", status = MatchStatus.FINISHED, liveMinuteOrBadge = "FT")
         val rows = listOf(
@@ -350,25 +351,25 @@ class KickoffIntegrationPh51Test {
             LeagueStandingRow(2, "Al Nassr", "", 20, 14, 4, 2, "+20", 46, emptyList(), isAwayTeam = true, teamId = "a1")
         )
 
-        val finishedState = MatchCenterRepository.resolveStandingsState(rows, finishedMatch, StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE)
+        val finishedState = MatchCenterEnricher.resolveStandingsState(rows, finishedMatch, StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE)
         assertFalse(finishedState.canProjectLive)
         assertEquals(48, finishedState.rowsFor(StandingsDisplayMode.PROJECTED).first().points)
 
-        val liveState = MatchCenterRepository.resolveStandingsState(rows, liveMatch, StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE)
+        val liveState = MatchCenterEnricher.resolveStandingsState(rows, liveMatch, StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE)
         assertTrue(liveState.canProjectLive)
         assertEquals(48, liveState.rowsFor(StandingsDisplayMode.PUBLISHED).first().points)
         assertEquals(51, liveState.rowsFor(StandingsDisplayMode.PROJECTED).first().points)
-        assertEquals(51, MatchCenterRepository.computeLiveInPlayStandings(liveState.projectedRows!!, liveMatch).first().points)
+        assertEquals(51, MatchCenterEnricher.computeLiveInPlayStandings(liveState.projectedRows!!, liveMatch).first().points)
 
         val emptyLineups = MatchLineupsData(false, "", "", "", "", emptyList(), emptyList(), emptyList(), emptyList(), emptyList())
         assertTrue(repo.buildShotMapForMatch(finishedMatch, null, emptyList(), emptyLineups, true).isEmpty())
         assertNull(repo.resolveValidatedHalfTimeScore(finishedMatch, null, null))
         assertNull(repo.resolveValidatedHalfTimeScore(liveMatch, 1 to 0, null))
 
-        val normalized = repo.normalizeProviderPercentage("0.9%", 0.88, ProviderPercentageUnit.FRACTION_0_TO_1, 396.0, 450.0)
+        val normalized = repo.normalizeProviderPercentage("0.9%", 0.88, ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO, 396.0, 450.0)
         assertEquals("88%", normalized?.displayText)
         assertEquals(true, normalized?.countsCompatible)
-        val mismatch = repo.normalizeProviderPercentage("87.3%", 87.3, ProviderPercentageUnit.PERCENTAGE_0_TO_100, 396.0, 450.0)
+        val mismatch = repo.normalizeProviderPercentage("87.3%", 87.3, ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS, 396.0, 450.0)
         assertEquals(false, mismatch?.countsCompatible)
     }
 

@@ -103,11 +103,11 @@ class MatchStatsPh51Test {
         val match = buildMatch()
         val goalTimeline = listOf(
             MatchTimelineEvent(
-                id = "g1", minute = 18, displayMinute = "18'", teamSide = MatchTeamSide.HOME,
+                id = "g1", minute = 18, minuteLabel = "18'", halfLabel = "1ST HALF", teamSide = MatchTeamSide.HOME,
                 eventType = MatchEventType.GOAL, primaryPlayer = "Striker A"
             ),
             MatchTimelineEvent(
-                id = "g2", minute = 55, displayMinute = "55'", teamSide = MatchTeamSide.AWAY,
+                id = "g2", minute = 55, minuteLabel = "55'", halfLabel = "2ND HALF", teamSide = MatchTeamSide.AWAY,
                 eventType = MatchEventType.PENALTY_GOAL, primaryPlayer = "Striker B"
             )
         )
@@ -368,7 +368,7 @@ class MatchStatsPh51Test {
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
                     MatchCenterFullDialog(
-                        dossier = dossier, isLive = false, onDismiss = {}, onWatchOnMenaChannel = {}
+                        dossier = dossier, onDismiss = {}, onWatchOnMenaChannel = {}
                     )
                 }
             }

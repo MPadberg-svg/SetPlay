@@ -324,7 +324,7 @@ class MatchStatsPercentagePh51Test {
             )
             composeTestRule.setContent {
                 CompositionLocalProvider(LocalReducedMotion provides true) {
-                    MatchCenterFullDialog(dossier = dossier, isLive = false, onDismiss = {}, onWatchOnMenaChannel = {})
+                    MatchCenterFullDialog(dossier = dossier, onDismiss = {}, onWatchOnMenaChannel = {})
                 }
             }
             composeTestRule.onNodeWithTag("match_center_tab_stats").performSemanticsAction(SemanticsActions.OnClick)
