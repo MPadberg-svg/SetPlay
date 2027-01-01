@@ -362,7 +362,14 @@ class KickoffStabilityAndParityPh51Test {
             // 5. Rapid playlist switch never cancels a newer valid request already opened for playlist 3
             activePl = playlist(3L)
             vm.matcherLookupExecutorOverride = { _, _, _ ->
-                MenaChannelMatchResult(emptyList(), listOf(stream(30L, 3L)), "beIN Sports 1 HD", "beIN")
+                MenaChannelMatchResult(
+                    favoriteMatches = emptyList(),
+                    livePlaylistCandidates = listOf(stream(30L, 3L)),
+                    resolvedChannelLabel = "beIN Sports 1 HD",
+                    resolvedProviderName = "beIN",
+                    usedMenaFallbackProvider = false,
+                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
+                )
             }
             vm.onWatchMatchOnBeinClicked(match, "beIN Sports 1 HD") { played.add(it) }
             ShadowLooper.idleMainLooper()

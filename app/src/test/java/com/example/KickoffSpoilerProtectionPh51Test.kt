@@ -159,7 +159,7 @@ class KickoffSpoilerProtectionPh51Test {
                 "Al Hilal lead 2-1 after two first-half strikes",
                 "Fixture kicks off at Kingdom Arena in Riyadh"
             ),
-            standingsProjectionEligibility = StandingsProjectionEligibility.ELIGIBLE_PUBLISHED_PRE_MATCH
+            standingsProjectionEligibility = StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE
         )
     }
 
