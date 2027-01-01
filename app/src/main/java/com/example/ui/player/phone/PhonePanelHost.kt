@@ -38,12 +38,14 @@ import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.ScreenRotation
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -60,6 +62,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.player.core.PlayerTrackManager
 import com.example.ui.player.AspectRatioMode
 import com.example.ui.theme.AmberGold
 import kotlin.math.roundToInt
@@ -435,6 +438,9 @@ fun PhoneSettingsPanel(
     onSelectAspectRatio: (AspectRatioMode) -> Unit,
     onToggleOrientation: () -> Unit,
     onActivateTouchLock: () -> Unit = {},
+    audioSyncOffsetMs: Int = 0,
+    onAdjustAudioSyncOffset: (Int) -> Unit = {},
+    onResetAudioSyncOffset: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     // Kept as optional defaulted parameter for call-site compatibility (Touch Lock lives on bottom bar)
@@ -543,6 +549,72 @@ fun PhoneSettingsPanel(
 
         HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
 
+        // 3b. Real-time Audio Sync Offset (-500ms..+500ms in 50ms steps)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("phone_audio_sync_controls"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            PhoneSettingsSectionLabel(
+                icon = Icons.Default.GraphicEq,
+                title = "Audio sync",
+                activeValueLabel = if (audioSyncOffsetMs != 0) {
+                    PlayerTrackManager.formatAudioSyncOffsetLabel(audioSyncOffsetMs)
+                } else {
+                    null
+                }
+            )
+            val isNonZero = audioSyncOffsetMs != 0
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(0.75.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(12.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PhoneAudioSyncChip(
+                    label = "-50ms",
+                    highlighted = false,
+                    onClick = { onAdjustAudioSyncOffset(-PlayerTrackManager.AUDIO_SYNC_OFFSET_STEP_MS) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("phone_audio_sync_decrease")
+                )
+                PhoneAudioSyncChip(
+                    label = PlayerTrackManager.formatAudioSyncOffsetLabel(audioSyncOffsetMs),
+                    highlighted = isNonZero,
+                    onClick = { if (isNonZero) onResetAudioSyncOffset() },
+                    modifier = Modifier
+                        .weight(1.1f)
+                        .testTag("phone_audio_sync_value")
+                )
+                PhoneAudioSyncChip(
+                    label = "+50ms",
+                    highlighted = false,
+                    onClick = { onAdjustAudioSyncOffset(PlayerTrackManager.AUDIO_SYNC_OFFSET_STEP_MS) },
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("phone_audio_sync_increase")
+                )
+                if (isNonZero) {
+                    PhoneAudioSyncChip(
+                        label = "Reset",
+                        highlighted = false,
+                        onClick = onResetAudioSyncOffset,
+                        modifier = Modifier
+                            .weight(0.9f)
+                            .testTag("phone_audio_sync_reset")
+                    )
+                }
+            }
+        }
+
+        HorizontalDivider(thickness = 0.5.dp, color = Color.White.copy(alpha = 0.08f))
+
         // 4. Screen Rotation toggle row (clean frameless translucent style)
         PhoneSettingsActionRow(
             icon = Icons.Default.ScreenRotation,
@@ -565,6 +637,42 @@ private fun formatSpeedChipLabel(speed: Float): String = when (speed) {
     1.0f -> "1x"
     2.0f -> "2x"
     else -> "${speed}x"
+}
+
+@Composable
+private fun PhoneAudioSyncChip(
+    label: String,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .heightIn(min = 48.dp)
+            .clip(shape)
+            .background(
+                if (highlighted) AmberGold.copy(alpha = 0.18f) else Color.Transparent
+            )
+            .border(
+                width = if (highlighted) 1.dp else 0.dp,
+                color = if (highlighted) AmberGold.copy(alpha = 0.72f) else Color.Transparent,
+                shape = shape
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 6.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text = label,
+            color = if (highlighted) AmberGold else Color.White.copy(alpha = 0.85f),
+            fontSize = 12.sp,
+            fontWeight = if (highlighted) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
 }
 
 @Composable

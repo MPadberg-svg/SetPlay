@@ -84,6 +84,7 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PhotoSizeSelectLarge
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.SportsSoccer
@@ -101,6 +102,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -111,6 +113,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
@@ -176,6 +179,9 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.ui.components.SetPlayBrandLogo
 import com.example.ui.components.SetPlayCompactEmblem
+import com.example.data.remote.AppReleaseInfo
+import com.example.data.remote.AppUpdateState
+import com.example.data.remote.GitHubUpdateChecker
 import com.example.ui.components.TvModalHost
 import com.example.ui.components.SetPlaySectionNavIcon
 import com.example.ui.components.resolveSetPlayLogoSpec
@@ -376,6 +382,7 @@ fun MainAppContent(
     val tvStateSnapshot by mainViewModel.tvSyncManager.tvStateSnapshot.collectAsStateWithLifecycle()
     val tvSyncLifecycleState by mainViewModel.tvSyncManager.lifecycleState.collectAsStateWithLifecycle()
     val syncDiagnostics by mainViewModel.syncDiagnostics.collectAsStateWithLifecycle()
+    val appUpdateState by mainViewModel.appUpdateState.collectAsStateWithLifecycle()
     val pairedPhoneDevices by mainViewModel.pairedDevices.collectAsStateWithLifecycle()
     val activeTvPairingSession by mainViewModel.activePairingSession.collectAsStateWithLifecycle()
     val pendingIncomingAccountImport by mainViewModel.pendingIncomingAccountImport.collectAsStateWithLifecycle()
@@ -466,6 +473,7 @@ fun MainAppContent(
     var isFullScreenPlayer by rememberSaveable { mutableStateOf(false) }
     val effectiveFullScreenPlayer = isFullScreenPlayer && playerUiState.currentStream != null
     var showNavigationMenuSheet by remember { mutableStateOf(false) }
+    var showAppUpdateDialog by remember { mutableStateOf(false) }
     var showTvSyncSheet by remember { mutableStateOf(false) }
     var openTvSyncSheetOnHostTab by remember { mutableStateOf(false) }
     var pendingStreamToPlay by remember { mutableStateOf<StreamEntity?>(null) }
@@ -849,6 +857,7 @@ fun MainAppContent(
                 showPinDialog ||
                 showTvSyncSheet ||
                 showNavigationMenuSheet ||
+                showAppUpdateDialog ||
                 beinChannelMatcherState != null ||
                 showCustomizeTeamsModal ||
                 showCountryZoneModal
@@ -874,6 +883,7 @@ fun MainAppContent(
                         }
                         showTvSyncSheet -> showTvSyncSheet = false
                         showNavigationMenuSheet -> showNavigationMenuSheet = false
+                        showAppUpdateDialog -> showAppUpdateDialog = false
                         beinChannelMatcherState != null -> mainViewModel.dismissBeinChannelMatcher()
                         showCustomizeTeamsModal -> mainViewModel.closeCustomizeTeamsModal()
                         showCountryZoneModal -> mainViewModel.closeCountryZoneModal()
@@ -1202,6 +1212,10 @@ fun MainAppContent(
                             onOpenKickoffSettings = {
                                 mainViewModel.openKickoffSettingsCenter(if (hasKickoffSourceIssue) 3 else 0)
                             },
+                            hasAppUpdateAvailable = appUpdateState is AppUpdateState.UpdateAvailable,
+                            onOpenAppUpdates = {
+                                showAppUpdateDialog = true
+                            },
                             activeRailItemFocusRequester = tvRailFocusRequester,
                             onRailFocusChanged = { hasFocus ->
                                 isFocusInTvLeftRail = hasFocus
@@ -1395,6 +1409,19 @@ fun MainAppContent(
                 Spacer(modifier = Modifier.height(10.dp))
 
                 DrawerMenuOptionRow(
+                    title = "App Updates",
+                    subtitle = "v${BuildConfig.VERSION_NAME} · ${if (activeEdition == com.example.util.SetPlayEdition.TV) "TV" else "Phone"}",
+                    icon = Icons.Default.Refresh,
+                    badgeText = if (appUpdateState is AppUpdateState.UpdateAvailable) "Update" else null,
+                    onClick = {
+                        showNavigationMenuSheet = false
+                        showAppUpdateDialog = true
+                    }
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                DrawerMenuOptionRow(
                     title = "Parental Lock & PIN Controls",
                     subtitle = "Salted SHA-256 PIN protection & category locks",
                     icon = Icons.Default.Security,
@@ -1511,6 +1538,29 @@ fun MainAppContent(
             syncDiagnostics = syncDiagnostics,
             onTriggerManualSyncNow = {
                 mainViewModel.triggerManualSyncNow()
+            }
+        )
+    }
+
+    if (showAppUpdateDialog) {
+        val currentContext = LocalContext.current
+        AppUpdateDialog(
+            appUpdateState = appUpdateState,
+            activeEdition = activeEdition,
+            onCheckNow = { mainViewModel.checkForAppUpdates(force = true) },
+            onOpenReleasePage = { release ->
+                runCatching {
+                    currentContext.startActivity(GitHubUpdateChecker.buildOpenReleasePageIntent(release))
+                }
+            },
+            onDismiss = {
+                val state = appUpdateState
+                if (state is AppUpdateState.UpdateAvailable) {
+                    mainViewModel.dismissUpdateBanner(state.release.versionName)
+                } else if (state is AppUpdateState.Error) {
+                    mainViewModel.resetUpdateError()
+                }
+                showAppUpdateDialog = false
             }
         )
     }
@@ -1762,10 +1812,255 @@ fun TvExitConfirmationDialog(
 }
 
 @Composable
+private fun AppUpdateDialog(
+    appUpdateState: AppUpdateState,
+    activeEdition: com.example.util.SetPlayEdition,
+    onCheckNow: () -> Unit,
+    onOpenReleasePage: (AppReleaseInfo?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val editionLabel = if (activeEdition == com.example.util.SetPlayEdition.TV) "TV" else "Phone"
+    val primaryFocusRequester = remember { FocusRequester() }
+    val activeRelease = (appUpdateState as? AppUpdateState.UpdateAvailable)?.release
+    val truncatedNotes = remember(activeRelease?.releaseNotes) {
+        val notes = activeRelease?.releaseNotes?.trim().orEmpty()
+        if (notes.length > 420) notes.take(420).trimEnd() + "…" else notes
+    }
+
+    @Composable
+    fun DialogBodyContent() {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = "Installed: v${BuildConfig.VERSION_NAME} · $editionLabel Edition",
+                color = Champagne,
+                fontSize = if (activeEdition == com.example.util.SetPlayEdition.TV) TV_MIN_BODY_SP.sp else 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+
+            when (appUpdateState) {
+                is AppUpdateState.Checking -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        modifier = Modifier.padding(vertical = 6.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            color = AmberGold,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Checking GitHub Releases for $editionLabel updates…",
+                            color = Color.White,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+                is AppUpdateState.UpToDate -> {
+                    Surface(
+                        color = Color(0xFF0A221E),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.55f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "You're up to date on SetPlay v${appUpdateState.currentVersion}.",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+                is AppUpdateState.UpdateAvailable -> {
+                    val release = appUpdateState.release
+                    Surface(
+                        color = Color(0xFF1A2234),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "New version available: v${release.versionName}",
+                                color = PaleGold,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.ExtraBold
+                            )
+                            Text(
+                                text = "Edition build: ${release.apkFileName}",
+                                color = Champagne,
+                                fontSize = 12.sp
+                            )
+                            if (truncatedNotes.isNotEmpty()) {
+                                Text(
+                                    text = truncatedNotes,
+                                    color = Color.White.copy(alpha = 0.9f),
+                                    fontSize = 12.sp,
+                                    lineHeight = 17.sp
+                                )
+                            }
+                        }
+                    }
+                }
+                is AppUpdateState.Error -> {
+                    Surface(
+                        color = Color(0xFF2B1316),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, LiveCrimson.copy(alpha = 0.7f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = appUpdateState.message,
+                            color = Color(0xFFFFC7C7),
+                            fontSize = 12.5.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                }
+                AppUpdateState.Idle -> {
+                    Text(
+                        text = "Tap Check Now to verify whether a newer SetPlay $editionLabel release is published on GitHub.",
+                        color = Champagne,
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(4.dp))
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = Color(0xFF1A2538),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Champagne.copy(alpha = 0.35f)),
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(12.dp))
+                        .tvFocusableAction(
+                            accentColor = AmberGold,
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = onDismiss
+                        )
+                ) {
+                    Text(
+                        text = "Dismiss",
+                        color = Color.White,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+
+                if (appUpdateState !is AppUpdateState.Checking) {
+                    Surface(
+                        color = Color(0xFF152936),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Color(0xFF2DD4BF).copy(alpha = 0.7f)),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .then(
+                                if (activeRelease == null) Modifier.focusRequester(primaryFocusRequester) else Modifier
+                            )
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = onCheckNow
+                            )
+                    ) {
+                        Text(
+                            text = "Check Now",
+                            color = Color.White,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+
+                if (activeRelease != null) {
+                    Surface(
+                        color = AmberGold,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(12.dp))
+                            .focusRequester(primaryFocusRequester)
+                            .tvFocusableAction(
+                                accentColor = PaleGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = { onOpenReleasePage(activeRelease) }
+                            )
+                            .testTag("app_update_download_btn")
+                    ) {
+                        Text(
+                            text = "Open Release Page",
+                            color = DarkGraphite,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    if (activeEdition == com.example.util.SetPlayEdition.TV) {
+        TvModalHost(
+            visible = true,
+            title = "App Updates",
+            subtitle = "SetPlay GitHub Releases",
+            maxWidthDp = 620.dp,
+            initialFocusRequester = primaryFocusRequester,
+            modalTestTag = "app_update_dialog",
+            onDismiss = onDismiss
+        ) {
+            DialogBodyContent()
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = MetalCharcoal,
+            titleContentColor = PaleGold,
+            textContentColor = Color.White,
+            modifier = Modifier.testTag("app_update_dialog"),
+            title = {
+                Text(
+                    text = "App Updates",
+                    color = PaleGold,
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            },
+            text = {
+                DialogBodyContent()
+            },
+            confirmButton = {}
+        )
+    }
+}
+
+@Composable
 private fun DrawerMenuOptionRow(
     title: String,
     subtitle: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
+    badgeText: String? = null,
     onClick: () -> Unit
 ) {
     Surface(
@@ -1792,6 +2087,22 @@ private fun DrawerMenuOptionRow(
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = title, color = PaleGold, fontSize = 14.sp, fontWeight = FontWeight.Bold)
                 Text(text = subtitle, color = Champagne, fontSize = 11.sp)
+            }
+            if (!badgeText.isNullOrBlank()) {
+                Spacer(modifier = Modifier.width(8.dp))
+                Surface(
+                    color = AmberGold.copy(alpha = 0.18f),
+                    shape = RoundedCornerShape(50),
+                    border = BorderStroke(0.9.dp, AmberGold)
+                ) {
+                    Text(
+                        text = badgeText,
+                        color = PaleGold,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
+                    )
+                }
             }
         }
     }
@@ -2472,6 +2783,8 @@ fun TvLeftNavigationRail(
     modifier: Modifier = Modifier,
     hasKickoffSourceIssue: Boolean = false,
     onOpenKickoffSettings: () -> Unit = {},
+    hasAppUpdateAvailable: Boolean = false,
+    onOpenAppUpdates: () -> Unit = {},
     activeRailItemFocusRequester: FocusRequester = remember { FocusRequester() },
     onRailFocusChanged: (Boolean) -> Unit = {}
 ) {
@@ -2531,7 +2844,7 @@ fun TvLeftNavigationRail(
         )
     }
 
-    val utilityEntries = remember(currentScreen, hasKickoffSourceIssue) {
+    val utilityEntries = remember(currentScreen, hasKickoffSourceIssue, hasAppUpdateAvailable) {
         buildList {
             if (currentScreen == AppScreen.HOME) {
                 add(
@@ -2563,6 +2876,18 @@ fun TvLeftNavigationRail(
                     targetScreen = AppScreen.PLAYLISTS,
                     systemIcon = Icons.Default.Dns,
                     isPrimaryMedia = false
+                )
+            )
+            add(
+                TvRailNavEntry(
+                    label = "App Updates",
+                    testTag = "tv_rail_app_updates_btn",
+                    systemIcon = Icons.Default.Refresh,
+                    badgeText = if (hasAppUpdateAvailable) "UPDATE" else null,
+                    hasCollapsedDot = hasAppUpdateAvailable,
+                    dotColor = AmberGold,
+                    isPrimaryMedia = false,
+                    customAction = onOpenAppUpdates
                 )
             )
             add(

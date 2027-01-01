@@ -1498,14 +1498,84 @@ class FootballRepository(
                         edgeMergedMap[key] = if (existing == null) {
                             liveMatch
                         } else {
-                            mergeMatchRecords(primaryLive = liveMatch, badgeAndTvSource = existing)
-                                .copy(
-                                    sourceProvider = liveMatch.sourceProvider,
-                                    fetchedAtEpochMs = liveMatch.fetchedAtEpochMs,
-                                    dataFreshness = DataFreshness.LIVE
-                                )
+                            val preferLive = shouldPreferCandidateLiveState(
+                                existing = existing,
+                                candidate = liveMatch
+                            )
+                            if (preferLive) {
+                                mergeMatchRecords(primaryLive = liveMatch, badgeAndTvSource = existing)
+                                    .copy(
+                                        sourceProvider = liveMatch.sourceProvider,
+                                        fetchedAtEpochMs = liveMatch.fetchedAtEpochMs,
+                                        dataFreshness = DataFreshness.LIVE
+                                    )
+                            } else {
+                                mergeMatchRecords(primaryLive = existing, badgeAndTvSource = liveMatch)
+                            }
                         }
                     }
+
+                    // Targeted ESPN reconciliation: if any TODAY match is still UPCOMING >15m past kickoff
+                    // or stuck LIVE >210m (without ET/PEN), fetch only the affected leagues from ESPN.
+                    val reconcileTournamentIds = findTournamentsNeedingReconciliation(
+                        matches = edgeMergedMap.values.toList(),
+                        nowMs = nowMs
+                    )
+                    if (reconcileTournamentIds.isNotEmpty() &&
+                        sourceMonitor.isProviderAllowed(KickoffProviderId.ESPN_SOCCER, nowMs)
+                    ) {
+                        val reconcileTargets = ALL_TOURNAMENTS.filter {
+                            it.tournamentId in reconcileTournamentIds && it.espnSlug.isNotBlank()
+                        }
+                        if (reconcileTargets.isNotEmpty()) {
+                            val reconciledEspnMatches = supervisorScope {
+                                reconcileTargets.map { tournament ->
+                                    async {
+                                        runCatching {
+                                            fetchEspnLeagueScoreboard(tournament, espnDateStr, isoDateStr, dayTab)
+                                        }.getOrDefault(emptyList())
+                                            .map {
+                                                it.copy(
+                                                    sourceProvider = it.sourceProvider.ifBlank { KickoffProviderId.ESPN_SOCCER.id }
+                                                )
+                                            }
+                                    }
+                                }.awaitAll().flatten()
+                            }
+                            for (espnMatch in reconciledEspnMatches) {
+                                val key = findOrBuildMergeKey(
+                                    edgeMergedMap,
+                                    espnMatch.homeTeamName,
+                                    espnMatch.awayTeamName,
+                                    espnMatch.tournamentId,
+                                    espnMatch.kickoffTimeFormatted,
+                                    edgeMergeIndex
+                                )
+                                val existing = edgeMergedMap[key]
+                                edgeMergedMap[key] = if (existing == null) {
+                                    espnMatch
+                                } else {
+                                    val preferEspn = shouldPreferCandidateLiveState(
+                                        existing = existing,
+                                        candidate = espnMatch
+                                    ) || (existing.status != MatchStatus.FINISHED &&
+                                        (espnMatch.status == MatchStatus.POSTPONED ||
+                                            espnMatch.status == MatchStatus.CANCELLED))
+                                    if (preferEspn) {
+                                        mergeMatchRecords(primaryLive = espnMatch, badgeAndTvSource = existing)
+                                            .copy(
+                                                sourceProvider = espnMatch.sourceProvider.ifBlank { KickoffProviderId.ESPN_SOCCER.id },
+                                                fetchedAtEpochMs = espnMatch.fetchedAtEpochMs.takeIf { it > 0L } ?: nowMs,
+                                                dataFreshness = DataFreshness.LIVE
+                                            )
+                                    } else {
+                                        mergeMatchRecords(primaryLive = existing, badgeAndTvSource = espnMatch)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     val syncedEdgeMatches = edgeMergedMap.values
                         .filter { it.tournamentId in APPROVED_TIER_1_TOURNAMENT_IDS }
                         .map { match -> synchronizeElapsedMatchClock(match, dayTab) }
@@ -6062,6 +6132,42 @@ class FootballRepository(
         private const val KEY_MANUAL_TIME_OFFSET_MINUTES = "user_manual_time_offset_minutes_v1"
         internal const val KEY_MA_2026C_OFFSET_MIGRATED = "kickoff_ma_2026c_offset_migrated_v1"
         private const val LIVE_STREAMS_SNAPSHOT_CACHE_TTL_MS = 60_000L
+
+        internal fun isMatchStaleLive(
+            match: FootballMatch,
+            nowMs: Long,
+            staleLiveMaxAgeMs: Long = 210L * 60_000L
+        ): Boolean {
+            return (match.status == MatchStatus.LIVE || match.status == MatchStatus.HALFTIME) &&
+                match.kickoffEpochMs > 0L &&
+                (nowMs - match.kickoffEpochMs) > staleLiveMaxAgeMs &&
+                !match.liveMinuteOrBadge.contains("ET", ignoreCase = true) &&
+                !match.liveMinuteOrBadge.contains("PEN", ignoreCase = true)
+        }
+
+        internal fun findTournamentsNeedingReconciliation(
+            matches: List<FootballMatch>,
+            nowMs: Long,
+            pastKickoffGraceMs: Long = 15L * 60_000L,
+            staleLiveMaxAgeMs: Long = 210L * 60_000L
+        ): Set<String> {
+            val tournaments = LinkedHashSet<String>()
+            for (match in matches) {
+                val isPastKickoffUpcoming =
+                    match.status == MatchStatus.UPCOMING &&
+                        match.kickoffEpochMs > 0L &&
+                        nowMs > match.kickoffEpochMs + pastKickoffGraceMs
+                val isStaleLive = isMatchStaleLive(
+                    match = match,
+                    nowMs = nowMs,
+                    staleLiveMaxAgeMs = staleLiveMaxAgeMs
+                )
+                if ((isPastKickoffUpcoming || isStaleLive) && match.tournamentId.isNotBlank()) {
+                    tournaments.add(match.tournamentId)
+                }
+            }
+            return tournaments
+        }
 
         // API #1: SportAPI.ai Base URL & 2,000 req/day ceiling
         const val SPORTAPI_BASE_URL = "https://sportapi.ai/api"

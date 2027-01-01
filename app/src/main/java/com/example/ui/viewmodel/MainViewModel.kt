@@ -1,6 +1,7 @@
 package com.example.ui.viewmodel
 
 import android.app.Application
+import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.BuildConfig
@@ -9,6 +10,8 @@ import com.example.data.model.FavoriteTeamEntity
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.model.TournamentPreferenceEntity
+import com.example.data.remote.AppUpdateState
+import com.example.data.remote.GitHubUpdateChecker
 import com.example.data.repository.ApiKeyValidationResult
 import com.example.data.repository.CompetitionCategory
 import com.example.data.repository.FootballMatch
@@ -22,6 +25,7 @@ import com.example.data.repository.MatchDayTab
 import com.example.data.repository.MatchFullDossier
 import com.example.data.repository.MatchLineupsData
 import com.example.data.repository.MatchStatus
+import com.example.data.repository.MenaChannelMatchResult
 import com.example.data.repository.SeasonTimeMode
 import com.example.data.repository.SyncProgress
 import com.example.data.repository.UserCountryZone
@@ -50,11 +54,16 @@ import com.example.data.sync.TvStateSnapshot
 import com.example.data.sync.SyncDiagnosticsState
 import com.example.data.sync.TvSyncManager
 import com.example.data.sync.TvSyncSessionState
+import com.example.data.sync.VaultBackupCrypto
+import com.example.data.sync.VaultBackupManager
+import com.example.data.sync.VaultBackupState
+import com.example.data.sync.VaultRestoreMode
 import com.example.data.sync.VaultSyncPayload
 import com.example.data.sync.formatSyncedDomainLabels
 import com.example.player.core.PlayerTrackManager
 import com.example.ui.home.KickoffUiPreferences
 import org.json.JSONObject
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -67,6 +76,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
@@ -84,7 +94,9 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import okhttp3.OkHttpClient
 
 enum class AppScreen {
     HOME,
@@ -122,7 +134,12 @@ data class BeinChannelMatcherState(
     val requiresAddToFavoritesPrompt: Boolean = false,
     val missingFavoriteNotificationMessage: String =
         "\"${match.beinChannel}\" is not in your Favorites yet. Please test and add \"${match.beinChannel}\" to your Favorites first to watch this game.",
-    val isLoading: Boolean = false
+    val isLoading: Boolean = false,
+    val activePlaylistId: Long? = null,
+    val hasActivePlaylist: Boolean = true,
+    val lookupErrorMessage: String? = null,
+    val savingStreamId: Long? = null,
+    val saveErrorMessage: String? = null
 )
 
 data class LiveGoalAlertEvent(
@@ -339,6 +356,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _beinChannelMatcherState = MutableStateFlow<BeinChannelMatcherState?>(null)
     val beinChannelMatcherState: StateFlow<BeinChannelMatcherState?> = _beinChannelMatcherState.asStateFlow()
 
+    private val matcherRequestGeneration = AtomicLong(0L)
+    private val matcherPlaybackDispatchedGeneration = AtomicLong(-1L)
+    private var matcherLookupJob: Job? = null
+    private var matcherPinAndPlayJob: Job? = null
+    private var hasObservedInitialActivePlaylist: Boolean = false
+    private var lastObservedActivePlaylistId: Long? = null
+
+    internal var matcherLookupExecutorOverride: (suspend (playlistId: Long, match: FootballMatch, channelLabel: String) -> MenaChannelMatchResult)? = null
+    internal var matcherPersistFavoriteOverride: (suspend (streamId: Long, isFavorite: Boolean) -> Unit)? = null
+    internal var matcherActivePlaylistOverride: (() -> PlaylistEntity?)? = null
+
     private val _selectedMatchDossier = MutableStateFlow<MatchFullDossier?>(null)
     val selectedMatchDossier: StateFlow<MatchFullDossier?> = _selectedMatchDossier.asStateFlow()
 
@@ -369,6 +397,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _syncDiagnostics = MutableStateFlow(SyncDiagnosticsState())
     val syncDiagnostics: StateFlow<SyncDiagnosticsState> = _syncDiagnostics.asStateFlow()
+
+    private val _appUpdateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val appUpdateState: StateFlow<AppUpdateState> = _appUpdateState.asStateFlow()
+
+    private val _vaultBackupState = MutableStateFlow<VaultBackupState>(VaultBackupState.Idle)
+    val vaultBackupState: StateFlow<VaultBackupState> = _vaultBackupState.asStateFlow()
+
+    private val updateHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
     private val _pairedDevices = MutableStateFlow(tvSyncManager.pairingController.getPairedDevices())
     val pairedDevices: StateFlow<List<PairedDeviceRecord>> = _pairedDevices.asStateFlow()
@@ -663,6 +704,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _syncDiagnostics.update { it.copy(pendingLocalChangesCount = pending) }
             }
         }
+        viewModelScope.launch {
+            repository.activePlaylist
+                .map { it?.id }
+                .distinctUntilChanged()
+                .collect { newPlaylistId ->
+                    if (matcherActivePlaylistOverride == null) {
+                        onObservedActivePlaylistIdChanged(newPlaylistId)
+                    }
+                }
+        }
         viewModelScope.launch(Dispatchers.IO) {
             combine(
                 tvSyncManager.negotiatedSession,
@@ -858,6 +909,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             delay(3_500L)
             runCatching { repository.purgeExpiredHousekeepingData() }
         }
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(6_000L)
+            checkForAppUpdates(force = false)
+        }
         initBootstrapJob = viewModelScope.launch {
             runCatching { footballRepository.internationalRankingResolver.syncInternationalRankingsIfNeeded() }
             footballRepository.ensureDefaultTournamentsInitialized()
@@ -979,6 +1034,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun triggerGoalAlert(alert: LiveGoalAlertEvent) {
+        if (_kickoffUiPreferences.value.hideLiveAndFinalScores) {
+            dismissGoalAlert()
+            return
+        }
         _activeGoalAlert.value = alert
         goalAlertDismissJob?.cancel()
         goalAlertDismissJob = viewModelScope.launch {
@@ -991,6 +1050,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissGoalAlert() {
         goalAlertDismissJob?.cancel()
+        goalAlertDismissJob = null
         _activeGoalAlert.value = null
     }
 
@@ -1632,6 +1692,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     companion object {
         const val KICKOFF_PINNED_PREFS_NAME = "setplay_kickoff_pinned_prefs"
         const val KEY_PINNED_MATCH_IDS = "pinned_match_ids"
+        const val UPDATE_PREFS_NAME = "setplay_update_prefs"
+        const val KEY_UPDATE_LAST_CHECKED_MS = "last_checked_ms"
+        const val KEY_UPDATE_DISMISSED_VERSION = "dismissed_version"
     }
 
     fun updateTeamSearchQuery(query: String) {
@@ -1708,6 +1771,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun updateKickoffUiPreferences(transform: (KickoffUiPreferences) -> KickoffUiPreferences) {
         val updated = footballRepository.saveKickoffUiPreferences(transform(_kickoffUiPreferences.value))
         _kickoffUiPreferences.value = updated
+        if (updated.hideLiveAndFinalScores) {
+            dismissGoalAlert()
+        }
     }
 
     fun openKickoffSettingsCenter(domainIndex: Int = 0) {
@@ -1800,6 +1866,85 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      *    - Displays a clear notification inside the Kickoff section:
      *      `"{channelName}" is not in your Favorites yet. Please test and add "{channelName}" to your Favorites first to watch this game.`
      */
+    private fun currentMatcherPlaylist(): PlaylistEntity? =
+        matcherActivePlaylistOverride?.invoke() ?: activePlaylist.value
+
+    internal fun onObservedActivePlaylistIdChanged(newPlaylistId: Long?) {
+        if (!hasObservedInitialActivePlaylist) {
+            hasObservedInitialActivePlaylist = true
+            lastObservedActivePlaylistId = newPlaylistId
+            return
+        }
+        if (newPlaylistId == lastObservedActivePlaylistId) {
+            return
+        }
+        lastObservedActivePlaylistId = newPlaylistId
+        val current = _beinChannelMatcherState.value ?: return
+        if (!current.hasActivePlaylist && current.activePlaylistId == null && newPlaylistId == null) {
+            return
+        }
+        if (current.activePlaylistId == newPlaylistId && current.hasActivePlaylist == (newPlaylistId != null)) {
+            return
+        }
+        dismissBeinChannelMatcher()
+    }
+
+    private fun claimMatcherPlayback(generation: Long): Boolean {
+        while (true) {
+            val prev = matcherPlaybackDispatchedGeneration.get()
+            if (prev == generation) return false
+            if (matcherPlaybackDispatchedGeneration.compareAndSet(prev, generation)) return true
+        }
+    }
+
+    private fun isMatcherRequestStillValid(
+        requestGeneration: Long,
+        expectedMatchId: String,
+        expectedChannelLabel: String,
+        expectedPlaylistId: Long
+    ): Boolean {
+        if (matcherRequestGeneration.get() != requestGeneration) return false
+        val currentPlaylistId = currentMatcherPlaylist()?.id ?: return false
+        if (currentPlaylistId != expectedPlaylistId) return false
+        val current = _beinChannelMatcherState.value ?: return false
+        if (current.match.matchId != expectedMatchId) return false
+        if (!current.resolvedChannelLabel.equals(expectedChannelLabel, ignoreCase = true)) return false
+        return true
+    }
+
+    private fun isStreamValidForActivePlaylist(stream: StreamEntity, expectedPlaylistId: Long?): Boolean {
+        val currentPlaylist = currentMatcherPlaylist() ?: return false
+        if (expectedPlaylistId != null && currentPlaylist.id != expectedPlaylistId) return false
+        if (stream.playlistId > 0L && stream.playlistId != currentPlaylist.id) return false
+        return true
+    }
+
+    private suspend fun executeMatcherLookup(
+        playlistId: Long,
+        match: FootballMatch,
+        channelLabel: String
+    ): MenaChannelMatchResult {
+        val override = matcherLookupExecutorOverride
+        return if (override != null) {
+            override(playlistId, match, channelLabel)
+        } else {
+            footballRepository.findMenaChannelsWithFavoritesPriority(
+                playlistId = playlistId,
+                match = match,
+                overrideChannelLabel = channelLabel
+            )
+        }
+    }
+
+    private suspend fun persistMatcherFavorite(streamId: Long, isFavorite: Boolean) {
+        val override = matcherPersistFavoriteOverride
+        if (override != null) {
+            override(streamId, isFavorite)
+        } else {
+            repository.toggleFavorite(streamId, isFavorite)
+        }
+    }
+
     fun onWatchMatchOnBeinClicked(
         match: FootballMatch,
         clickedChannelName: String = match.beinChannel,
@@ -1809,41 +1954,90 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val missingMessage =
             "\"$targetChannel\" is not in your Favorites yet. Please test and add \"$targetChannel\" to your Favorites first to watch this game."
 
-        val playlist = activePlaylist.value
+        val requestGen = matcherRequestGeneration.incrementAndGet()
+        matcherLookupJob?.cancel()
+        matcherLookupJob = null
+        matcherPinAndPlayJob?.cancel()
+        matcherPinAndPlayJob = null
+
+        val playlist = currentMatcherPlaylist()
+        hasObservedInitialActivePlaylist = true
+        lastObservedActivePlaylistId = playlist?.id
         if (playlist == null) {
             _beinChannelMatcherState.value = BeinChannelMatcherState(
                 match = match,
                 favoriteMatchedStreams = emptyList(),
+                livePlaylistCandidates = emptyList(),
                 matchedStreams = emptyList(),
                 resolvedChannelLabel = targetChannel,
                 resolvedProviderName = footballRepository.detectMenaProviderFromLabel(targetChannel),
                 requiresAddToFavoritesPrompt = true,
                 missingFavoriteNotificationMessage = missingMessage,
-                isLoading = false
+                isLoading = false,
+                activePlaylistId = null,
+                hasActivePlaylist = false,
+                lookupErrorMessage = null,
+                savingStreamId = null,
+                saveErrorMessage = null
             )
             return
         }
 
-        viewModelScope.launch {
-            _beinChannelMatcherState.value = BeinChannelMatcherState(
-                match = match,
-                resolvedChannelLabel = targetChannel,
-                resolvedProviderName = footballRepository.detectMenaProviderFromLabel(targetChannel),
-                isLoading = true
-            )
-            val result = footballRepository.findMenaChannelsWithFavoritesPriority(
-                playlistId = playlist.id,
-                match = match,
-                overrideChannelLabel = targetChannel
-            )
+        val expectedPlaylistId = playlist.id
+        _beinChannelMatcherState.value = BeinChannelMatcherState(
+            match = match,
+            resolvedChannelLabel = targetChannel,
+            resolvedProviderName = footballRepository.detectMenaProviderFromLabel(targetChannel),
+            isLoading = true,
+            activePlaylistId = expectedPlaylistId,
+            hasActivePlaylist = true,
+            lookupErrorMessage = null,
+            savingStreamId = null,
+            saveErrorMessage = null
+        )
 
-            // Case A — Single Match Found in Favorites: immediately launch the video player!
+        matcherLookupJob = viewModelScope.launch {
+            val result = try {
+                executeMatcherLookup(
+                    playlistId = expectedPlaylistId,
+                    match = match,
+                    channelLabel = targetChannel
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (isMatcherRequestStillValid(requestGen, match.matchId, targetChannel, expectedPlaylistId)) {
+                    _beinChannelMatcherState.value = _beinChannelMatcherState.value?.copy(
+                        isLoading = false,
+                        lookupErrorMessage = "Unable to search your playlist right now. Please try again."
+                    )
+                } else if (matcherRequestGeneration.get() == requestGen && currentMatcherPlaylist()?.id != expectedPlaylistId) {
+                    dismissBeinChannelMatcher()
+                }
+                return@launch
+            }
+
+            if (!isMatcherRequestStillValid(requestGen, match.matchId, targetChannel, expectedPlaylistId)) {
+                if (matcherRequestGeneration.get() == requestGen && currentMatcherPlaylist()?.id != expectedPlaylistId) {
+                    dismissBeinChannelMatcher()
+                }
+                return@launch
+            }
+
+            // Case A — Single Match Found in Favorites: immediately launch the video player once!
             if (result.favoriteMatches.size == 1) {
+                val singleStream = result.favoriteMatches.first()
+                if (!isStreamValidForActivePlaylist(singleStream, expectedPlaylistId)) {
+                    _beinChannelMatcherState.value = null
+                    return@launch
+                }
+                if (!claimMatcherPlayback(requestGen)) return@launch
+                matcherRequestGeneration.incrementAndGet()
                 _beinChannelMatcherState.value = null
-                onAutoPlaySingleStream(result.favoriteMatches.first())
+                onAutoPlaySingleStream(singleStream)
             } else {
                 // Either multiple versions of the channel exist in Favorites (Case A multi-version),
-                // or no match was found in Favorites (Case B missing-favorite notification).
+                // or no match was found in Favorites (Case B catalog candidates / missing-favorite).
                 _beinChannelMatcherState.value = BeinChannelMatcherState(
                     match = match,
                     favoriteMatchedStreams = result.favoriteMatches,
@@ -1857,7 +2051,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     requiresAddToFavoritesPrompt = result.favoriteMatches.isEmpty(),
                     missingFavoriteNotificationMessage =
                         "\"${result.resolvedChannelLabel}\" is not in your Favorites yet. Please test and add \"${result.resolvedChannelLabel}\" to your Favorites first to watch this game.",
-                    isLoading = false
+                    isLoading = false,
+                    activePlaylistId = expectedPlaylistId,
+                    hasActivePlaylist = true,
+                    lookupErrorMessage = null,
+                    savingStreamId = null,
+                    saveErrorMessage = null
                 )
             }
         }
@@ -1872,11 +2071,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onAutoPlaySingleStream: ((StreamEntity) -> Unit)? = null
     ) {
         val currentState = _beinChannelMatcherState.value ?: return
-        val playlist = activePlaylist.value
         val targetChannel = channelLabel.trim().ifBlank { currentState.match.beinChannel }
         val missingMessage =
             "\"$targetChannel\" is not in your Favorites yet. Please test and add \"$targetChannel\" to your Favorites first to watch this game."
 
+        val requestGen = matcherRequestGeneration.incrementAndGet()
+        matcherLookupJob?.cancel()
+        matcherLookupJob = null
+        matcherPinAndPlayJob?.cancel()
+        matcherPinAndPlayJob = null
+
+        val playlist = currentMatcherPlaylist()
+        hasObservedInitialActivePlaylist = true
+        lastObservedActivePlaylistId = playlist?.id
         if (playlist == null) {
             _beinChannelMatcherState.value = currentState.copy(
                 favoriteMatchedStreams = emptyList(),
@@ -1886,21 +2093,69 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 resolvedProviderName = footballRepository.detectMenaProviderFromLabel(targetChannel),
                 requiresAddToFavoritesPrompt = true,
                 missingFavoriteNotificationMessage = missingMessage,
-                isLoading = false
+                isLoading = false,
+                activePlaylistId = null,
+                hasActivePlaylist = false,
+                lookupErrorMessage = null,
+                savingStreamId = null,
+                saveErrorMessage = null
             )
             return
         }
 
-        viewModelScope.launch {
-            _beinChannelMatcherState.value = currentState.copy(isLoading = true)
-            val result = footballRepository.findMenaChannelsWithFavoritesPriority(
-                playlistId = playlist.id,
-                match = currentState.match,
-                overrideChannelLabel = targetChannel
-            )
+        val expectedPlaylistId = playlist.id
+        _beinChannelMatcherState.value = currentState.copy(
+            favoriteMatchedStreams = emptyList(),
+            livePlaylistCandidates = emptyList(),
+            matchedStreams = emptyList(),
+            resolvedChannelLabel = targetChannel,
+            resolvedProviderName = footballRepository.detectMenaProviderFromLabel(targetChannel),
+            isLoading = true,
+            activePlaylistId = expectedPlaylistId,
+            hasActivePlaylist = true,
+            lookupErrorMessage = null,
+            savingStreamId = null,
+            saveErrorMessage = null
+        )
+
+        matcherLookupJob = viewModelScope.launch {
+            val result = try {
+                executeMatcherLookup(
+                    playlistId = expectedPlaylistId,
+                    match = currentState.match,
+                    channelLabel = targetChannel
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (isMatcherRequestStillValid(requestGen, currentState.match.matchId, targetChannel, expectedPlaylistId)) {
+                    _beinChannelMatcherState.value = _beinChannelMatcherState.value?.copy(
+                        isLoading = false,
+                        lookupErrorMessage = "Unable to search your playlist right now. Please try again."
+                    )
+                } else if (matcherRequestGeneration.get() == requestGen && currentMatcherPlaylist()?.id != expectedPlaylistId) {
+                    dismissBeinChannelMatcher()
+                }
+                return@launch
+            }
+
+            if (!isMatcherRequestStillValid(requestGen, currentState.match.matchId, targetChannel, expectedPlaylistId)) {
+                if (matcherRequestGeneration.get() == requestGen && currentMatcherPlaylist()?.id != expectedPlaylistId) {
+                    dismissBeinChannelMatcher()
+                }
+                return@launch
+            }
+
             if (result.favoriteMatches.size == 1 && onAutoPlaySingleStream != null) {
+                val singleStream = result.favoriteMatches.first()
+                if (!isStreamValidForActivePlaylist(singleStream, expectedPlaylistId)) {
+                    _beinChannelMatcherState.value = null
+                    return@launch
+                }
+                if (!claimMatcherPlayback(requestGen)) return@launch
+                matcherRequestGeneration.incrementAndGet()
                 _beinChannelMatcherState.value = null
-                onAutoPlaySingleStream(result.favoriteMatches.first())
+                onAutoPlaySingleStream(singleStream)
             } else {
                 _beinChannelMatcherState.value = BeinChannelMatcherState(
                     match = currentState.match,
@@ -1915,29 +2170,89 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     requiresAddToFavoritesPrompt = result.favoriteMatches.isEmpty(),
                     missingFavoriteNotificationMessage =
                         "\"${result.resolvedChannelLabel}\" is not in your Favorites yet. Please test and add \"${result.resolvedChannelLabel}\" to your Favorites first to watch this game.",
-                    isLoading = false
+                    isLoading = false,
+                    activePlaylistId = expectedPlaylistId,
+                    hasActivePlaylist = true,
+                    lookupErrorMessage = null,
+                    savingStreamId = null,
+                    saveErrorMessage = null
                 )
             }
         }
     }
 
+    fun retryBeinChannelLookup(
+        onAutoPlaySingleStream: ((StreamEntity) -> Unit)? = null
+    ) {
+        val currentState = _beinChannelMatcherState.value ?: return
+        selectMenaChannelOptionInMatcher(
+            channelLabel = currentState.resolvedChannelLabel,
+            onAutoPlaySingleStream = onAutoPlaySingleStream
+        )
+    }
+
+    fun playStreamFromMatcherOnce(
+        stream: StreamEntity,
+        onPlayStream: (StreamEntity) -> Unit
+    ) {
+        val currentState = _beinChannelMatcherState.value ?: return
+        if (currentState.isLoading || currentState.savingStreamId != null) return
+        val expectedPlaylistId = currentState.activePlaylistId
+        if (expectedPlaylistId != null && !isStreamValidForActivePlaylist(stream, expectedPlaylistId)) {
+            dismissBeinChannelMatcher()
+            return
+        }
+        val requestGen = matcherRequestGeneration.get()
+        if (!claimMatcherPlayback(requestGen)) return
+        matcherRequestGeneration.incrementAndGet()
+        matcherLookupJob?.cancel()
+        matcherLookupJob = null
+        matcherPinAndPlayJob?.cancel()
+        matcherPinAndPlayJob = null
+        _beinChannelMatcherState.value = null
+        onPlayStream(stream)
+    }
+
     fun toggleStreamFavoriteInMatcher(stream: StreamEntity) {
         val currentState = _beinChannelMatcherState.value ?: return
-        val playlist = activePlaylist.value ?: return
-
-        viewModelScope.launch {
-            repository.toggleFavorite(stream.id, !stream.isFavorite)
-            val result = footballRepository.findMenaChannelsWithFavoritesPriority(
-                playlistId = playlist.id,
-                match = currentState.match,
-                overrideChannelLabel = currentState.resolvedChannelLabel
-            )
-            _beinChannelMatcherState.value = currentState.copy(
-                favoriteMatchedStreams = result.favoriteMatches,
-                livePlaylistCandidates = result.livePlaylistCandidates,
-                matchedStreams = result.favoriteMatches,
-                requiresAddToFavoritesPrompt = result.favoriteMatches.isEmpty()
-            )
+        val playlist = currentMatcherPlaylist() ?: return
+        val expectedPlaylistId = playlist.id
+        if (currentState.activePlaylistId != null && currentState.activePlaylistId != expectedPlaylistId) {
+            dismissBeinChannelMatcher()
+            return
+        }
+        val requestGen = matcherRequestGeneration.incrementAndGet()
+        matcherLookupJob?.cancel()
+        matcherLookupJob = viewModelScope.launch {
+            try {
+                persistMatcherFavorite(stream.id, !stream.isFavorite)
+                val result = executeMatcherLookup(
+                    playlistId = expectedPlaylistId,
+                    match = currentState.match,
+                    channelLabel = currentState.resolvedChannelLabel
+                )
+                if (!isMatcherRequestStillValid(requestGen, currentState.match.matchId, currentState.resolvedChannelLabel, expectedPlaylistId)) {
+                    return@launch
+                }
+                _beinChannelMatcherState.value = currentState.copy(
+                    favoriteMatchedStreams = result.favoriteMatches,
+                    livePlaylistCandidates = result.livePlaylistCandidates,
+                    matchedStreams = result.favoriteMatches,
+                    optionsAvailableInFavorites = result.optionsAvailableInFavorites,
+                    requiresAddToFavoritesPrompt = result.favoriteMatches.isEmpty(),
+                    isLoading = false,
+                    lookupErrorMessage = null,
+                    saveErrorMessage = null
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                if (isMatcherRequestStillValid(requestGen, currentState.match.matchId, currentState.resolvedChannelLabel, expectedPlaylistId)) {
+                    _beinChannelMatcherState.value = _beinChannelMatcherState.value?.copy(
+                        saveErrorMessage = "Unable to update Favorites right now. Please try again."
+                    )
+                }
+            }
         }
     }
 
@@ -1945,14 +2260,78 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         stream: StreamEntity,
         onPlayStream: (StreamEntity) -> Unit
     ) {
-        viewModelScope.launch {
-            repository.toggleFavorite(stream.id, true)
+        val currentState = _beinChannelMatcherState.value
+        if (currentState != null) {
+            if (currentState.isLoading || currentState.savingStreamId != null) return
+            val expectedPlaylistId = currentState.activePlaylistId
+            if (expectedPlaylistId != null && !isStreamValidForActivePlaylist(stream, expectedPlaylistId)) {
+                dismissBeinChannelMatcher()
+                return
+            }
+            val requestGen = matcherRequestGeneration.get()
+            _beinChannelMatcherState.value = currentState.copy(
+                savingStreamId = stream.id,
+                saveErrorMessage = null
+            )
+            matcherPinAndPlayJob?.cancel()
+            matcherPinAndPlayJob = viewModelScope.launch {
+                try {
+                    persistMatcherFavorite(stream.id, true)
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    if (matcherRequestGeneration.get() == requestGen && _beinChannelMatcherState.value != null) {
+                        if (expectedPlaylistId != null && !isStreamValidForActivePlaylist(stream, expectedPlaylistId)) {
+                            dismissBeinChannelMatcher()
+                        } else {
+                            _beinChannelMatcherState.value = _beinChannelMatcherState.value?.copy(
+                                savingStreamId = null,
+                                saveErrorMessage = "Couldn't save this stream to Favorites. Try again or use Play once."
+                            )
+                        }
+                    }
+                    return@launch
+                }
+
+                if (matcherRequestGeneration.get() != requestGen || _beinChannelMatcherState.value == null) {
+                    return@launch
+                }
+                if (expectedPlaylistId != null && !isStreamValidForActivePlaylist(stream, expectedPlaylistId)) {
+                    dismissBeinChannelMatcher()
+                    return@launch
+                }
+                if (!claimMatcherPlayback(requestGen)) return@launch
+                matcherRequestGeneration.incrementAndGet()
+                _beinChannelMatcherState.value = null
+                onPlayStream(stream.copy(isFavorite = true))
+            }
+            return
+        }
+
+        // Direct fallback when invoked outside an active matcher state (preserves backwards compatibility)
+        if (matcherPinAndPlayJob?.isActive == true) return
+        val requestGen = matcherRequestGeneration.incrementAndGet()
+        matcherPinAndPlayJob = viewModelScope.launch {
+            try {
+                persistMatcherFavorite(stream.id, true)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                return@launch
+            }
+            if (matcherRequestGeneration.get() != requestGen) return@launch
+            if (!claimMatcherPlayback(requestGen)) return@launch
             _beinChannelMatcherState.value = null
             onPlayStream(stream.copy(isFavorite = true))
         }
     }
 
     fun dismissBeinChannelMatcher() {
+        matcherRequestGeneration.incrementAndGet()
+        matcherLookupJob?.cancel()
+        matcherLookupJob = null
+        matcherPinAndPlayJob?.cancel()
+        matcherPinAndPlayJob = null
         _beinChannelMatcherState.value = null
     }
 
@@ -3005,6 +3384,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val previousActiveId = repository.getActivePlaylistOnce()?.id
             if (previousActiveId != null && previousActiveId != playlistId) {
+                dismissBeinChannelMatcher()
                 CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), previousActiveId)
             }
             repository.setActivePlaylist(playlistId)
@@ -3015,6 +3395,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun deletePlaylist(playlistId: Long) {
         viewModelScope.launch {
             val wasActive = repository.getActivePlaylistOnce()?.id == playlistId
+            if (wasActive) {
+                dismissBeinChannelMatcher()
+            }
             CatalogTaskOrchestrator.cancelPlaylistTasks(getApplication(), playlistId)
             repository.deletePlaylist(playlistId)
             if (wasActive) {
@@ -3024,6 +3407,192 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
+    }
+
+    fun checkForAppUpdates(force: Boolean = false) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val app = getApplication<Application>()
+            val prefs = app.getSharedPreferences(UPDATE_PREFS_NAME, android.content.Context.MODE_PRIVATE)
+            val nowMs = System.currentTimeMillis()
+            val lastCheckedMs = prefs.getLong(KEY_UPDATE_LAST_CHECKED_MS, 0L)
+            if (!force && lastCheckedMs > 0L && (nowMs - lastCheckedMs) < GitHubUpdateChecker.CHECK_THROTTLE_MS) {
+                return@launch
+            }
+            if (force || _appUpdateState.value is AppUpdateState.Idle || _appUpdateState.value is AppUpdateState.Error) {
+                _appUpdateState.value = AppUpdateState.Checking
+            }
+            val isTv = com.example.util.EditionResolver.resolveEdition(app) == com.example.util.SetPlayEdition.TV
+            val result = GitHubUpdateChecker.fetchLatestRelease(
+                client = updateHttpClient,
+                isTv = isTv
+            )
+            result.fold(
+                onSuccess = { release ->
+                    val checkedAtMs = System.currentTimeMillis()
+                    prefs.edit().putLong(KEY_UPDATE_LAST_CHECKED_MS, checkedAtMs).apply()
+                    val currentVersion = BuildConfig.VERSION_NAME
+                    if (GitHubUpdateChecker.isNewerVersion(release.versionName, currentVersion)) {
+                        val dismissedVersion = prefs.getString(KEY_UPDATE_DISMISSED_VERSION, "").orEmpty()
+                        _appUpdateState.value = AppUpdateState.UpdateAvailable(
+                            release = release,
+                            isDismissed = !force && dismissedVersion.equals(release.versionName, ignoreCase = true)
+                        )
+                    } else {
+                        _appUpdateState.value = AppUpdateState.UpToDate(
+                            currentVersion = currentVersion,
+                            checkedAtMs = checkedAtMs
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    if (force) {
+                        _appUpdateState.value = AppUpdateState.Error(
+                            err.message?.takeIf { it.isNotBlank() } ?: "Unable to check for updates right now."
+                        )
+                    } else if (_appUpdateState.value is AppUpdateState.Checking) {
+                        _appUpdateState.value = AppUpdateState.Idle
+                    }
+                }
+            )
+        }
+    }
+
+    fun dismissUpdateBanner(versionName: String) {
+        val cleanVersion = versionName.trim()
+        if (cleanVersion.isNotEmpty()) {
+            val app = getApplication<Application>()
+            app.getSharedPreferences(UPDATE_PREFS_NAME, android.content.Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_UPDATE_DISMISSED_VERSION, cleanVersion)
+                .apply()
+        }
+        val current = _appUpdateState.value
+        if (current is AppUpdateState.UpdateAvailable) {
+            _appUpdateState.value = current.copy(isDismissed = true)
+        }
+    }
+
+    fun resetUpdateError() {
+        if (_appUpdateState.value is AppUpdateState.Error) {
+            _appUpdateState.value = AppUpdateState.Idle
+        }
+    }
+
+    fun exportEncryptedVaultToUri(uri: Uri, passphrase: String) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (passphrase.length < VaultBackupCrypto.MIN_PASSPHRASE_LENGTH) {
+                _vaultBackupState.value = VaultBackupState.Error(
+                    "Passphrase must be at least ${VaultBackupCrypto.MIN_PASSPHRASE_LENGTH} characters."
+                )
+                return@launch
+            }
+            _vaultBackupState.value = VaultBackupState.Busy("Encrypting vault backup...")
+            try {
+                val app = getApplication<Application>()
+                val (plaintextJson, summary) = VaultBackupManager.buildPlaintextBackupJson(
+                    context = app,
+                    db = database,
+                    countryZoneCode = _selectedCountryZone.value.countryCode
+                )
+                val encryptedEnvelope = VaultBackupCrypto.encryptVaultJson(
+                    plaintextJson = plaintextJson,
+                    passphrase = passphrase,
+                    appVersion = BuildConfig.VERSION_NAME
+                )
+                val outputStream = app.contentResolver.openOutputStream(uri, "wt")
+                    ?: app.contentResolver.openOutputStream(uri)
+                    ?: throw IllegalStateException("Unable to open destination file for writing.")
+                outputStream.use { stream ->
+                    stream.write(encryptedEnvelope.toByteArray(Charsets.UTF_8))
+                    stream.flush()
+                }
+                val skippedNote = if (summary.skippedLocalM3uCount > 0) {
+                    " (${summary.skippedLocalM3uCount} local M3U file${if (summary.skippedLocalM3uCount == 1) "" else "s"} skipped — device-only)"
+                } else {
+                    ""
+                }
+                _vaultBackupState.value = VaultBackupState.Success(
+                    message = "Encrypted backup saved$skippedNote.",
+                    summary = summary
+                )
+            } catch (err: Exception) {
+                _vaultBackupState.value = VaultBackupState.Error(
+                    err.message?.takeIf { it.isNotBlank() }
+                        ?: "Failed to export encrypted backup."
+                )
+            }
+        }
+    }
+
+    fun importEncryptedVaultFromUri(
+        uri: Uri,
+        passphrase: String,
+        mode: VaultRestoreMode = VaultRestoreMode.MERGE
+    ) {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (passphrase.isEmpty()) {
+                _vaultBackupState.value = VaultBackupState.Error("Please enter your backup passphrase.")
+                return@launch
+            }
+            _vaultBackupState.value = VaultBackupState.Busy("Decrypting & restoring vault...")
+            try {
+                val app = getApplication<Application>()
+                val envelopeBytes = app.contentResolver.openInputStream(uri)?.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buffer = ByteArray(8192)
+                    var total = 0
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        total += read
+                        if (total > VaultBackupManager.MAX_BACKUP_FILE_BYTES) {
+                            throw IllegalArgumentException("Backup file exceeds the 10 MB limit.")
+                        }
+                        out.write(buffer, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: throw IllegalStateException("Unable to read selected backup file.")
+
+                val envelopeJson = String(envelopeBytes, Charsets.UTF_8)
+                val decrypted = VaultBackupCrypto.decryptVaultJson(envelopeJson, passphrase)
+                    .getOrElse { err ->
+                        _vaultBackupState.value = VaultBackupState.Error(
+                            err.message?.takeIf { it.isNotBlank() }
+                                ?: "Incorrect passphrase or corrupted backup file."
+                        )
+                        return@launch
+                    }
+
+                val summary = VaultBackupManager.restoreFromPlaintextBackupJson(
+                    context = app,
+                    db = database,
+                    repository = repository,
+                    plaintextJson = decrypted,
+                    mode = mode,
+                    onCountryZoneRestored = { zoneCode ->
+                        if (zoneCode.isNotBlank() &&
+                            !zoneCode.equals(_selectedCountryZone.value.countryCode, ignoreCase = true)
+                        ) {
+                            selectCountryZone(zoneCode, recordDelta = false)
+                        }
+                    }
+                )
+                val modeLabel = if (mode == VaultRestoreMode.REPLACE) "replaced" else "merged"
+                _vaultBackupState.value = VaultBackupState.Success(
+                    message = "Vault restored ($modeLabel).",
+                    summary = summary
+                )
+            } catch (err: Exception) {
+                _vaultBackupState.value = VaultBackupState.Error(
+                    err.message?.takeIf { it.isNotBlank() }
+                        ?: "Failed to restore backup file."
+                )
+            }
+        }
+    }
+
+    fun resetVaultBackupState() {
+        _vaultBackupState.value = VaultBackupState.Idle
     }
 
     override fun onCleared() {

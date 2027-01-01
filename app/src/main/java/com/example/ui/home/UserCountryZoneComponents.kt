@@ -3358,7 +3358,7 @@ fun CustomizeTeamsAndTournamentsSheet(
 
                         KickoffPreferenceToggleCard(
                             title = "Spoiler-Free Scoreboard",
-                            subtitle = "Hide live and final goal scores on match cards until you open the Match Center dossier.",
+                            subtitle = "Hide live and final scores across match cards, pinned matches, goal alerts, and Match Center until you reveal a match for that visit.",
                             checked = uiPreferences.hideLiveAndFinalScores,
                             onCheckedChange = { enabled ->
                                 onUpdateUiPreferences { it.copy(hideLiveAndFinalScores = enabled) }

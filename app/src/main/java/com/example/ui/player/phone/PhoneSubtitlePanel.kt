@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.remote.WyzieSubtitleOption
 import com.example.data.remote.WyzieSubtitleService
 import com.example.player.core.PlayerTrackManager
+import com.example.player.core.SubtitleAppearancePreset
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.TrackItem
 import com.example.ui.player.common.PlayerRadioOptionRow
@@ -121,6 +122,7 @@ fun PhoneSubtitlePanel(
     onAdjustSyncOffset: (Long) -> Unit,
     onResetSyncOffset: () -> Unit,
     onSelectScaleFactor: (Float) -> Unit,
+    onSelectAppearancePreset: (SubtitleAppearancePreset) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     var isSearchMode by remember { mutableStateOf(false) }
@@ -390,6 +392,36 @@ fun PhoneSubtitlePanel(
                                         },
                                         modifier = Modifier.testTag("subtitle_size_increase")
                                     )
+                                }
+                            }
+
+                            Column(
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("subtitle_preset_row")
+                            ) {
+                                Text(
+                                    text = "Style",
+                                    color = Color.White.copy(alpha = 0.72f),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    SubtitleAppearancePreset.entries.forEach { preset ->
+                                        SubtitleFooterChip(
+                                            label = preset.label,
+                                            selected = uiState.subtitleAppearancePreset == preset,
+                                            onClick = { onSelectAppearancePreset(preset) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .testTag("subtitle_preset_${preset.id}")
+                                        )
+                                    }
                                 }
                             }
 

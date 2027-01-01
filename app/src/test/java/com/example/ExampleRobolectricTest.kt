@@ -458,6 +458,7 @@ class ExampleRobolectricTest {
             awayTeamBadge = "",
             homeScore = 2,
             awayScore = 1,
+            halfTimeScore = "1 - 0",
             sportsDbEventId = "",
             goalScorersSummary = "Y. Bouzok 24', M. Niang 39', N. Zerhouni 61'"
         )
@@ -4076,7 +4077,7 @@ class TvSyncDeviceSeparationComposeTest {
         assertTrue(shotsAndXgFiltered.any { it.statLabel == "Expected Goals (xG)" && it.homeValueText == "2.14" })
         assertTrue(shotsAndXgFiltered.any { it.statLabel == "xG on Target (xGOT)" && it.homeValueText == "2.65" })
         assertTrue(shotsAndXgFiltered.any { it.statLabel == "Big Chances" })
-        assertTrue(shotsAndXgFiltered.any { it.statLabel == "Touches in Penalty Box" })
+        assertTrue(shotsAndXgFiltered.any { it.statLabel == "Shots Inside Box" })
 
         // 3. Verify computeLiveInPlayStandings() live points and liveRankDelta (▲ +N / ▼ -N) calculation
         val officialStandings = listOf(

@@ -10,11 +10,13 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.math.BigDecimal
 import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
+import kotlin.math.pow
 
 enum class MatchCenterTab(val title: String) {
     SUMMARY("Summary"),
@@ -42,15 +44,31 @@ enum class MatchTeamSide {
 data class MatchTimelineEvent(
     val id: String,
     val minute: Int,
-    val minuteLabel: String,      // e.g. "23'", "45+2'", "78'"
-    val halfLabel: String,        // "1ST HALF" or "2ND HALF"
+    val minuteLabel: String,      // e.g. "23'", "45+2'", "78'", or "" when minute is unknown
+    val halfLabel: String,        // "1ST HALF", "2ND HALF", or "" when minute/half is unknown
     val teamSide: MatchTeamSide,
     val eventType: MatchEventType,
     val primaryPlayer: String,    // Scorer, carded player, or player subbed IN
     val secondaryPlayer: String = "", // Assist provider or player subbed OUT
-    val runningScore: String = "",    // e.g. "1 - 0"
-    val detailNote: String = ""       // e.g. "Left-footed shot", "Penalty", "Tactical foul"
+    val runningScore: String = "",    // e.g. "1 - 0" (only when trustworthy)
+    val detailNote: String = "",      // e.g. "Left-footed shot", "Penalty", "Tactical foul"
+    val isTeamSideConfirmed: Boolean = true
 )
+
+object PlayerStatKeys {
+    const val RATING = "rating"
+    const val MINUTES = "minutes"
+    const val SHOTS_TOTAL = "shots_total"
+    const val SHOTS_ON_TARGET = "shots_on_target"
+    const val XG = "xg"
+    const val XGOT = "xgot"
+    const val PASSES_ACCURATE = "passes_accurate"
+    const val PASSES_TOTAL = "passes_total"
+    const val PASS_ACCURACY_PCT = "pass_accuracy_pct"
+    const val TOUCHES = "touches"
+    const val DUELS_WON = "duels_won"
+    const val SAVES = "saves"
+}
 
 data class PitchPlayerNode(
     val playerId: String,
@@ -80,8 +98,34 @@ data class PitchPlayerNode(
     val passesTotal: Int = 0,
     val touches: Int = 0,
     val duelsWon: Int = 0,
-    val saves: Int = 0
-)
+    val saves: Int = 0,
+    val passAccuracyPct: Int? = null,
+    val availableStats: Set<String> = emptySet()
+) {
+    /**
+     * Distinguishes explicitly supplied provider statistics (including genuine zeros)
+     * from unavailable fields, while keeping legacy direct-constructed nodes compatible.
+     */
+    fun hasStat(key: String): Boolean {
+        if (key in availableStats) return true
+        if (availableStats.isNotEmpty()) return false
+        return when (key) {
+            PlayerStatKeys.RATING -> rating > 0.0
+            PlayerStatKeys.MINUTES -> minutesPlayed > 0
+            PlayerStatKeys.SHOTS_TOTAL -> shotsTotal > 0
+            PlayerStatKeys.SHOTS_ON_TARGET -> shotsOnTarget > 0
+            PlayerStatKeys.XG -> expectedGoals > 0.0
+            PlayerStatKeys.XGOT -> expectedGoalsOnTarget > 0.0
+            PlayerStatKeys.PASSES_ACCURATE -> passesAccurate > 0 && (passesTotal <= 0 || passesAccurate <= passesTotal)
+            PlayerStatKeys.PASSES_TOTAL -> passesTotal > 0
+            PlayerStatKeys.PASS_ACCURACY_PCT -> passAccuracyPct != null
+            PlayerStatKeys.TOUCHES -> touches > 0
+            PlayerStatKeys.DUELS_WON -> duelsWon > 0
+            PlayerStatKeys.SAVES -> saves > 0
+            else -> false
+        }
+    }
+}
 
 data class CachedMatchDossier(
     val timestampMs: Long,
@@ -152,7 +196,7 @@ data class MomentumMinutePoint(
     val value: Float // -100f..100f: positive = Home attacking pressure, negative = Away attacking pressure
 )
 
-enum class ShotOutcome { GOAL, ON_TARGET_SAVED, OFF_TARGET, BLOCKED }
+enum class ShotOutcome { GOAL, ON_TARGET_SAVED, OFF_TARGET, BLOCKED, UNKNOWN }
 
 data class MatchShotPoint(
     val id: String,
@@ -163,16 +207,40 @@ data class MatchShotPoint(
     val xg: Double,
     val xgot: Double = 0.0,
     val normalizedX: Float, // 0.0f..1.0f across pitch width
-    val normalizedY: Float  // 0.0f..1.0f distance from goal line
+    val normalizedY: Float, // 0.0f..1.0f distance from goal line
+    val hasExplicitXg: Boolean = xg > 0.0,
+    val hasExplicitXgot: Boolean = xgot > 0.0,
+    val hasExplicitMinute: Boolean = minute > 0
+)
+
+enum class StatComparisonKind {
+    COUNT_RATIO,
+    INDEPENDENT_PERCENTAGE,
+    POSSESSION_PERCENTAGE
+}
+
+internal enum class ProviderPercentageUnit {
+    EXPLICIT_PERCENT_STRING_OR_POINTS,
+    CONFIRMED_FRACTIONAL_RATIO,
+    AMBIGUOUS_UNIT
+}
+
+internal data class NormalizedPercentageResult(
+    val percentagePoints: Double,
+    val displayText: String,
+    val countsCompatible: Boolean = false
 )
 
 data class MatchStatComparison(
     val statLabel: String,
     val homeValueText: String,
     val awayValueText: String,
-    val homeRatio: Float,         // 0.0f..1.0f for dual comparison progress bar
+    val homeRatio: Float,         // 0.0f..1.0f genuine proportional ratio (or homePct/100 for independent %)
     val isKeyMetric: Boolean = false,
-    val category: String = "Top Stats" // "Top Stats", "Shots & xG", "Passes", "Defense & Duels", "Goalkeeping"
+    val category: String = "Top Stats", // "Top Stats", "Shots & xG", "Passes", "Defense & Duels", "Goalkeeping"
+    val homeNumericValue: Double? = null,
+    val awayNumericValue: Double? = null,
+    val comparisonKind: StatComparisonKind = StatComparisonKind.COUNT_RATIO
 )
 
 data class H2HMeetingItem(
@@ -183,6 +251,31 @@ data class H2HMeetingItem(
     val homeScore: Int,
     val awayScore: Int
 )
+
+enum class StandingsProjectionEligibility {
+    ELIGIBLE_EXCLUDES_CURRENT_FIXTURE,
+    ALREADY_INCLUDED_OR_FINAL,
+    UNKNOWN
+}
+
+enum class StandingsDisplayMode {
+    PUBLISHED,
+    PROJECTED
+}
+
+data class ResolvedStandingsState(
+    val publishedRows: List<LeagueStandingRow>,
+    val projectedRows: List<LeagueStandingRow>?,
+    val eligibility: StandingsProjectionEligibility,
+    val competitionTitle: String = "",
+    val groupLabel: String? = null
+) {
+    val canProjectLive: Boolean
+        get() = projectedRows != null && eligibility == StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE
+
+    fun rowsFor(mode: StandingsDisplayMode): List<LeagueStandingRow> =
+        if (mode == StandingsDisplayMode.PROJECTED && canProjectLive) projectedRows!! else publishedRows
+}
 
 data class LeagueStandingRow(
     val rank: Int,
@@ -198,7 +291,9 @@ data class LeagueStandingRow(
     val isHomeTeam: Boolean = false,
     val isAwayTeam: Boolean = false,
     val zoneLabel: String? = null,
-    val liveRankDelta: Int = 0    // +2 = moved up 2 places live, -1 = dropped 1 place live
+    val liveRankDelta: Int = 0,   // +2 = moved up 2 places live, -1 = dropped 1 place live
+    val teamId: String = "",
+    val isProjected: Boolean = false
 )
 
 data class MenaBroadcastChannelInfo(
@@ -231,7 +326,10 @@ data class MatchFullDossier(
     val seasonTimeMode: SeasonTimeMode = SeasonTimeMode.AUTO,
     val momentumPoints: List<MomentumMinutePoint> = emptyList(),
     val shotMap: List<MatchShotPoint> = emptyList(),
-    val matchBuzzInsights: List<String> = emptyList()
+    val matchBuzzInsights: List<String> = emptyList(),
+    val standingsProjectionEligibility: StandingsProjectionEligibility = StandingsProjectionEligibility.UNKNOWN,
+    val standingsGroupLabel: String? = null,
+    val standingsCompetitionName: String = ""
 )
 
 /**
@@ -917,35 +1015,34 @@ class MatchCenterEnricher(
             match.status == MatchStatus.HALFTIME ||
             match.status == MatchStatus.FINISHED
 
-        val homeGoals = match.homeScore ?: 0
-        val awayGoals = match.awayScore ?: 0
+        val knownHomeScore = match.homeScore
+        val knownAwayScore = match.awayScore
+        val homeGoals = knownHomeScore ?: 0
+        val awayGoals = knownAwayScore ?: 0
 
         val apiFootballHtPair = extractApiFootballHalfTimeScore(raw?.apiFootballFixtureJson)
         val espnHtPair = extractEspnHalfTimeScore(raw?.espnSummaryJson)
-        val htHome = when {
-            apiFootballHtPair != null -> apiFootballHtPair.first
-            espnHtPair != null -> espnHtPair.first
-            match.halfTimeScore != null -> match.halfTimeScore.substringBefore("-").trim().toIntOrNull() ?: 0
-            isPlayedOrLive -> (homeGoals / 2)
-            else -> 0
+        val validatedHtPair = resolveValidatedHalfTimeScore(
+            match = match,
+            apiFootballHtPair = apiFootballHtPair,
+            espnHtPair = espnHtPair
+        )
+        val htHome = validatedHtPair?.first ?: -1
+        val htAway = validatedHtPair?.second ?: -1
+        val halfTimeLabel = if (validatedHtPair != null) {
+            "HT ${validatedHtPair.first} - ${validatedHtPair.second}"
+        } else {
+            "HT - : -"
         }
-        val htAway = when {
-            apiFootballHtPair != null -> apiFootballHtPair.second
-            espnHtPair != null -> espnHtPair.second
-            match.halfTimeScore != null -> match.halfTimeScore.substringAfter("-").trim().toIntOrNull() ?: 0
-            isPlayedOrLive -> (awayGoals / 2)
-            else -> 0
+        val fullTimeLabel = if (
+            match.status == MatchStatus.FINISHED &&
+            knownHomeScore != null &&
+            knownAwayScore != null
+        ) {
+            "FT $knownHomeScore - $knownAwayScore"
+        } else {
+            null
         }
-        val halfTimeLabel = when {
-            apiFootballHtPair != null -> "HT ${apiFootballHtPair.first} - ${apiFootballHtPair.second}"
-            espnHtPair != null -> "HT ${espnHtPair.first} - ${espnHtPair.second}"
-            match.halfTimeScore != null -> "HT ${match.halfTimeScore}"
-            isPlayedOrLive -> "HT $htHome - $htAway"
-            else -> "HT - : -"
-        }
-        val fullTimeLabel = if (match.status == MatchStatus.FINISHED) {
-            "FT $homeGoals - $awayGoals"
-        } else null
 
         val lineups = buildLineupsForMatch(
             match = match,
@@ -983,12 +1080,9 @@ class MatchCenterEnricher(
             isPlayedOrLive = isPlayedOrLive
         )
         val (homeForm, awayForm, h2hList) = buildH2HAndForm(match, raw?.espnSummaryJson, seed)
-        val baseStandings = buildLeagueStandings(match, raw?.espnSummaryJson, raw?.tsdbTableJson, seed)
-        val standings = if (match.status == MatchStatus.LIVE || match.status == MatchStatus.HALFTIME) {
-            computeLiveInPlayStandings(baseStandings, match)
-        } else {
-            baseStandings
-        }
+        // Always preserve immutable published provider standings on dossier.standingsTable (never pre-project)
+        val parsedStandings = buildLeagueStandingsSnapshot(match, raw?.espnSummaryJson, raw?.tsdbTableJson)
+        val publishedStandings = parsedStandings.publishedRows
         val menaGuide = buildMenaBroadcastGuide(match, seed, countryZone, raw?.sofascoreTvChannels.orEmpty())
         val momentumPoints = buildMomentumPointsForMatch(
             match = match,
@@ -1009,7 +1103,7 @@ class MatchCenterEnricher(
             homeFormLast5 = homeForm,
             awayFormLast5 = awayForm,
             h2hMeetings = h2hList,
-            standingsTable = standings
+            standingsTable = publishedStandings
         )
 
         val apiFootballReferee = raw?.apiFootballFixtureJson?.optJSONObject("fixture")?.optString("referee", "")?.trim().orEmpty()
@@ -1057,14 +1151,63 @@ class MatchCenterEnricher(
             homeFormLast5 = homeForm,
             awayFormLast5 = awayForm,
             h2hMeetings = h2hList,
-            standingsTable = standings,
+            standingsTable = publishedStandings,
             menaBroadcastGuide = menaGuide,
             countryZone = countryZone,
             seasonTimeMode = seasonTimeMode,
             momentumPoints = momentumPoints,
             shotMap = shotMap,
-            matchBuzzInsights = matchBuzzInsights
+            matchBuzzInsights = matchBuzzInsights,
+            standingsProjectionEligibility = parsedStandings.eligibility,
+            standingsGroupLabel = parsedStandings.groupLabel,
+            standingsCompetitionName = parsedStandings.competitionName
         )
+    }
+
+    internal fun parseHalfTimeScorePair(rawScore: String?): Pair<Int, Int>? {
+        val trimmed = rawScore?.trim().orEmpty()
+        if (trimmed.isBlank() || trimmed.equals("HT - : -", ignoreCase = true) || trimmed.startsWith("KO", ignoreCase = true)) {
+            return null
+        }
+        val match = Regex("""^\s*(?:HT\s+)?(\d+)\s*[-:]\s*(\d+)\s*$""", RegexOption.IGNORE_CASE).matchEntire(trimmed)
+            ?: return null
+        val h = match.groupValues[1].toIntOrNull() ?: return null
+        val a = match.groupValues[2].toIntOrNull() ?: return null
+        return if (h >= 0 && a >= 0) h to a else null
+    }
+
+    internal fun resolveValidatedHalfTimeScore(
+        match: FootballMatch,
+        apiFootballHtPair: Pair<Int, Int>?,
+        espnHtPair: Pair<Int, Int>?
+    ): Pair<Int, Int>? {
+        val isPlayedOrLive = match.status == MatchStatus.LIVE ||
+            match.status == MatchStatus.HALFTIME ||
+            match.status == MatchStatus.FINISHED
+        if (!isPlayedOrLive) return null
+
+        // Never publish a premature halftime score while a LIVE match is still in the 1st half
+        if (match.status == MatchStatus.LIVE) {
+            val anchor = MatchClockEngine.deriveAnchorFromMatch(match)
+            val isConfirmedFirstHalf = anchor.phase == MatchPeriodPhase.FIRST_HALF &&
+                anchor.verifiedMinuteAtSync in 1..45
+            if (isConfirmedFirstHalf) return null
+        }
+
+        val curHome = match.homeScore
+        val curAway = match.awayScore
+        fun isConsistent(pair: Pair<Int, Int>?): Boolean {
+            if (pair == null || pair.first < 0 || pair.second < 0) return false
+            if (curHome != null && curAway != null) {
+                if (pair.first > curHome || pair.second > curAway) return false
+            }
+            return true
+        }
+
+        // Strict existing precedence order: API-Football -> ESPN -> explicitly supplied match.halfTimeScore.
+        // Never estimate halftime scores from current goals (no homeGoals/2 or awayGoals/2 fallback).
+        val explicitMatchHtPair = parseHalfTimeScorePair(match.halfTimeScore)
+        return listOf(apiFootballHtPair, espnHtPair, explicitMatchHtPair).firstOrNull(::isConsistent)
     }
 
     private fun extractApiFootballHalfTimeScore(apiFootballFixtureJson: JSONObject?): Pair<Int, Int>? {
@@ -1126,7 +1269,9 @@ class MatchCenterEnricher(
         val touches: Int = 0,
         val duelsWon: Int = 0,
         val saves: Int = 0,
-        val gridCoord: String = ""
+        val gridCoord: String = "",
+        val passAccuracyPct: Int? = null,
+        val availableStats: Set<String> = emptySet()
     )
 
     internal fun parseSofascoreSideEntries(
@@ -1148,19 +1293,38 @@ class MatchCenterEnricher(
             val isSub = item.optBoolean("substitute", false)
             val isCap = item.optBoolean("captain", false)
             val statsObj = item.optJSONObject("statistics")
+            val available = mutableSetOf<String>()
+
+            fun optPresentInt(vararg keys: String): Int? {
+                if (statsObj == null) return null
+                for (k in keys) {
+                    if (statsObj.has(k) && !statsObj.isNull(k)) {
+                        val v = statsObj.optInt(k, -1)
+                        if (v >= 0) return v
+                    }
+                }
+                return null
+            }
+            fun optPresentDouble(key: String): Double? {
+                if (statsObj == null || !statsObj.has(key) || statsObj.isNull(key)) return null
+                val v = statsObj.optDouble(key, Double.NaN)
+                return if (!v.isNaN() && v >= 0.0) v else null
+            }
+
             val rating = statsObj?.optDouble("rating", Double.NaN)?.takeIf { !it.isNaN() && it > 0.0 }
-            val goals = statsObj?.optInt("goals", 0) ?: 0
-            val assists = statsObj?.optInt("goalAssist", 0) ?: 0
-            val minutesPlayed = statsObj?.optInt("minutesPlayed", 0)?.coerceAtLeast(0) ?: 0
-            val shotsTotal = statsObj?.optInt("totalShots", statsObj.optInt("totalScoringAttempt", 0))?.coerceAtLeast(0) ?: 0
-            val shotsOnTarget = statsObj?.optInt("onTargetScoringAttempt", statsObj.optInt("shotsOnTarget", 0))?.coerceAtLeast(0) ?: 0
-            val expectedGoals = statsObj?.optDouble("expectedGoals", 0.0)?.takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-            val expectedGoalsOnTarget = statsObj?.optDouble("expectedGoalsOnTarget", 0.0)?.takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-            val passesAccurate = statsObj?.optInt("accuratePass", 0)?.coerceAtLeast(0) ?: 0
-            val passesTotal = statsObj?.optInt("totalPass", 0)?.coerceAtLeast(0) ?: 0
-            val touches = statsObj?.optInt("touches", 0)?.coerceAtLeast(0) ?: 0
-            val duelsWon = statsObj?.optInt("duelWon", 0)?.coerceAtLeast(0) ?: 0
-            val saves = statsObj?.optInt("saves", 0)?.coerceAtLeast(0) ?: 0
+            if (rating != null) available.add(PlayerStatKeys.RATING)
+            val goals = statsObj?.optInt("goals", 0)?.coerceAtLeast(0) ?: 0
+            val assists = statsObj?.optInt("goalAssist", 0)?.coerceAtLeast(0) ?: 0
+            val minutesPlayed = optPresentInt("minutesPlayed")?.also { available.add(PlayerStatKeys.MINUTES) } ?: 0
+            val shotsTotal = optPresentInt("totalShots", "totalScoringAttempt")?.also { available.add(PlayerStatKeys.SHOTS_TOTAL) } ?: 0
+            val shotsOnTarget = optPresentInt("onTargetScoringAttempt", "shotsOnTarget")?.also { available.add(PlayerStatKeys.SHOTS_ON_TARGET) } ?: 0
+            val expectedGoals = optPresentDouble("expectedGoals")?.also { available.add(PlayerStatKeys.XG) } ?: 0.0
+            val expectedGoalsOnTarget = optPresentDouble("expectedGoalsOnTarget")?.also { available.add(PlayerStatKeys.XGOT) } ?: 0.0
+            val passesAccurate = optPresentInt("accuratePass")?.also { available.add(PlayerStatKeys.PASSES_ACCURATE) } ?: 0
+            val passesTotal = optPresentInt("totalPass")?.also { available.add(PlayerStatKeys.PASSES_TOTAL) } ?: 0
+            val touches = optPresentInt("touches")?.also { available.add(PlayerStatKeys.TOUCHES) } ?: 0
+            val duelsWon = optPresentInt("duelWon")?.also { available.add(PlayerStatKeys.DUELS_WON) } ?: 0
+            val saves = optPresentInt("saves")?.also { available.add(PlayerStatKeys.SAVES) } ?: 0
 
             val cacheScope = if (playerId > 0L) "sofa:$playerId" else teamScope
             val sofascoreImg = buildSofascorePlayerPhotoUrl(playerId)
@@ -1189,7 +1353,8 @@ class MatchCenterEnricher(
                 passesTotal = passesTotal,
                 touches = touches,
                 duelsWon = duelsWon,
-                saves = saves
+                saves = saves,
+                availableStats = available
             )
             if (!isSub && starters.size < 11) {
                 starters.add(entry)
@@ -1359,6 +1524,11 @@ class MatchCenterEnricher(
         isPlayedOrLive: Boolean
     ): Triple<String, String, String> {
         return when {
+            match.status == MatchStatus.FINISHED -> Triple(
+                "Official Starting XI • Full-Time Lineups",
+                "Verified match-day formations, final player statistics, and substitutions for ${match.homeTeamName} vs ${match.awayTeamName}.",
+                if (hasSofascoreRatings) "Official Full-Time Player Ratings" else ""
+            )
             isPlayedOrLive -> Triple(
                 "Official Starting XI • Live Pitch Telemetry",
                 "Verified match-day formations, live player ratings, and substitution tracking for ${match.homeTeamName} vs ${match.awayTeamName}.",
@@ -1416,7 +1586,7 @@ class MatchCenterEnricher(
             val (sofaHomeStarters, sofaHomeBench) = parseSofascoreSideEntries(homeSideObj, teamScope = homeScope)
             val (sofaAwayStarters, sofaAwayBench) = parseSofascoreSideEntries(awaySideObj, teamScope = awayScope)
 
-            if (sofaHomeStarters.size >= 11 && sofaAwayStarters.size >= 11) {
+            if (sofaHomeStarters.isNotEmpty() || sofaAwayStarters.isNotEmpty()) {
                 val homeFormationRaw = homeSideObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
                 val awayFormationRaw = awaySideObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
                 val homeCoach = homeSideObj?.optJSONObject("manager")?.optString("name", "").orEmpty().trim()
@@ -1487,7 +1657,9 @@ class MatchCenterEnricher(
                             passesTotal = entry.passesTotal,
                             touches = entry.touches,
                             duelsWon = entry.duelsWon,
-                            saves = entry.saves
+                            saves = entry.saves,
+                            passAccuracyPct = entry.passAccuracyPct,
+                            availableStats = entry.availableStats
                         )
                     },
                     awayBench = sofaAwayBench.take(9).mapIndexed { idx, entry ->
@@ -1516,7 +1688,9 @@ class MatchCenterEnricher(
                             passesTotal = entry.passesTotal,
                             touches = entry.touches,
                             duelsWon = entry.duelsWon,
-                            saves = entry.saves
+                            saves = entry.saves,
+                            passAccuracyPct = entry.passAccuracyPct,
+                            availableStats = entry.availableStats
                         )
                     },
                     missingPlayers = emptyList(),
@@ -2457,23 +2631,15 @@ class MatchCenterEnricher(
             lines = lines
         )
 
-        val hasExplicitEntryGoals = entries.any { it.goals > 0 }
         val nodes = mutableListOf<PitchPlayerNode>()
 
         for (slotIdx in slots.indices) {
             val slot = slots[slotIdx]
             val entry = orderedEntries[slotIdx]
 
-            val playerGoals = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
-                0
-            } else {
-                entry.goals
-            }
-            val playerAssists = if (!isPlayedOrLive || !hasExplicitEntryGoals) {
-                0
-            } else {
-                entry.assists
-            }
+            // Preserve genuine goals and assists independently (never suppress assists when team has no recorded player goals)
+            val playerGoals = if (!isPlayedOrLive) 0 else entry.goals
+            val playerAssists = if (!isPlayedOrLive) 0 else entry.assists
             val yellowCard = isPlayedOrLive && entry.yellowCard
             val subbedOffMin = if (isPlayedOrLive) entry.subbedOffMin else null
 
@@ -2527,7 +2693,9 @@ class MatchCenterEnricher(
                     passesTotal = entry.passesTotal,
                     touches = entry.touches,
                     duelsWon = entry.duelsWon,
-                    saves = entry.saves
+                    saves = entry.saves,
+                    passAccuracyPct = entry.passAccuracyPct,
+                    availableStats = entry.availableStats
                 )
             )
         }
@@ -2558,10 +2726,10 @@ class MatchCenterEnricher(
         val lineupsArr = apiFootballFixtureJson?.optJSONArray("lineups")
             ?: apiFootballFixtureJson?.optJSONArray("response")
             ?: return null
-        if (lineupsArr.length() < 2) return null
+        if (lineupsArr.length() == 0) return null
 
-        var homeLineupObj = lineupsArr.optJSONObject(0)
-        var awayLineupObj = lineupsArr.optJSONObject(1)
+        var homeLineupObj: JSONObject? = null
+        var awayLineupObj: JSONObject? = null
         for (i in 0 until lineupsArr.length()) {
             val lObj = lineupsArr.optJSONObject(i) ?: continue
             val tName = lObj.optJSONObject("team")?.optString("name", "").orEmpty()
@@ -2569,6 +2737,15 @@ class MatchCenterEnricher(
                 if (FootballRepository.areSameClubNames(tName, match.homeTeamName)) homeLineupObj = lObj
                 else if (FootballRepository.areSameClubNames(tName, match.awayTeamName)) awayLineupObj = lObj
             }
+        }
+        if (homeLineupObj == null && awayLineupObj == null) {
+            homeLineupObj = lineupsArr.optJSONObject(0)
+            awayLineupObj = lineupsArr.optJSONObject(1)
+        } else if (lineupsArr.length() >= 2 && (homeLineupObj == null || awayLineupObj == null)) {
+            val first = lineupsArr.optJSONObject(0)
+            val second = lineupsArr.optJSONObject(1)
+            if (homeLineupObj == null) homeLineupObj = if (awayLineupObj === first) second else first
+            if (awayLineupObj == null) awayLineupObj = if (homeLineupObj === second) first else second
         }
 
         // Index live player ratings, goals, assists, cards & deep telemetry from `players` array in API-Football fixture response
@@ -2589,7 +2766,9 @@ class MatchCenterEnricher(
             val passesTotal: Int,
             val touches: Int,
             val duelsWon: Int,
-            val saves: Int
+            val saves: Int,
+            val passAccuracyPct: Int?,
+            val availableStats: Set<String>
         )
         val telemetryById = mutableMapOf<Int, ApiFootballPlayerTelemetry>()
         val telemetryByName = mutableMapOf<String, ApiFootballPlayerTelemetry>()
@@ -2605,28 +2784,69 @@ class MatchCenterEnricher(
                     val pPhoto = pObj.optString("photo", "").takeIf { it.startsWith("http") }
                         ?: buildApiSportsPlayerPhotoUrl(pId.toLong())
                     val st = pItem.optJSONArray("statistics")?.optJSONObject(0)
+                    val available = mutableSetOf<String>()
+
+                    fun JSONObject?.optPresentInt(key: String): Int? {
+                        if (this == null || !has(key) || isNull(key)) return null
+                        val v = optInt(key, -1)
+                        return if (v >= 0) v else null
+                    }
+                    fun JSONObject?.optPresentDouble(key: String): Double? {
+                        if (this == null || !has(key) || isNull(key)) return null
+                        val v = optDouble(key, Double.NaN)
+                        return if (!v.isNaN() && v >= 0.0) v else null
+                    }
+
                     val gamesObj = st?.optJSONObject("games")
-                    val minutesVal = gamesObj?.optInt("minutes", 0)?.coerceAtLeast(0) ?: 0
-                    val ratingVal = gamesObj?.optString("rating", "")?.toDoubleOrNull()
+                    val minutesVal = gamesObj.optPresentInt("minutes")?.also { available.add(PlayerStatKeys.MINUTES) } ?: 0
+                    val ratingVal = gamesObj?.optString("rating", "")?.toDoubleOrNull()?.takeIf { it > 0.0 }
+                    if (ratingVal != null) available.add(PlayerStatKeys.RATING)
                     val isCap = gamesObj?.optBoolean("captain", false) ?: false
+
                     val goalsObj = st?.optJSONObject("goals")
-                    val gCount = goalsObj?.optInt("total", 0)?.coerceAtLeast(0) ?: 0
-                    val aCount = goalsObj?.optInt("assists", 0)?.coerceAtLeast(0) ?: 0
-                    val savesCount = goalsObj?.optInt("saves", 0)?.coerceAtLeast(0) ?: 0
+                    val gCount = goalsObj.optPresentInt("total") ?: 0
+                    val aCount = goalsObj.optPresentInt("assists") ?: 0
+                    val savesCount = goalsObj.optPresentInt("saves")?.also { available.add(PlayerStatKeys.SAVES) } ?: 0
+
                     val shotsObj = st?.optJSONObject("shots")
-                    val shotsTotalVal = shotsObj?.optInt("total", 0)?.coerceAtLeast(0) ?: 0
-                    val shotsOnVal = shotsObj?.optInt("on", 0)?.coerceAtLeast(0) ?: 0
+                    val shotsTotalVal = shotsObj.optPresentInt("total")?.also { available.add(PlayerStatKeys.SHOTS_TOTAL) } ?: 0
+                    val shotsOnVal = shotsObj.optPresentInt("on")?.also { available.add(PlayerStatKeys.SHOTS_ON_TARGET) } ?: 0
+
                     val passesObj = st?.optJSONObject("passes")
-                    val passesTotalVal = passesObj?.optInt("total", 0)?.coerceAtLeast(0) ?: 0
-                    val passesAccVal = passesObj?.let { p ->
-                        p.optInt("accurate", -1).takeIf { it >= 0 }
-                            ?: p.optString("accuracy", "").replace("%", "").trim().toIntOrNull()
-                    }?.coerceAtLeast(0) ?: 0
+                    val passesTotalVal = passesObj.optPresentInt("total")?.also { available.add(PlayerStatKeys.PASSES_TOTAL) } ?: 0
+                    var passesAccVal = 0
+                    var passAccuracyPctVal: Int? = null
+                    val explicitAccurate = passesObj.optPresentInt("accurate")
+                    if (explicitAccurate != null && (passesTotalVal == 0 || explicitAccurate <= passesTotalVal)) {
+                        passesAccVal = explicitAccurate
+                        available.add(PlayerStatKeys.PASSES_ACCURATE)
+                    } else if (passesObj != null && passesObj.has("accuracy") && !passesObj.isNull("accuracy")) {
+                        val rawAcc = passesObj.optString("accuracy", "").trim()
+                        val hasPercentSign = rawAcc.contains("%")
+                        val parsedAcc = rawAcc.replace("%", "").trim().toIntOrNull()
+                        if (parsedAcc != null && parsedAcc >= 0) {
+                            if (hasPercentSign) {
+                                // Never treat pass accuracy percentage ("85%") as completed pass count
+                                passAccuracyPctVal = parsedAcc.coerceIn(0, 100)
+                                available.add(PlayerStatKeys.PASS_ACCURACY_PCT)
+                            } else if (passesTotalVal > 0 && parsedAcc <= passesTotalVal) {
+                                // API-Football /fixtures/players supplies integer completed passes in `passes.accuracy`
+                                passesAccVal = parsedAcc
+                                available.add(PlayerStatKeys.PASSES_ACCURATE)
+                            } else if (parsedAcc in 0..100) {
+                                // Value exceeds total passes -> percentage, never completed count
+                                passAccuracyPctVal = parsedAcc
+                                available.add(PlayerStatKeys.PASS_ACCURACY_PCT)
+                            }
+                        }
+                    }
+
                     val duelsObj = st?.optJSONObject("duels")
-                    val duelsWonVal = duelsObj?.optInt("won", 0)?.coerceAtLeast(0) ?: 0
-                    val touchesVal = st?.optInt("touches", -1)?.takeIf { it >= 0 } ?: passesTotalVal
-                    val xgVal = st?.optDouble("expected_goals", Double.NaN)?.takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
-                    val xgotVal = st?.optDouble("expected_goals_on_target", Double.NaN)?.takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0
+                    val duelsWonVal = duelsObj.optPresentInt("won")?.also { available.add(PlayerStatKeys.DUELS_WON) } ?: 0
+                    // Never substitute passesTotal for missing touches
+                    val touchesVal = st.optPresentInt("touches")?.also { available.add(PlayerStatKeys.TOUCHES) } ?: 0
+                    val xgVal = st.optPresentDouble("expected_goals")?.also { available.add(PlayerStatKeys.XG) } ?: 0.0
+                    val xgotVal = st.optPresentDouble("expected_goals_on_target")?.also { available.add(PlayerStatKeys.XGOT) } ?: 0.0
                     val cardsObj = st?.optJSONObject("cards")
                     val yCount = cardsObj?.optInt("yellow", 0) ?: 0
                     val rCount = cardsObj?.optInt("red", 0) ?: 0
@@ -2647,7 +2867,9 @@ class MatchCenterEnricher(
                         passesTotal = passesTotalVal,
                         touches = touchesVal,
                         duelsWon = duelsWonVal,
-                        saves = savesCount
+                        saves = savesCount,
+                        passAccuracyPct = passAccuracyPctVal,
+                        availableStats = available
                     )
                     if (pId > 0) telemetryById[pId] = tel
                     if (pName.isNotBlank()) telemetryByName[normalizePlayerNameForMatch(pName)] = tel
@@ -2721,7 +2943,9 @@ class MatchCenterEnricher(
                     touches = tel?.touches ?: 0,
                     duelsWon = tel?.duelsWon ?: 0,
                     saves = tel?.saves ?: 0,
-                    gridCoord = gridRaw
+                    gridCoord = gridRaw,
+                    passAccuracyPct = tel?.passAccuracyPct,
+                    availableStats = tel?.availableStats ?: emptySet()
                 )
             }
 
@@ -2743,31 +2967,35 @@ class MatchCenterEnricher(
         val awayScope = match.awayTeamName.trim().lowercase(Locale.ROOT)
         val (homeStarters, homeBenchRaw) = parseSideEntries(homeLineupObj, tsdbHomeSquad, homeScope)
         val (awayStarters, awayBenchRaw) = parseSideEntries(awayLineupObj, tsdbAwaySquad, awayScope)
-        if (homeStarters.size < 11 || awayStarters.size < 11) return null
+        if (homeStarters.isEmpty() && awayStarters.isEmpty()) return null
 
         val homeFormation = homeLineupObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
         val awayFormation = awayLineupObj?.optString("formation", "")?.takeIf { it.contains("-") }.orEmpty()
         val homeCoach = homeLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
         val awayCoach = awayLineupObj?.optJSONObject("coach")?.optString("name", "")?.takeIf { it.isNotBlank() && it != "null" }.orEmpty()
 
-        val rawHomeStarting = mapFormationToPitchNodesFromEntries(
-            teamKey = "home_${match.matchId}",
-            formation = homeFormation,
-            entries = homeStarters.take(11),
-            teamSquad = tsdbHomeSquad,
-            goalsScored = homeGoals,
-            seed = seed,
-            isPlayedOrLive = isPlayedOrLive
-        )
-        val rawAwayStarting = mapFormationToPitchNodesFromEntries(
-            teamKey = "away_${match.matchId}",
-            formation = awayFormation,
-            entries = awayStarters.take(11),
-            teamSquad = tsdbAwaySquad,
-            goalsScored = awayGoals,
-            seed = seed + 31,
-            isPlayedOrLive = isPlayedOrLive
-        )
+        val rawHomeStarting = if (homeStarters.isNotEmpty()) {
+            mapFormationToPitchNodesFromEntries(
+                teamKey = "home_${match.matchId}",
+                formation = homeFormation,
+                entries = homeStarters.take(11),
+                teamSquad = tsdbHomeSquad,
+                goalsScored = homeGoals,
+                seed = seed,
+                isPlayedOrLive = isPlayedOrLive
+            )
+        } else emptyList()
+        val rawAwayStarting = if (awayStarters.isNotEmpty()) {
+            mapFormationToPitchNodesFromEntries(
+                teamKey = "away_${match.matchId}",
+                formation = awayFormation,
+                entries = awayStarters.take(11),
+                teamSquad = tsdbAwaySquad,
+                goalsScored = awayGoals,
+                seed = seed + 31,
+                isPlayedOrLive = isPlayedOrLive
+            )
+        } else emptyList()
         val (homeStarting, awayStarting, homeAvg, awayAvg) = finalizeMvpAndTeamRatings(
             rawHomeStarting,
             rawAwayStarting,
@@ -2816,7 +3044,9 @@ class MatchCenterEnricher(
                     passesTotal = entry.passesTotal,
                     touches = entry.touches,
                     duelsWon = entry.duelsWon,
-                    saves = entry.saves
+                    saves = entry.saves,
+                    passAccuracyPct = entry.passAccuracyPct,
+                    availableStats = entry.availableStats
                 )
             },
             awayBench = awayBenchRaw.take(9).mapIndexed { idx, entry ->
@@ -2844,7 +3074,9 @@ class MatchCenterEnricher(
                     passesTotal = entry.passesTotal,
                     touches = entry.touches,
                     duelsWon = entry.duelsWon,
-                    saves = entry.saves
+                    saves = entry.saves,
+                    passAccuracyPct = entry.passAccuracyPct,
+                    availableStats = entry.availableStats
                 )
             },
             missingPlayers = emptyList(),
@@ -2890,98 +3122,139 @@ class MatchCenterEnricher(
         if (timelineArr != null && timelineArr.length() > 0) {
             for (i in 0 until timelineArr.length()) {
                 val ev = timelineArr.optJSONObject(i) ?: continue
-                val min = ev.optString("intTime", "45").toIntOrNull() ?: 45
-                val stat = ev.optString("strTimeline", "")
-                val detail = ev.optString("strTimelineDetail", "")
-                val player = ev.optString("strPlayer", "").trim()
-                val assist = ev.optString("strAssist", "").trim()
-                val isHome = ev.optString("strHome", "Yes").equals("Yes", ignoreCase = true)
-                if (player.isBlank()) continue
+                val rawTime = ev.optString("intTime", "").trim()
+                val min = rawTime.toIntOrNull()?.takeIf { it > 0 } ?: -1
+                val minLabel = if (min > 0) "${min}'" else ""
+                val stat = ev.optString("strTimeline", "").trim()
+                val detail = ev.optString("strTimelineDetail", "").trim()
+                val player = ev.optString("strPlayer", "").trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+                val assist = ev.optString("strAssist", "").trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+                val rawHomeFlag = ev.optString("strHome", "").trim()
+                val hasTeamSide = rawHomeFlag.equals("Yes", ignoreCase = true) || rawHomeFlag.equals("No", ignoreCase = true)
+                val isHome = rawHomeFlag.equals("Yes", ignoreCase = true)
 
                 val type = when {
+                    stat.contains("VAR", ignoreCase = true) || detail.contains("VAR", ignoreCase = true) -> MatchEventType.VAR_DECISION
                     stat.contains("Goal", ignoreCase = true) && detail.contains("Penalty", ignoreCase = true) -> MatchEventType.PENALTY_GOAL
                     stat.contains("Goal", ignoreCase = true) && detail.contains("Own", ignoreCase = true) -> MatchEventType.OWN_GOAL
                     stat.contains("Goal", ignoreCase = true) -> MatchEventType.GOAL
                     detail.contains("Red", ignoreCase = true) -> MatchEventType.RED_CARD
                     stat.contains("Card", ignoreCase = true) -> MatchEventType.YELLOW_CARD
                     stat.contains("subst", ignoreCase = true) -> MatchEventType.SUBSTITUTION
-                    else -> MatchEventType.YELLOW_CARD
+                    else -> continue
                 }
+                if (player.isBlank() && detail.isBlank() && stat.isBlank()) continue
                 parsedEvents.add(
                     MatchTimelineEvent(
                         id = "tsdb_ev_$i",
                         minute = min,
-                        minuteLabel = "${min}'",
-                        halfLabel = if (min <= 45) "1ST HALF" else "2ND HALF",
+                        minuteLabel = minLabel,
+                        halfLabel = when {
+                            min < 0 -> ""
+                            min <= 45 -> "1ST HALF"
+                            else -> "2ND HALF"
+                        },
                         teamSide = if (isHome) MatchTeamSide.HOME else MatchTeamSide.AWAY,
                         eventType = type,
                         primaryPlayer = player,
                         secondaryPlayer = assist,
-                        detailNote = detail
+                        detailNote = detail,
+                        isTeamSideConfirmed = hasTeamSide
                     )
                 )
             }
             if (parsedEvents.isNotEmpty()) {
-                return parsedEvents.sortedBy { it.minute }
+                return sortTimelineEventsChronologically(parsedEvents)
             }
         }
 
-        // 3. Parse real goal scorers from `match.goalScorersSummary` if present
+        // 3. Parse real goal scorers from `match.goalScorersSummary` if present (honest uncertainty: never fabricate 45', team side, or running score)
         val summaryRaw = match.goalScorersSummary?.trim().orEmpty()
         if (summaryRaw.isNotBlank()) {
             val homeRosterNorms = (lineups.homeStartingXI + lineups.homeBench).map { normalizePlayerNameForMatch(it.name) }
             val awayRosterNorms = (lineups.awayStartingXI + lineups.awayBench).map { normalizePlayerNameForMatch(it.name) }
             val tokens = summaryRaw.split(Regex("[,;•]+")).map { it.trim() }.filter { it.isNotBlank() }
             val parsedGoals = mutableListOf<MatchTimelineEvent>()
-            var runningH = 0
-            var runningA = 0
 
             tokens.forEachIndexed { idx, token ->
                 val minMatch = Regex("""(\d{1,3}(?:\+\d{1,2})?)'?""").find(token)
-                val minLabelRaw = minMatch?.groupValues?.getOrNull(1)?.let { "${it}'" } ?: "45'"
-                val minInt = minLabelRaw.substringBefore("+").trimEnd('\'').toIntOrNull() ?: 45
+                val minToken = minMatch?.groupValues?.getOrNull(1)
+                val minInt = minToken?.substringBefore("+")?.toIntOrNull()?.takeIf { it > 0 } ?: -1
+                val minLabelRaw = if (minToken != null && minInt > 0) "${minToken}'" else ""
                 val scorerName = token.replace(Regex("""\(?\d{1,3}(?:\+\d{1,2})?'?\)?"""), "")
                     .replace("(P)", "", ignoreCase = true)
                     .replace("(OG)", "", ignoreCase = true)
                     .trim()
-                if (scorerName.isNotBlank()) {
+                val eventType = when {
+                    token.contains("(P)", ignoreCase = true) || token.contains("pen", ignoreCase = true) -> MatchEventType.PENALTY_GOAL
+                    token.contains("(OG)", ignoreCase = true) -> MatchEventType.OWN_GOAL
+                    else -> MatchEventType.GOAL
+                }
+                if (scorerName.isNotBlank() || minLabelRaw.isNotBlank()) {
                     val scorerNorm = normalizePlayerNameForMatch(scorerName)
                     val scorerLast = extractNormalizedLastName(scorerNorm)
-                    val matchesHome = homeRosterNorms.any { it.contains(scorerNorm) || (scorerLast.length >= 3 && it.contains(scorerLast)) }
-                    val matchesAway = awayRosterNorms.any { it.contains(scorerNorm) || (scorerLast.length >= 3 && it.contains(scorerLast)) }
-                    val isHomeGoal = when {
-                        matchesHome && !matchesAway -> true
-                        matchesAway && !matchesHome -> false
-                        runningH < homeGoals -> true
-                        else -> false
+                    val matchesHome = scorerNorm.isNotBlank() && homeRosterNorms.any {
+                        it.contains(scorerNorm) || (scorerLast.length >= 3 && it.contains(scorerLast))
                     }
-                    if (isHomeGoal) runningH++ else runningA++
-                    val eventType = when {
-                        token.contains("(P)", ignoreCase = true) || token.contains("pen", ignoreCase = true) -> MatchEventType.PENALTY_GOAL
-                        token.contains("(OG)", ignoreCase = true) -> MatchEventType.OWN_GOAL
-                        else -> MatchEventType.GOAL
+                    val matchesAway = scorerNorm.isNotBlank() && awayRosterNorms.any {
+                        it.contains(scorerNorm) || (scorerLast.length >= 3 && it.contains(scorerLast))
                     }
+                    val isTeamConfirmed = (matchesHome && !matchesAway) || (matchesAway && !matchesHome)
+                    val isHomeGoal = matchesHome && !matchesAway
                     parsedGoals.add(
                         MatchTimelineEvent(
                             id = "summary_goal_$idx",
                             minute = minInt,
                             minuteLabel = minLabelRaw,
-                            halfLabel = if (minInt <= 45) "1ST HALF" else "2ND HALF",
+                            halfLabel = when {
+                                minInt < 0 -> ""
+                                minInt <= 45 -> "1ST HALF"
+                                else -> "2ND HALF"
+                            },
                             teamSide = if (isHomeGoal) MatchTeamSide.HOME else MatchTeamSide.AWAY,
                             eventType = eventType,
                             primaryPlayer = scorerName,
-                            runningScore = "$runningH - $runningA",
-                            detailNote = "Official Match Feed"
+                            runningScore = "",
+                            detailNote = "",
+                            isTeamSideConfirmed = isTeamConfirmed
                         )
                     )
                 }
             }
             if (parsedGoals.isNotEmpty()) {
-                return parsedGoals.sortedBy { it.minute }
+                val sortedGoals = sortTimelineEventsChronologically(parsedGoals)
+                // Only attach running scores when every goal has a confirmed minute and team side and totals match known scores
+                val canComputeTrustworthyRunningScore = sortedGoals.all { it.minute > 0 && it.isTeamSideConfirmed } &&
+                    match.homeScore != null && match.awayScore != null &&
+                    sortedGoals.count { it.teamSide == MatchTeamSide.HOME } == match.homeScore &&
+                    sortedGoals.count { it.teamSide == MatchTeamSide.AWAY } == match.awayScore
+                return if (canComputeTrustworthyRunningScore) {
+                    var runningH = 0
+                    var runningA = 0
+                    sortedGoals.map { goal ->
+                        if (goal.teamSide == MatchTeamSide.HOME) runningH++ else runningA++
+                        goal.copy(runningScore = "$runningH - $runningA")
+                    }
+                } else {
+                    sortedGoals
+                }
             }
         }
 
         return emptyList()
+    }
+
+    private fun parseStoppageExtraMinute(minuteLabel: String): Int {
+        val plusIndex = minuteLabel.indexOf('+')
+        if (plusIndex < 0) return 0
+        return minuteLabel.substring(plusIndex + 1).trimEnd('\'').trim().toIntOrNull() ?: 0
+    }
+
+    private fun sortTimelineEventsChronologically(events: List<MatchTimelineEvent>): List<MatchTimelineEvent> {
+        return events.sortedWith(
+            compareBy<MatchTimelineEvent> { if (it.minute < 0) Int.MAX_VALUE else it.minute }
+                .thenBy { parseStoppageExtraMinute(it.minuteLabel) }
+        )
     }
 
     private fun parseEspnTimelineEvents(
@@ -3010,32 +3283,61 @@ class MatchCenterEnricher(
                 }
                 id
             }.orEmpty()
+        val awayTeamIdFromHeader = espnSummaryJson.optJSONObject("header")
+            ?.optJSONArray("competitions")
+            ?.optJSONObject(0)
+            ?.optJSONArray("competitors")
+            ?.let { comps ->
+                var id = ""
+                for (i in 0 until comps.length()) {
+                    val c = comps.optJSONObject(i) ?: continue
+                    if (c.optString("homeAway") == "away") {
+                        id = c.optJSONObject("team")?.optString("id", "").orEmpty()
+                    }
+                }
+                id
+            }.orEmpty()
 
         val list = mutableListOf<MatchTimelineEvent>()
         var runningH = 0
         var runningA = 0
+        var allScoringTeamsConfirmed = true
 
         for (i in 0 until keyEvents.length()) {
             val ev = keyEvents.optJSONObject(i) ?: continue
             val typeText = ev.optJSONObject("type")?.optString("text", "") ?: ""
-            val isScoring = ev.optBoolean("scoringPlay", false) || typeText.contains("Goal", ignoreCase = true) || typeText.contains("Penalty - Scored", ignoreCase = true)
+            val isVar = typeText.contains("VAR", ignoreCase = true)
+            val isScoring = !isVar && (ev.optBoolean("scoringPlay", false) || typeText.contains("Goal", ignoreCase = true) || typeText.contains("Penalty - Scored", ignoreCase = true))
             val isRed = ev.optBoolean("redCard", false) || typeText.contains("Red Card", ignoreCase = true)
             val isYellow = ev.optBoolean("yellowCard", false) || typeText.contains("Yellow Card", ignoreCase = true)
             val isSub = typeText.contains("Substitution", ignoreCase = true)
 
-            if (!isScoring && !isRed && !isYellow && !isSub) continue
+            if (!isScoring && !isRed && !isYellow && !isSub && !isVar) continue
 
-            val clockDisplay = ev.optJSONObject("clock")?.optString("displayValue", "")?.trim().ifNullOrBlank { "45'" }
-            val minuteInt = Regex("""\d+""").find(clockDisplay)?.value?.toIntOrNull() ?: 45
-            val periodNum = ev.optJSONObject("period")?.optInt("number", if (minuteInt <= 45) 1 else 2) ?: if (minuteInt <= 45) 1 else 2
+            val clockDisplay = ev.optJSONObject("clock")?.optString("displayValue", "")?.trim().orEmpty()
+            val minuteInt = Regex("""\d+""").find(clockDisplay)?.value?.toIntOrNull()?.takeIf { it > 0 } ?: -1
+            val periodNum = ev.optJSONObject("period")?.optInt("number", -1)?.takeIf { it > 0 }
+                ?: when {
+                    minuteInt < 0 -> -1
+                    minuteInt <= 45 -> 1
+                    else -> 2
+                }
 
             val teamObj = ev.optJSONObject("team")
             val teamId = teamObj?.optString("id", "").orEmpty()
             val teamDisplay = teamObj?.optString("displayName", "").orEmpty()
-            val isHome = when {
-                homeTeamIdFromHeader.isNotBlank() && teamId.isNotBlank() -> teamId == homeTeamIdFromHeader
-                teamDisplay.isNotBlank() -> teamDisplay.contains(match.homeTeamName.take(4), ignoreCase = true)
-                else -> true
+            val isHomeConfirmed = (homeTeamIdFromHeader.isNotBlank() && teamId == homeTeamIdFromHeader) ||
+                (teamDisplay.isNotBlank() && (FootballRepository.areSameClubNames(teamDisplay, match.homeTeamName) ||
+                    (match.homeTeamName.length >= 4 && teamDisplay.contains(match.homeTeamName.take(4), ignoreCase = true))))
+            val isAwayConfirmed = (awayTeamIdFromHeader.isNotBlank() && teamId == awayTeamIdFromHeader) ||
+                (teamDisplay.isNotBlank() && (FootballRepository.areSameClubNames(teamDisplay, match.awayTeamName) ||
+                    (match.awayTeamName.length >= 4 && teamDisplay.contains(match.awayTeamName.take(4), ignoreCase = true))))
+            val isTeamConfirmed = (isHomeConfirmed xor isAwayConfirmed) ||
+                (homeTeamIdFromHeader.isNotBlank() && teamId.isNotBlank())
+            val isHome = if (homeTeamIdFromHeader.isNotBlank() && teamId.isNotBlank()) {
+                teamId == homeTeamIdFromHeader
+            } else {
+                isHomeConfirmed
             }
 
             val participants = ev.optJSONArray("participants") ?: ev.optJSONArray("athletesInvolved")
@@ -3048,9 +3350,8 @@ class MatchCenterEnricher(
                     ?: it.optString("displayName", "")
             }?.trim().orEmpty()
 
-            if (p1.isBlank()) continue
-
             val evType = when {
+                isVar -> MatchEventType.VAR_DECISION
                 isScoring && typeText.contains("Penalty", ignoreCase = true) -> MatchEventType.PENALTY_GOAL
                 isScoring && typeText.contains("Own Goal", ignoreCase = true) -> MatchEventType.OWN_GOAL
                 isScoring -> MatchEventType.GOAL
@@ -3059,8 +3360,14 @@ class MatchCenterEnricher(
                 else -> MatchEventType.YELLOW_CARD
             }
 
+            var runningScoreStr = ""
             if (isScoring) {
-                if (isHome) runningH++ else runningA++
+                if (isTeamConfirmed && allScoringTeamsConfirmed) {
+                    if (isHome) runningH++ else runningA++
+                    runningScoreStr = "$runningH - $runningA"
+                } else {
+                    allScoringTeamsConfirmed = false
+                }
             }
 
             list.add(
@@ -3068,22 +3375,27 @@ class MatchCenterEnricher(
                     id = "espn_ev_$i",
                     minute = minuteInt,
                     minuteLabel = clockDisplay,
-                    halfLabel = if (periodNum <= 1) "1ST HALF" else "2ND HALF",
+                    halfLabel = when {
+                        periodNum == 1 -> "1ST HALF"
+                        periodNum >= 2 -> "2ND HALF"
+                        else -> ""
+                    },
                     teamSide = if (isHome) MatchTeamSide.HOME else MatchTeamSide.AWAY,
                     eventType = evType,
-                    primaryPlayer = if (isSub) "IN: $p1" else p1,
+                    primaryPlayer = if (isSub && p1.isNotBlank()) "IN: $p1" else p1,
                     secondaryPlayer = when {
                         isSub && p2.isNotBlank() -> "OUT: $p2"
                         isScoring && p2.isNotBlank() -> "Assist: $p2"
                         else -> ""
                     },
-                    runningScore = if (isScoring) "$runningH - $runningA" else "",
-                    detailNote = ev.optString("shortText", typeText).take(90)
+                    runningScore = runningScoreStr,
+                    detailNote = ev.optString("shortText", typeText).take(90),
+                    isTeamSideConfirmed = isTeamConfirmed
                 )
             )
         }
 
-        return list.sortedBy { it.minute }
+        return sortTimelineEventsChronologically(list)
     }
 
     private inline fun String?.ifNullOrBlank(defaultValue: () -> String): String =
@@ -3099,28 +3411,50 @@ class MatchCenterEnricher(
         val list = mutableListOf<MatchTimelineEvent>()
         var runningH = 0
         var runningA = 0
+        var allScoringTeamsConfirmed = true
 
         for (i in 0 until eventsArr.length()) {
             val ev = eventsArr.optJSONObject(i) ?: continue
             val timeObj = ev.optJSONObject("time")
-            val elapsed = timeObj?.optInt("elapsed", 45)?.coerceAtLeast(1) ?: 45
-            val extra = timeObj?.optInt("extra", 0)?.takeIf { it > 0 }
-            val minLabel = if (extra != null) "${elapsed}+${extra}'" else "${elapsed}'"
+            val elapsed = if (timeObj != null && !timeObj.isNull("elapsed")) {
+                timeObj.optInt("elapsed", -1).takeIf { it > 0 } ?: -1
+            } else {
+                -1
+            }
+            val extra = if (timeObj != null && !timeObj.isNull("extra")) {
+                timeObj.optInt("extra", 0).takeIf { it > 0 }
+            } else {
+                null
+            }
+            val minLabel = when {
+                elapsed < 0 -> ""
+                extra != null -> "${elapsed}+${extra}'"
+                else -> "${elapsed}'"
+            }
 
-            val teamName = ev.optJSONObject("team")?.optString("name", "").orEmpty()
-            val isHome = FootballRepository.areSameClubNames(teamName, match.homeTeamName) ||
-                teamName.contains(match.homeTeamName.take(4), ignoreCase = true)
+            val teamName = ev.optJSONObject("team")?.optString("name", "")?.trim().orEmpty()
+            val matchesHome = teamName.isNotBlank() && (
+                FootballRepository.areSameClubNames(teamName, match.homeTeamName) ||
+                    (match.homeTeamName.length >= 4 && teamName.contains(match.homeTeamName.take(4), ignoreCase = true))
+                )
+            val matchesAway = teamName.isNotBlank() && (
+                FootballRepository.areSameClubNames(teamName, match.awayTeamName) ||
+                    (match.awayTeamName.length >= 4 && teamName.contains(match.awayTeamName.take(4), ignoreCase = true))
+                )
+            val isTeamConfirmed = matchesHome xor matchesAway
+            val isHome = matchesHome && !matchesAway
 
-            val playerName = ev.optJSONObject("player")?.optString("name", "")?.trim().orEmpty()
+            val playerName = ev.optJSONObject("player")?.optString("name", "")?.trim()
+                ?.takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
             val assistName = ev.optJSONObject("assist")?.optString("name", "")?.trim()
-                ?.takeIf { it != "null" }.orEmpty()
-            if (playerName.isBlank() || playerName == "null") continue
+                ?.takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
 
             val typeRaw = ev.optString("type", "")
             val detailRaw = ev.optString("detail", "")
             if (detailRaw.contains("Missed Penalty", ignoreCase = true)) continue
 
             val evType = when {
+                typeRaw.equals("Var", ignoreCase = true) -> MatchEventType.VAR_DECISION
                 typeRaw.equals("Goal", ignoreCase = true) && detailRaw.contains("Penalty", ignoreCase = true) -> MatchEventType.PENALTY_GOAL
                 typeRaw.equals("Goal", ignoreCase = true) && detailRaw.contains("Own", ignoreCase = true) -> MatchEventType.OWN_GOAL
                 typeRaw.equals("Goal", ignoreCase = true) -> MatchEventType.GOAL
@@ -3131,8 +3465,14 @@ class MatchCenterEnricher(
             }
 
             val isGoal = evType == MatchEventType.GOAL || evType == MatchEventType.PENALTY_GOAL || evType == MatchEventType.OWN_GOAL
+            var runningScoreStr = ""
             if (isGoal) {
-                if (isHome) runningH++ else runningA++
+                if (isTeamConfirmed && allScoringTeamsConfirmed) {
+                    if (isHome) runningH++ else runningA++
+                    runningScoreStr = "$runningH - $runningA"
+                } else {
+                    allScoringTeamsConfirmed = false
+                }
             }
 
             list.add(
@@ -3140,21 +3480,26 @@ class MatchCenterEnricher(
                     id = "apif_ev_$i",
                     minute = elapsed,
                     minuteLabel = minLabel,
-                    halfLabel = if (elapsed <= 45) "1ST HALF" else "2ND HALF",
+                    halfLabel = when {
+                        elapsed < 0 -> ""
+                        elapsed <= 45 -> "1ST HALF"
+                        else -> "2ND HALF"
+                    },
                     teamSide = if (isHome) MatchTeamSide.HOME else MatchTeamSide.AWAY,
                     eventType = evType,
                     primaryPlayer = if (evType == MatchEventType.SUBSTITUTION && assistName.isNotBlank()) "IN: $assistName" else playerName,
                     secondaryPlayer = when {
-                        evType == MatchEventType.SUBSTITUTION -> "OUT: $playerName"
+                        evType == MatchEventType.SUBSTITUTION && playerName.isNotBlank() -> "OUT: $playerName"
                         isGoal && assistName.isNotBlank() -> "Assist: $assistName"
                         else -> ""
                     },
-                    runningScore = if (isGoal) "$runningH - $runningA" else "",
-                    detailNote = detailRaw.ifBlank { typeRaw }
+                    runningScore = runningScoreStr,
+                    detailNote = detailRaw.ifBlank { typeRaw },
+                    isTeamSideConfirmed = isTeamConfirmed
                 )
             )
         }
-        return list.sortedBy { it.minute }
+        return sortTimelineEventsChronologically(list)
     }
 
     internal fun resolveStatCategory(label: String): String {
@@ -3168,6 +3513,224 @@ class MatchCenterEnricher(
         }
     }
 
+    internal fun normalizeProviderPercentage(
+        rawDisplayValue: String?,
+        rawNumericValue: Double? = null,
+        expectedUnit: ProviderPercentageUnit,
+        completedCount: Double? = null,
+        attemptedCount: Double? = null,
+        countProvenanceVerified: Boolean = true,
+        percentagePeriod: String? = null,
+        countsPeriod: String? = null
+    ): NormalizedPercentageResult? {
+        fun formatPct(
+            value: Double,
+            exactDisplayDigits: String? = null,
+            countsCompatible: Boolean = false
+        ): NormalizedPercentageResult? {
+            if (!value.isFinite() || value < 0.0 || value > 100.0) return null
+            val roundedTenth = kotlin.math.round(value * 10.0) / 10.0
+            val text = if (!exactDisplayDigits.isNullOrBlank()) {
+                if (exactDisplayDigits.endsWith("%")) exactDisplayDigits else "$exactDisplayDigits%"
+            } else {
+                val asInt = roundedTenth.toInt()
+                if (abs(roundedTenth - asInt.toDouble()) < 1e-6) {
+                    "$asInt%"
+                } else {
+                    String.format(Locale.US, "%.1f%%", roundedTenth)
+                }
+            }
+            return NormalizedPercentageResult(
+                percentagePoints = roundedTenth,
+                displayText = text,
+                countsCompatible = countsCompatible
+            )
+        }
+
+        fun countStringDecimals(numericToken: String?): Int {
+            val clean = numericToken?.trim()?.removeSuffix("%")?.replace(",", "")?.trim().orEmpty()
+            if (clean.isEmpty() || clean.toDoubleOrNull() == null) return 0
+            return if (clean.contains('.')) clean.substringAfter('.').length else 0
+        }
+
+        fun countDoubleDecimals(value: Double?): Int {
+            if (value == null || !value.isFinite()) return 0
+            return BigDecimal.valueOf(value).stripTrailingZeros().scale().coerceAtLeast(0)
+        }
+
+        fun directPointsHalfUlp(displayToken: String?, numericVal: Double?): Double {
+            val decimals = maxOf(countStringDecimals(displayToken), countDoubleDecimals(numericVal))
+            return 0.5 * 10.0.pow(-decimals)
+        }
+
+        fun fractionalHalfUlpPctPoints(displayToken: String?, numericVal: Double?): Double {
+            val decimals = maxOf(countStringDecimals(displayToken), countDoubleDecimals(numericVal), 1)
+            return 0.5 * 10.0.pow(2 - decimals)
+        }
+
+        val trimmed = rawDisplayValue?.trim().orEmpty()
+        val isMissingDisplay = trimmed.isEmpty() ||
+            trimmed.equals("null", ignoreCase = true) ||
+            trimmed == "-" ||
+            trimmed == "—" ||
+            trimmed.equals("n/a", ignoreCase = true) ||
+            trimmed.equals("nan", ignoreCase = true)
+
+        val validRawNum = rawNumericValue?.takeIf { it.isFinite() }
+
+        // Period/provenance gate: never combine counts from mismatched periods or unverified provenance
+        val normPctPeriod = percentagePeriod?.trim()?.takeIf { it.isNotEmpty() }
+        val normCountsPeriod = countsPeriod?.trim()?.takeIf { it.isNotEmpty() }
+        val periodsCompatible = when {
+            normPctPeriod == null && normCountsPeriod == null -> true
+            normPctPeriod != null && normCountsPeriod != null -> normPctPeriod.equals(normCountsPeriod, ignoreCase = true)
+            else -> false
+        }
+
+        // Independently verified completed/attempted pass counts (attempted > 0, 0 <= completed <= attempted)
+        val validDerivedPct: Double? = if (
+            countProvenanceVerified &&
+            periodsCompatible &&
+            completedCount != null &&
+            attemptedCount != null &&
+            completedCount.isFinite() &&
+            attemptedCount.isFinite() &&
+            attemptedCount > 0.0 &&
+            completedCount >= 0.0 &&
+            completedCount <= attemptedCount
+        ) {
+            (completedCount / attemptedCount) * 100.0
+        } else {
+            null
+        }
+
+        // Case 1: Explicit percentage string (e.g. "0.9%", "88%", "64.9%", "0%", "100%")
+        if (!isMissingDisplay && trimmed.endsWith("%")) {
+            val cleaned = trimmed.dropLast(1).replace(",", "").trim()
+            val parsed = cleaned.toDoubleOrNull()?.takeIf { it.isFinite() } ?: return null
+            if (parsed < 0.0 || parsed > 100.0) return null
+            if (validDerivedPct != null) {
+                val halfUlp = directPointsHalfUlp(cleaned, null)
+                if (abs(parsed - validDerivedPct) <= halfUlp + 1e-9) {
+                    return formatPct(validDerivedPct, countsCompatible = true)
+                }
+            }
+            return formatPct(parsed, exactDisplayDigits = trimmed, countsCompatible = false)
+        }
+
+        val parsedDisplay = if (isMissingDisplay) {
+            null
+        } else {
+            trimmed.replace(",", "").toDoubleOrNull()?.takeIf { it.isFinite() }
+        }
+        if (parsedDisplay == null && validRawNum == null) {
+            return null
+        }
+
+        // Prefer trustworthy raw numeric precision when available and non-negative
+        val primaryVal = validRawNum ?: parsedDisplay ?: return null
+        if (primaryVal < 0.0 || primaryVal > 100.0) return null
+        val displayToken = trimmed.takeIf { !isMissingDisplay }
+
+        // Genuine zero is unambiguous across all percentage units
+        if (primaryVal == 0.0) {
+            if (validDerivedPct != null) {
+                if (validDerivedPct == 0.0) {
+                    return NormalizedPercentageResult(percentagePoints = 0.0, displayText = "0%", countsCompatible = true)
+                }
+                val zeroHalfUlp = if (expectedUnit == ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO) {
+                    fractionalHalfUlpPctPoints(displayToken, validRawNum)
+                } else {
+                    directPointsHalfUlp(displayToken, validRawNum)
+                }
+                if (validDerivedPct <= zeroHalfUlp + 1e-9) {
+                    return formatPct(validDerivedPct, countsCompatible = true)
+                }
+            }
+            return NormalizedPercentageResult(percentagePoints = 0.0, displayText = "0%", countsCompatible = false)
+        }
+
+        return when (expectedUnit) {
+            ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS -> {
+                // Provider supplies percentage points (e.g. ESPN possessionPct "64.9", API-Football "88", TSDB "58")
+                // Never multiply <= 1 values by 100 here; preserve genuine 0.9%, 1%, 64.9%, 99.9%, 100%.
+                if (validDerivedPct != null) {
+                    val halfUlp = directPointsHalfUlp(displayToken, validRawNum)
+                    if (abs(primaryVal - validDerivedPct) <= halfUlp + 1e-9) {
+                        return formatPct(validDerivedPct, countsCompatible = true)
+                    }
+                }
+                val exactRaw = if (validRawNum != null && parsedDisplay != null && abs(validRawNum - parsedDisplay) > 0.05) {
+                    null
+                } else {
+                    displayToken
+                }
+                formatPct(primaryVal, exactDisplayDigits = exactRaw, countsCompatible = false)
+            }
+
+            ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO -> {
+                if (primaryVal > 1.0) {
+                    if (validDerivedPct != null) {
+                        val halfUlp = directPointsHalfUlp(displayToken, validRawNum)
+                        if (abs(primaryVal - validDerivedPct) <= halfUlp + 1e-9) {
+                            return formatPct(validDerivedPct, countsCompatible = true)
+                        }
+                    }
+                    val exactRaw = if (validRawNum != null && parsedDisplay != null && abs(validRawNum - parsedDisplay) > 0.05) {
+                        null
+                    } else {
+                        displayToken
+                    }
+                    formatPct(primaryVal, exactDisplayDigits = exactRaw, countsCompatible = false)
+                } else {
+                    // Confirmed fractional ratio (0 < v <= 1.0, e.g., ESPN passPct 0.9 -> 90%, 0.873 -> 87.3%)
+                    val asPercentPoints = primaryVal * 100.0
+                    if (validDerivedPct != null) {
+                        val fracHalfUlp = fractionalHalfUlpPctPoints(displayToken, validRawNum)
+                        val directHalfUlp = directPointsHalfUlp(displayToken, validRawNum)
+                        val matchesFractional = abs(asPercentPoints - validDerivedPct) <= fracHalfUlp + 1e-9
+                        val matchesDirectPoints = abs(primaryVal - validDerivedPct) <= directHalfUlp + 1e-9
+                        when {
+                            matchesFractional || matchesDirectPoints ->
+                                formatPct(validDerivedPct, countsCompatible = true)
+                            else ->
+                                // Counts conflict beyond legitimate rounding precision:
+                                // retain verified provider percentage and suppress incompatible counts
+                                formatPct(asPercentPoints, countsCompatible = false)
+                        }
+                    } else {
+                        formatPct(asPercentPoints, countsCompatible = false)
+                    }
+                }
+            }
+
+            ProviderPercentageUnit.AMBIGUOUS_UNIT -> {
+                if (primaryVal > 1.0) {
+                    if (validDerivedPct != null) {
+                        val halfUlp = directPointsHalfUlp(displayToken, validRawNum)
+                        if (abs(primaryVal - validDerivedPct) <= halfUlp + 1e-9) {
+                            return formatPct(validDerivedPct, countsCompatible = true)
+                        }
+                    }
+                    formatPct(primaryVal, exactDisplayDigits = displayToken, countsCompatible = false)
+                } else if (validDerivedPct != null) {
+                    val fracHalfUlp = fractionalHalfUlpPctPoints(displayToken, validRawNum)
+                    val directHalfUlp = directPointsHalfUlp(displayToken, validRawNum)
+                    val matchesFractional = abs(primaryVal * 100.0 - validDerivedPct) <= fracHalfUlp + 1e-9
+                    val matchesDirectPoints = abs(primaryVal - validDerivedPct) <= directHalfUlp + 1e-9
+                    if (matchesFractional || matchesDirectPoints) {
+                        formatPct(validDerivedPct, countsCompatible = true)
+                    } else {
+                        null
+                    }
+                } else {
+                    // Ambiguous 0 < v <= 1 without "%" sign or count validation: omit rather than invent
+                    null
+                }
+            }
+        }
+    }
+
     private fun buildStatsForMatch(
         match: FootballMatch,
         apiFootballFixtureJson: JSONObject? = null,
@@ -3178,85 +3741,259 @@ class MatchCenterEnricher(
         awayGoals: Int,
         isPlayedOrLive: Boolean
     ): List<MatchStatComparison> {
-        fun ratio(h: Double, a: Double): Float {
-            val sum = h + a
-            return if (sum <= 0.0) 0.5f else (h / sum).toFloat().coerceIn(0.08f, 0.92f)
+        fun genuineRatio(h: Double, a: Double): Float {
+            val safeH = h.coerceAtLeast(0.0)
+            val safeA = a.coerceAtLeast(0.0)
+            val sum = safeH + safeA
+            return if (sum <= 0.0) 0.5f else (safeH / sum).toFloat().coerceIn(0f, 1f)
+        }
+
+        fun parseStrictNumeric(raw: String?): Pair<Double, String>? {
+            val trimmed = raw?.trim().orEmpty()
+            if (trimmed.isEmpty() ||
+                trimmed.equals("null", ignoreCase = true) ||
+                trimmed == "-" ||
+                trimmed == "—" ||
+                trimmed.equals("n/a", ignoreCase = true) ||
+                trimmed.equals("nan", ignoreCase = true)
+            ) {
+                return null
+            }
+            val hadPercent = trimmed.endsWith("%")
+            val numberPart = if (hadPercent) trimmed.dropLast(1).trim() else trimmed
+            val cleaned = numberPart.replace(",", "")
+            val parsed = cleaned.toDoubleOrNull() ?: return null
+            if (!parsed.isFinite()) return null
+            return parsed to trimmed
+        }
+
+        fun buildCountComparison(
+            label: String,
+            hRaw: String?,
+            aRaw: String?,
+            isKey: Boolean,
+            category: String
+        ): MatchStatComparison? {
+            val (hNum, hClean) = parseStrictNumeric(hRaw) ?: return null
+            val (aNum, aClean) = parseStrictNumeric(aRaw) ?: return null
+            return MatchStatComparison(
+                statLabel = label,
+                homeValueText = hClean,
+                awayValueText = aClean,
+                homeRatio = genuineRatio(hNum, aNum),
+                isKeyMetric = isKey,
+                category = category,
+                homeNumericValue = hNum,
+                awayNumericValue = aNum,
+                comparisonKind = StatComparisonKind.COUNT_RATIO
+            )
+        }
+
+        fun buildPercentageComparison(
+            label: String,
+            hDisplay: String?,
+            aDisplay: String?,
+            hRawNum: Double? = null,
+            aRawNum: Double? = null,
+            expectedUnit: ProviderPercentageUnit,
+            kind: StatComparisonKind,
+            isKey: Boolean,
+            category: String,
+            homeCompleted: Double? = null,
+            homeAttempted: Double? = null,
+            awayCompleted: Double? = null,
+            awayAttempted: Double? = null,
+            homeCountProvenanceVerified: Boolean = true,
+            awayCountProvenanceVerified: Boolean = true,
+            homePercentagePeriod: String? = null,
+            awayPercentagePeriod: String? = null,
+            homeCountsPeriod: String? = null,
+            awayCountsPeriod: String? = null,
+            onCountsCompatibility: ((Boolean) -> Unit)? = null
+        ): MatchStatComparison? {
+            val homeNorm = normalizeProviderPercentage(
+                rawDisplayValue = hDisplay,
+                rawNumericValue = hRawNum,
+                expectedUnit = expectedUnit,
+                completedCount = homeCompleted,
+                attemptedCount = homeAttempted,
+                countProvenanceVerified = homeCountProvenanceVerified,
+                percentagePeriod = homePercentagePeriod,
+                countsPeriod = homeCountsPeriod
+            ) ?: return null
+            val awayNorm = normalizeProviderPercentage(
+                rawDisplayValue = aDisplay,
+                rawNumericValue = aRawNum,
+                expectedUnit = expectedUnit,
+                completedCount = awayCompleted,
+                attemptedCount = awayAttempted,
+                countProvenanceVerified = awayCountProvenanceVerified,
+                percentagePeriod = awayPercentagePeriod,
+                countsPeriod = awayCountsPeriod
+            ) ?: return null
+            onCountsCompatibility?.invoke(homeNorm.countsCompatible && awayNorm.countsCompatible)
+            val computedRatio = if (kind == StatComparisonKind.POSSESSION_PERCENTAGE) {
+                genuineRatio(homeNorm.percentagePoints, awayNorm.percentagePoints)
+            } else {
+                (homeNorm.percentagePoints / 100.0).toFloat().coerceIn(0f, 1f)
+            }
+            return MatchStatComparison(
+                statLabel = label,
+                homeValueText = homeNorm.displayText,
+                awayValueText = awayNorm.displayText,
+                homeRatio = computedRatio,
+                isKeyMetric = isKey,
+                category = category,
+                homeNumericValue = homeNorm.percentagePoints,
+                awayNumericValue = awayNorm.percentagePoints,
+                comparisonKind = kind
+            )
         }
 
         // 0. Check if API-Football v3 returned `statistics` array
         val apiFootballStatsArr = apiFootballFixtureJson?.optJSONArray("statistics")
         if (apiFootballStatsArr != null && apiFootballStatsArr.length() >= 2) {
-            var homeStatsTeamObj = apiFootballStatsArr.optJSONObject(0)
-            var awayStatsTeamObj = apiFootballStatsArr.optJSONObject(1)
+            var homeStatsTeamObj: JSONObject? = null
+            var awayStatsTeamObj: JSONObject? = null
             for (i in 0 until apiFootballStatsArr.length()) {
                 val tObj = apiFootballStatsArr.optJSONObject(i) ?: continue
                 val tName = tObj.optJSONObject("team")?.optString("name", "").orEmpty()
                 if (tName.isNotBlank()) {
-                    if (FootballRepository.areSameClubNames(tName, match.homeTeamName)) homeStatsTeamObj = tObj
-                    else if (FootballRepository.areSameClubNames(tName, match.awayTeamName)) awayStatsTeamObj = tObj
+                    if (homeStatsTeamObj == null && FootballRepository.areSameClubNames(tName, match.homeTeamName)) {
+                        homeStatsTeamObj = tObj
+                    } else if (awayStatsTeamObj == null && FootballRepository.areSameClubNames(tName, match.awayTeamName)) {
+                        awayStatsTeamObj = tObj
+                    }
                 }
             }
-            fun extractApiFootballStatMap(teamStatsWrapper: JSONObject?): Map<String, String> {
+            val firstObj = apiFootballStatsArr.optJSONObject(0)
+            val secondObj = apiFootballStatsArr.optJSONObject(1)
+            if (homeStatsTeamObj == null && awayStatsTeamObj == null) {
+                homeStatsTeamObj = firstObj
+                awayStatsTeamObj = secondObj
+            } else if (homeStatsTeamObj == null) {
+                homeStatsTeamObj = if (awayStatsTeamObj === firstObj) secondObj else firstObj
+            } else if (awayStatsTeamObj == null) {
+                awayStatsTeamObj = if (homeStatsTeamObj === secondObj) firstObj else secondObj
+            }
+
+            data class ApifStatEntry(val rawValue: String, val period: String?)
+
+            fun extractApiFootballStatMap(teamStatsWrapper: JSONObject?): Map<String, ApifStatEntry> {
                 val arr = teamStatsWrapper?.optJSONArray("statistics") ?: return emptyMap()
-                val map = mutableMapOf<String, String>()
+                val map = LinkedHashMap<String, ApifStatEntry>()
                 for (i in 0 until arr.length()) {
                     val s = arr.optJSONObject(i) ?: continue
                     val typeName = s.optString("type", "").trim()
-                    val valRaw = if (s.isNull("value")) "0" else s.optString("value", "0").trim()
-                    if (typeName.isNotBlank()) {
-                        map[typeName] = valRaw.ifBlank { "0" }
+                    if (typeName.isBlank() || s.isNull("value")) continue
+                    val rawVal = s.opt("value")?.toString()?.trim().orEmpty()
+                    val period = s.optString("period", "").trim().takeIf { it.isNotBlank() }
+                    if (rawVal.isNotBlank() && !rawVal.equals("null", ignoreCase = true)) {
+                        map.putIfAbsent(typeName.lowercase(Locale.ROOT), ApifStatEntry(rawVal, period))
                     }
                 }
                 return map
             }
-            val hMap = extractApiFootballStatMap(homeStatsTeamObj)
-            val aMap = extractApiFootballStatMap(awayStatsTeamObj)
-            if (hMap.isNotEmpty() && aMap.isNotEmpty()) {
-                val apifStats = mutableListOf<MatchStatComparison>()
-                fun addApifStat(
-                    apiKey: String,
-                    label: String,
-                    isPercent: Boolean = false,
-                    isKey: Boolean = false,
-                    category: String = resolveStatCategory(label)
-                ) {
-                    val hRaw = hMap[apiKey] ?: return
-                    val aRaw = aMap[apiKey] ?: return
-                    val hNum = hRaw.replace("%", "").toDoubleOrNull() ?: 0.0
-                    val aNum = aRaw.replace("%", "").toDoubleOrNull() ?: 0.0
-                    val hText = if (isPercent && !hRaw.endsWith("%")) "${hNum.toInt()}%" else hRaw
-                    val aText = if (isPercent && !aRaw.endsWith("%")) "${aNum.toInt()}%" else aRaw
-                    apifStats.add(
-                        MatchStatComparison(
-                            statLabel = label,
-                            homeValueText = hText,
-                            awayValueText = aText,
-                            homeRatio = if (isPercent) (hNum / 100.0).toFloat().coerceIn(0.08f, 0.92f) else ratio(hNum, aNum),
-                            isKeyMetric = isKey,
-                            category = category
-                        )
-                    )
-                }
-                addApifStat("Ball Possession", "Ball Possession", isPercent = true, isKey = true, category = "Top Stats")
-                addApifStat("expected_goals", "Expected Goals (xG)", isKey = true, category = "Shots & xG")
-                addApifStat("xg_on_target", "xG on Target (xGOT)", isKey = true, category = "Shots & xG")
-                addApifStat("Total Shots", "Total Shots", isKey = true, category = "Shots & xG")
-                addApifStat("Shots on Goal", "Shots on Target", isKey = true, category = "Shots & xG")
-                addApifStat("Big Chances", "Big Chances", isKey = true, category = "Shots & xG")
-                addApifStat("Shots insidebox", "Touches in Penalty Box", category = "Shots & xG")
-                addApifStat("Blocked Shots", "Blocked Shots", category = "Shots & xG")
-                addApifStat("Corner Kicks", "Corner Kicks", isKey = true, category = "Top Stats")
-                addApifStat("Passes %", "Pass Accuracy", isPercent = true, category = "Passes")
-                addApifStat("Total passes", "Total Passes", category = "Passes")
-                addApifStat("Passes accurate", "Accurate Passes", category = "Passes")
-                addApifStat("Duels Won", "Duels Won", category = "Defense & Duels")
-                addApifStat("Fouls", "Fouls Committed", category = "Defense & Duels")
-                addApifStat("Offsides", "Offsides", category = "Defense & Duels")
-                addApifStat("Goalkeeper Saves", "Goalkeeper Saves", category = "Goalkeeping")
-                addApifStat("Yellow Cards", "Yellow Cards", category = "Defense & Duels")
-                addApifStat("Red Cards", "Red Cards", category = "Defense & Duels")
-                if (apifStats.size >= 3) {
-                    return apifStats
+
+            if (homeStatsTeamObj != null && awayStatsTeamObj != null && homeStatsTeamObj !== awayStatsTeamObj) {
+                val hMap = extractApiFootballStatMap(homeStatsTeamObj)
+                val aMap = extractApiFootballStatMap(awayStatsTeamObj)
+                if (hMap.isNotEmpty() && aMap.isNotEmpty()) {
+                    val apifStats = mutableListOf<MatchStatComparison>()
+                    val seenLabels = mutableSetOf<String>()
+                    val hAccEntry = hMap["passes accurate"]
+                    val hTotEntry = hMap["total passes"]
+                    val aAccEntry = aMap["passes accurate"]
+                    val aTotEntry = aMap["total passes"]
+                    val homeAccuratePasses = parseStrictNumeric(hAccEntry?.rawValue)?.first
+                    val homeTotalPasses = parseStrictNumeric(hTotEntry?.rawValue)?.first
+                    val awayAccuratePasses = parseStrictNumeric(aAccEntry?.rawValue)?.first
+                    val awayTotalPasses = parseStrictNumeric(aTotEntry?.rawValue)?.first
+                    val homePassCountPeriodsAlign = hAccEntry?.period.equals(hTotEntry?.period, ignoreCase = true)
+                    val awayPassCountPeriodsAlign = aAccEntry?.period.equals(aTotEntry?.period, ignoreCase = true)
+                    var apifPassCountsCompatible: Boolean? = null
+
+                    fun addApifStat(
+                        apiKeys: List<String>,
+                        label: String,
+                        kind: StatComparisonKind = StatComparisonKind.COUNT_RATIO,
+                        isKey: Boolean = false,
+                        category: String = resolveStatCategory(label)
+                    ) {
+                        val normLabel = label.lowercase(Locale.ROOT)
+                        if (normLabel in seenLabels) return
+                        val matchedKey = apiKeys.firstOrNull { key ->
+                            val k = key.lowercase(Locale.ROOT)
+                            hMap.containsKey(k) && aMap.containsKey(k)
+                        } ?: return
+                        val k = matchedKey.lowercase(Locale.ROOT)
+                        val hEntry = hMap[k] ?: return
+                        val aEntry = aMap[k] ?: return
+                        val comp = if (kind == StatComparisonKind.COUNT_RATIO) {
+                            buildCountComparison(
+                                label = label,
+                                hRaw = hEntry.rawValue,
+                                aRaw = aEntry.rawValue,
+                                isKey = isKey,
+                                category = category
+                            )
+                        } else {
+                            buildPercentageComparison(
+                                label = label,
+                                hDisplay = hEntry.rawValue,
+                                aDisplay = aEntry.rawValue,
+                                expectedUnit = ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS,
+                                kind = kind,
+                                isKey = isKey,
+                                category = category,
+                                homeCompleted = if (label == "Pass Accuracy") homeAccuratePasses else null,
+                                homeAttempted = if (label == "Pass Accuracy") homeTotalPasses else null,
+                                awayCompleted = if (label == "Pass Accuracy") awayAccuratePasses else null,
+                                awayAttempted = if (label == "Pass Accuracy") awayTotalPasses else null,
+                                homeCountProvenanceVerified = homePassCountPeriodsAlign,
+                                awayCountProvenanceVerified = awayPassCountPeriodsAlign,
+                                homePercentagePeriod = hEntry.period,
+                                awayPercentagePeriod = aEntry.period,
+                                homeCountsPeriod = if (homePassCountPeriodsAlign) hAccEntry?.period else null,
+                                awayCountsPeriod = if (awayPassCountPeriodsAlign) aAccEntry?.period else null,
+                                onCountsCompatibility = if (label == "Pass Accuracy") { ok -> apifPassCountsCompatible = ok } else null
+                            )
+                        } ?: return
+                        seenLabels.add(normLabel)
+                        apifStats.add(comp)
+                    }
+
+                    addApifStat(listOf("Ball Possession"), "Ball Possession", kind = StatComparisonKind.POSSESSION_PERCENTAGE, isKey = true, category = "Top Stats")
+                    addApifStat(listOf("expected_goals", "Expected Goals"), "Expected Goals (xG)", isKey = true, category = "Shots & xG")
+                    addApifStat(listOf("xg_on_target", "xG on Target"), "xG on Target (xGOT)", isKey = true, category = "Shots & xG")
+                    addApifStat(listOf("Total Shots"), "Total Shots", isKey = true, category = "Shots & xG")
+                    addApifStat(listOf("Shots on Goal"), "Shots on Target", isKey = true, category = "Shots & xG")
+                    addApifStat(listOf("Shots off Goal"), "Shots Off Target", category = "Shots & xG")
+                    addApifStat(listOf("Big Chances"), "Big Chances", isKey = true, category = "Shots & xG")
+                    addApifStat(listOf("Shots insidebox"), "Shots Inside Box", category = "Shots & xG")
+                    addApifStat(listOf("Shots outsidebox"), "Shots Outside Box", category = "Shots & xG")
+                    addApifStat(listOf("Touches in Penalty Box", "Touches in opposition box", "Touches in Box"), "Touches in Penalty Box", category = "Shots & xG")
+                    addApifStat(listOf("Blocked Shots"), "Blocked Shots", category = "Shots & xG")
+                    addApifStat(listOf("Corner Kicks"), "Corner Kicks", isKey = true, category = "Top Stats")
+                    addApifStat(listOf("Passes %"), "Pass Accuracy", kind = StatComparisonKind.INDEPENDENT_PERCENTAGE, category = "Passes")
+                    // Only emit pass counts alongside Pass Accuracy when mathematically compatible and same-period
+                    if (apifPassCountsCompatible != false) {
+                        addApifStat(listOf("Total passes"), "Total Passes", category = "Passes")
+                        addApifStat(listOf("Passes accurate"), "Accurate Passes", category = "Passes")
+                    }
+                    addApifStat(listOf("Duels Won"), "Duels Won", category = "Defense & Duels")
+                    addApifStat(listOf("Tackles"), "Tackles", category = "Defense & Duels")
+                    addApifStat(listOf("Interceptions"), "Interceptions", category = "Defense & Duels")
+                    addApifStat(listOf("Clearances"), "Clearances", category = "Defense & Duels")
+                    addApifStat(listOf("Fouls"), "Fouls Committed", category = "Defense & Duels")
+                    addApifStat(listOf("Offsides"), "Offsides", category = "Defense & Duels")
+                    addApifStat(listOf("Goalkeeper Saves"), "Goalkeeper Saves", category = "Goalkeeping")
+                    addApifStat(listOf("goals_prevented", "Goals Prevented"), "Goals Prevented", category = "Goalkeeping")
+                    addApifStat(listOf("Yellow Cards"), "Yellow Cards", category = "Defense & Duels")
+                    addApifStat(listOf("Red Cards"), "Red Cards", category = "Defense & Duels")
+                    if (apifStats.isNotEmpty()) {
+                        return apifStats
+                    }
                 }
             }
         }
@@ -3264,104 +4001,224 @@ class MatchCenterEnricher(
         // 1. Check if ESPN `boxscore.teams` has real match statistics
         val espnTeams = espnSummaryJson?.optJSONObject("boxscore")?.optJSONArray("teams")
         if (espnTeams != null && espnTeams.length() >= 2) {
-            var homeStatsObj = espnTeams.optJSONObject(0)
-            var awayStatsObj = espnTeams.optJSONObject(1)
+            var homeStatsObj: JSONObject? = null
+            var awayStatsObj: JSONObject? = null
             for (i in 0 until espnTeams.length()) {
                 val t = espnTeams.optJSONObject(i) ?: continue
-                if (t.optString("homeAway") == "home") homeStatsObj = t
-                if (t.optString("homeAway") == "away") awayStatsObj = t
+                val ha = t.optString("homeAway", "").lowercase(Locale.ROOT)
+                if (ha == "home" && homeStatsObj == null) {
+                    homeStatsObj = t
+                } else if (ha == "away" && awayStatsObj == null) {
+                    awayStatsObj = t
+                }
+            }
+            if (homeStatsObj == null || awayStatsObj == null) {
+                for (i in 0 until espnTeams.length()) {
+                    val t = espnTeams.optJSONObject(i) ?: continue
+                    val tName = t.optJSONObject("team")?.optString("displayName", "").orEmpty()
+                    if (tName.isNotBlank()) {
+                        if (homeStatsObj == null && FootballRepository.areSameClubNames(tName, match.homeTeamName)) {
+                            homeStatsObj = t
+                        } else if (awayStatsObj == null && FootballRepository.areSameClubNames(tName, match.awayTeamName)) {
+                            awayStatsObj = t
+                        }
+                    }
+                }
+            }
+            val firstTeam = espnTeams.optJSONObject(0)
+            val secondTeam = espnTeams.optJSONObject(1)
+            if (homeStatsObj == null && awayStatsObj == null) {
+                homeStatsObj = firstTeam
+                awayStatsObj = secondTeam
+            } else if (homeStatsObj == null) {
+                homeStatsObj = if (awayStatsObj === firstTeam) secondTeam else firstTeam
+            } else if (awayStatsObj == null) {
+                awayStatsObj = if (homeStatsObj === secondTeam) firstTeam else secondTeam
             }
 
-            fun extractStatMap(teamObj: JSONObject?): Map<String, String> {
+            data class EspnStatEntry(
+                val displayValue: String?,
+                val numericValue: Double?,
+                val period: String? = null
+            )
+
+            fun extractStatMap(teamObj: JSONObject?): Map<String, EspnStatEntry> {
                 val arr = teamObj?.optJSONArray("statistics") ?: return emptyMap()
-                val map = mutableMapOf<String, String>()
+                val map = LinkedHashMap<String, EspnStatEntry>()
                 for (i in 0 until arr.length()) {
                     val s = arr.optJSONObject(i) ?: continue
                     val name = s.optString("name", "").trim()
-                    val valStr = s.optString("displayValue", "").trim()
-                    if (name.isNotBlank() && valStr.isNotBlank()) {
-                        map[name] = valStr
+                    if (name.isBlank()) continue
+                    val disp = if (s.isNull("displayValue")) null else s.optString("displayValue", "").trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                    val rawNum = if (s.has("value") && !s.isNull("value")) {
+                        s.optDouble("value", Double.NaN).takeIf { it.isFinite() }
+                    } else null
+                    val period = s.optString("period", "").trim()
+                        .ifBlank { s.optString("split", "").trim() }
+                        .takeIf { it.isNotBlank() }
+                    if (disp != null || rawNum != null) {
+                        map.putIfAbsent(name, EspnStatEntry(displayValue = disp, numericValue = rawNum, period = period))
                     }
                 }
                 return map
             }
 
-            val hMap = extractStatMap(homeStatsObj)
-            val aMap = extractStatMap(awayStatsObj)
-            if (hMap.isNotEmpty() && aMap.isNotEmpty()) {
-                val statsList = mutableListOf<MatchStatComparison>()
+            if (homeStatsObj != null && awayStatsObj != null && homeStatsObj !== awayStatsObj) {
+                val hMap = extractStatMap(homeStatsObj)
+                val aMap = extractStatMap(awayStatsObj)
+                if (hMap.isNotEmpty() && aMap.isNotEmpty()) {
+                    val statsList = mutableListOf<MatchStatComparison>()
+                    val seenLabels = mutableSetOf<String>()
 
-                fun addStatIfPresent(
-                    key: String,
-                    label: String,
-                    isPercent: Boolean = false,
-                    isKey: Boolean = false,
-                    category: String = resolveStatCategory(label)
-                ) {
-                    val hRaw = hMap[key] ?: return
-                    val aRaw = aMap[key] ?: return
-                    val hNum = hRaw.replace("%", "").toDoubleOrNull() ?: 0.0
-                    val aNum = aRaw.replace("%", "").toDoubleOrNull() ?: 0.0
-                    val hText = if (isPercent && !hRaw.endsWith("%")) "${hNum.toInt()}%" else hRaw
-                    val aText = if (isPercent && !aRaw.endsWith("%")) "${aNum.toInt()}%" else aRaw
-                    statsList.add(
-                        MatchStatComparison(
-                            statLabel = label,
-                            homeValueText = hText,
-                            awayValueText = aText,
-                            homeRatio = if (isPercent) (hNum / 100.0).toFloat().coerceIn(0.08f, 0.92f) else ratio(hNum, aNum),
-                            isKeyMetric = isKey,
-                            category = category
-                        )
-                    )
-                }
+                    fun lookupEntry(map: Map<String, EspnStatEntry>, vararg keys: String): Pair<Double, String?>? {
+                        for (k in keys) {
+                            val entry = map[k] ?: continue
+                            val num = entry.numericValue ?: parseStrictNumeric(entry.displayValue)?.first
+                            if (num != null && num.isFinite()) return num to entry.period
+                        }
+                        return null
+                    }
 
-                addStatIfPresent("possessionPct", "Ball Possession", isPercent = true, isKey = true, category = "Top Stats")
-                addStatIfPresent("expectedGoals", "Expected Goals (xG)", isKey = true, category = "Shots & xG")
-                addStatIfPresent("xgOnTarget", "xG on Target (xGOT)", isKey = true, category = "Shots & xG")
-                addStatIfPresent("totalShots", "Total Shots", isKey = true, category = "Shots & xG")
-                addStatIfPresent("shotsOnTarget", "Shots on Target", isKey = true, category = "Shots & xG")
-                addStatIfPresent("bigChances", "Big Chances", isKey = true, category = "Shots & xG")
-                addStatIfPresent("touchesInBox", "Touches in Penalty Box", category = "Shots & xG")
-                addStatIfPresent("wonCorners", "Corner Kicks", isKey = true, category = "Top Stats")
-                addStatIfPresent("passPct", "Pass Accuracy", isPercent = true, category = "Passes")
-                addStatIfPresent("duelsWon", "Duels Won", category = "Defense & Duels")
-                addStatIfPresent("foulsCommitted", "Fouls Committed", category = "Defense & Duels")
-                addStatIfPresent("offsides", "Offsides", category = "Defense & Duels")
-                addStatIfPresent("saves", "Goalkeeper Saves", category = "Goalkeeping")
-                addStatIfPresent("yellowCards", "Yellow Cards", category = "Defense & Duels")
-                addStatIfPresent("redCards", "Red Cards", category = "Defense & Duels")
+                    val hAccPair = lookupEntry(hMap, "accuratePasses", "completedPasses")
+                    val hTotPair = lookupEntry(hMap, "totalPasses", "attemptedPasses")
+                    val aAccPair = lookupEntry(aMap, "accuratePasses", "completedPasses")
+                    val aTotPair = lookupEntry(aMap, "totalPasses", "attemptedPasses")
+                    val homeAccuratePasses = hAccPair?.first
+                    val homeTotalPasses = hTotPair?.first
+                    val awayAccuratePasses = aAccPair?.first
+                    val awayTotalPasses = aTotPair?.first
+                    val homePassCountPeriodsAlign = hAccPair?.second.equals(hTotPair?.second, ignoreCase = true)
+                    val awayPassCountPeriodsAlign = aAccPair?.second.equals(aTotPair?.second, ignoreCase = true)
+                    var espnPassCountsCompatible: Boolean? = null
 
-                if (statsList.size >= 4) {
-                    return statsList
+                    fun addStatIfPresent(
+                        keys: List<String>,
+                        label: String,
+                        kind: StatComparisonKind = StatComparisonKind.COUNT_RATIO,
+                        expectedPctUnit: ProviderPercentageUnit = ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS,
+                        isKey: Boolean = false,
+                        category: String = resolveStatCategory(label)
+                    ) {
+                        val normLabel = label.lowercase(Locale.ROOT)
+                        if (normLabel in seenLabels) return
+                        val matchedKey = keys.firstOrNull { hMap.containsKey(it) && aMap.containsKey(it) } ?: return
+                        val hEntry = hMap[matchedKey] ?: return
+                        val aEntry = aMap[matchedKey] ?: return
+                        val comp = if (kind == StatComparisonKind.COUNT_RATIO) {
+                            buildCountComparison(
+                                label = label,
+                                hRaw = hEntry.displayValue ?: hEntry.numericValue?.toString(),
+                                aRaw = aEntry.displayValue ?: aEntry.numericValue?.toString(),
+                                isKey = isKey,
+                                category = category
+                            )
+                        } else {
+                            buildPercentageComparison(
+                                label = label,
+                                hDisplay = hEntry.displayValue,
+                                aDisplay = aEntry.displayValue,
+                                hRawNum = hEntry.numericValue,
+                                aRawNum = aEntry.numericValue,
+                                expectedUnit = expectedPctUnit,
+                                kind = kind,
+                                isKey = isKey,
+                                category = category,
+                                homeCompleted = if (label == "Pass Accuracy") homeAccuratePasses else null,
+                                homeAttempted = if (label == "Pass Accuracy") homeTotalPasses else null,
+                                awayCompleted = if (label == "Pass Accuracy") awayAccuratePasses else null,
+                                awayAttempted = if (label == "Pass Accuracy") awayTotalPasses else null,
+                                homeCountProvenanceVerified = homePassCountPeriodsAlign,
+                                awayCountProvenanceVerified = awayPassCountPeriodsAlign,
+                                homePercentagePeriod = hEntry.period,
+                                awayPercentagePeriod = aEntry.period,
+                                homeCountsPeriod = if (homePassCountPeriodsAlign) hAccPair?.second else null,
+                                awayCountsPeriod = if (awayPassCountPeriodsAlign) aAccPair?.second else null,
+                                onCountsCompatibility = if (label == "Pass Accuracy") { ok -> espnPassCountsCompatible = ok } else null
+                            )
+                        } ?: return
+                        seenLabels.add(normLabel)
+                        statsList.add(comp)
+                    }
+
+                    // ESPN returns possessionPct in percentage points (e.g. "64.9" / "35.1"),
+                    // whereas ESPN soccer passPct is a fractional ratio (e.g. "0.9" / 0.873 -> 87.3%..90%).
+                    addStatIfPresent(listOf("possessionPct"), "Ball Possession", kind = StatComparisonKind.POSSESSION_PERCENTAGE, expectedPctUnit = ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS, isKey = true, category = "Top Stats")
+                    addStatIfPresent(listOf("expectedGoals"), "Expected Goals (xG)", isKey = true, category = "Shots & xG")
+                    addStatIfPresent(listOf("xgOnTarget"), "xG on Target (xGOT)", isKey = true, category = "Shots & xG")
+                    addStatIfPresent(listOf("totalShots"), "Total Shots", isKey = true, category = "Shots & xG")
+                    addStatIfPresent(listOf("shotsOnTarget"), "Shots on Target", isKey = true, category = "Shots & xG")
+                    addStatIfPresent(listOf("bigChances"), "Big Chances", isKey = true, category = "Shots & xG")
+                    addStatIfPresent(listOf("touchesInBox"), "Touches in Penalty Box", category = "Shots & xG")
+                    addStatIfPresent(listOf("wonCorners"), "Corner Kicks", isKey = true, category = "Top Stats")
+                    addStatIfPresent(listOf("passPct"), "Pass Accuracy", kind = StatComparisonKind.INDEPENDENT_PERCENTAGE, expectedPctUnit = ProviderPercentageUnit.CONFIRMED_FRACTIONAL_RATIO, category = "Passes")
+                    // Only emit pass counts alongside Pass Accuracy when mathematically compatible and same-period
+                    if (espnPassCountsCompatible != false) {
+                        addStatIfPresent(listOf("accuratePasses", "completedPasses"), "Accurate Passes", category = "Passes")
+                        addStatIfPresent(listOf("totalPasses", "attemptedPasses"), "Total Passes", category = "Passes")
+                    }
+                    addStatIfPresent(listOf("duelsWon"), "Duels Won", category = "Defense & Duels")
+                    addStatIfPresent(listOf("foulsCommitted"), "Fouls Committed", category = "Defense & Duels")
+                    addStatIfPresent(listOf("offsides"), "Offsides", category = "Defense & Duels")
+                    addStatIfPresent(listOf("saves"), "Goalkeeper Saves", category = "Goalkeeping")
+                    addStatIfPresent(listOf("yellowCards"), "Yellow Cards", category = "Defense & Duels")
+                    addStatIfPresent(listOf("redCards"), "Red Cards", category = "Defense & Duels")
+
+                    if (statsList.isNotEmpty()) {
+                        return statsList
+                    }
                 }
             }
         }
 
-        // 2. Check if TheSportsDB `eventstats` has real statistics
+        // 2. Check if TheSportsDB `eventstats` has real statistics (retain valid partial sets without min-row cutoff)
         val tsdbArr = tsdbStatsJson?.optJSONArray("eventstats")
-        if (tsdbArr != null && tsdbArr.length() >= 3) {
+        if (tsdbArr != null && tsdbArr.length() > 0) {
             val tsdbStats = mutableListOf<MatchStatComparison>()
+            val seenLabels = mutableSetOf<String>()
             for (i in 0 until tsdbArr.length()) {
                 val s = tsdbArr.optJSONObject(i) ?: continue
                 val label = s.optString("strStat", "").trim()
-                val hStr = s.optString("intHome", "0").trim()
-                val aStr = s.optString("intAway", "0").trim()
-                val hNum = hStr.replace("%", "").toDoubleOrNull() ?: 0.0
-                val aNum = aStr.replace("%", "").toDoubleOrNull() ?: 0.0
-                if (label.isNotBlank()) {
-                    val isPoss = label.contains("Possession", ignoreCase = true)
-                    tsdbStats.add(
-                        MatchStatComparison(
-                            statLabel = label,
-                            homeValueText = if (isPoss && !hStr.endsWith("%")) "$hStr%" else hStr,
-                            awayValueText = if (isPoss && !aStr.endsWith("%")) "$aStr%" else aStr,
-                            homeRatio = ratio(hNum, aNum),
-                            isKeyMetric = i < 4,
-                            category = resolveStatCategory(label)
-                        )
+                if (label.isBlank()) continue
+                val normLabel = label.lowercase(Locale.ROOT)
+                if (normLabel in seenLabels) continue
+                val hRaw = if (s.isNull("intHome")) null else s.opt("intHome")?.toString()
+                val aRaw = if (s.isNull("intAway")) null else s.opt("intAway")?.toString()
+                val isPoss = label.contains("Possession", ignoreCase = true)
+                val isIndependentPct = !isPoss && (
+                    label.contains("%") ||
+                        label.contains("Accuracy", ignoreCase = true) ||
+                        hRaw?.trim()?.endsWith("%") == true ||
+                        aRaw?.trim()?.endsWith("%") == true
                     )
-                }
+                val comp = when {
+                    isPoss -> buildPercentageComparison(
+                        label = label,
+                        hDisplay = hRaw,
+                        aDisplay = aRaw,
+                        expectedUnit = ProviderPercentageUnit.EXPLICIT_PERCENT_STRING_OR_POINTS,
+                        kind = StatComparisonKind.POSSESSION_PERCENTAGE,
+                        isKey = true,
+                        category = resolveStatCategory(label)
+                    )
+                    isIndependentPct -> buildPercentageComparison(
+                        label = label,
+                        hDisplay = hRaw,
+                        aDisplay = aRaw,
+                        expectedUnit = ProviderPercentageUnit.AMBIGUOUS_UNIT,
+                        kind = StatComparisonKind.INDEPENDENT_PERCENTAGE,
+                        isKey = tsdbStats.size < 4,
+                        category = resolveStatCategory(label)
+                    )
+                    else -> buildCountComparison(
+                        label = label,
+                        hRaw = hRaw,
+                        aRaw = aRaw,
+                        isKey = tsdbStats.size < 4,
+                        category = resolveStatCategory(label)
+                    )
+                } ?: continue
+                seenLabels.add(normLabel)
+                tsdbStats.add(comp)
             }
             if (tsdbStats.isNotEmpty()) return tsdbStats
         }
@@ -3417,42 +4274,86 @@ class MatchCenterEnricher(
         val results = mutableListOf<MatchShotPoint>()
         for (i in 0 until arr.length()) {
             val s = arr.optJSONObject(i) ?: continue
+
+            // Require confirmed team attribution — never default missing team identity to HOME
+            val teamSide: MatchTeamSide? = when {
+                s.has("isHome") && !s.isNull("isHome") && s.opt("isHome") is Boolean -> {
+                    if (s.optBoolean("isHome")) MatchTeamSide.HOME else MatchTeamSide.AWAY
+                }
+                s.has("teamSide") && !s.isNull("teamSide") -> {
+                    when (s.optString("teamSide", "").trim().lowercase(Locale.ROOT)) {
+                        "home" -> MatchTeamSide.HOME
+                        "away" -> MatchTeamSide.AWAY
+                        else -> null
+                    }
+                }
+                else -> null
+            }
+            if (teamSide == null) continue
+
+            // Require valid finite provider coordinates — never substitute default coordinates
+            val coords = s.optJSONObject("playerCoordinates") ?: continue
+            if (coords.isNull("x") || coords.isNull("y")) continue
+            val rawDistFromGoal = coords.optDouble("x", Double.NaN)
+            val rawLateralY = coords.optDouble("y", Double.NaN)
+            if (!rawDistFromGoal.isFinite() || !rawLateralY.isFinite()) continue
+            if (rawDistFromGoal < 0.0 || rawDistFromGoal > 100.0 || rawLateralY < 0.0 || rawLateralY > 100.0) continue
+
+            val normX = (rawLateralY.toFloat() / 100f).coerceIn(0.04f, 0.96f)
+            val normY = (rawDistFromGoal.toFloat() / 45f).coerceIn(0.04f, 0.96f)
+
             val shotId = s.optString("id", "shot_$i").ifBlank { "shot_$i" }
             val playerName = s.optJSONObject("player")?.optString("name", "")
-                ?.ifBlank { s.optString("playerName", "Player") }
-                ?: s.optString("playerName", "Player")
-            val isHome = s.optBoolean("isHome", true)
-            val shotType = s.optString("shotType", "miss").lowercase(Locale.ROOT)
-            val outcome = when {
-                shotType == "goal" -> ShotOutcome.GOAL
-                shotType == "save" || shotType == "post" -> ShotOutcome.ON_TARGET_SAVED
-                shotType == "block" || shotType == "blocked" -> ShotOutcome.BLOCKED
-                else -> ShotOutcome.OFF_TARGET
+                ?.ifBlank { s.optString("playerName", "") }
+                ?: s.optString("playerName", "")
+
+            // Never classify unknown shot types as confirmed misses
+            val shotType = if (s.isNull("shotType")) "" else s.optString("shotType", "").trim().lowercase(Locale.ROOT)
+            val outcome = when (shotType) {
+                "goal" -> ShotOutcome.GOAL
+                "save", "saved", "post" -> ShotOutcome.ON_TARGET_SAVED
+                "block", "blocked" -> ShotOutcome.BLOCKED
+                "miss", "missed", "off_target", "offtarget", "wide" -> ShotOutcome.OFF_TARGET
+                else -> ShotOutcome.UNKNOWN
             }
-            val xg = s.optDouble("xg", 0.0).let { if (it.isNaN() || it < 0.0) 0.08 else it }
-            val xgot = s.optDouble("xgot", 0.0).let { if (it.isNaN() || it < 0.0) 0.0 else it }
-            val minute = s.optInt("time", s.optInt("minute", 45)).coerceIn(1, 125)
-            val coords = s.optJSONObject("playerCoordinates")
-            // Sofascore playerCoordinates: x is distance from goal line (0 = goal line, 50 = midfield), y is lateral width (0..100)
-            val rawDistFromGoal = coords?.optDouble("x", 14.0)?.toFloat() ?: 14f
-            val rawLateralY = coords?.optDouble("y", 50.0)?.toFloat() ?: 50f
-            val normX = (rawLateralY / 100f).coerceIn(0.08f, 0.92f)
-            val normY = (rawDistFromGoal / 45f).coerceIn(0.06f, 0.92f)
+
+            // Distinguish missing xG/xGOT from genuine 0.0 values; never invent defaults like 0.08
+            val parsedXg = if (s.has("xg") && !s.isNull("xg")) {
+                s.optDouble("xg", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
+            } else {
+                null
+            }
+            val parsedXgot = if (s.has("xgot") && !s.isNull("xgot")) {
+                s.optDouble("xgot", Double.NaN).takeIf { it.isFinite() && it >= 0.0 }
+            } else {
+                null
+            }
+
+            // Never invent artificial default minute (e.g., 45)
+            val rawMinute = when {
+                s.has("time") && !s.isNull("time") -> s.optDouble("time", Double.NaN).takeIf { it.isFinite() }?.toInt()
+                s.has("minute") && !s.isNull("minute") -> s.optDouble("minute", Double.NaN).takeIf { it.isFinite() }?.toInt()
+                else -> null
+            }?.takeIf { it in 1..130 }
+
             results.add(
                 MatchShotPoint(
                     id = shotId,
-                    minute = minute,
-                    playerName = playerName,
-                    teamSide = if (isHome) MatchTeamSide.HOME else MatchTeamSide.AWAY,
+                    minute = rawMinute ?: 0,
+                    playerName = playerName.trim(),
+                    teamSide = teamSide,
                     outcome = outcome,
-                    xg = xg,
-                    xgot = xgot,
+                    xg = parsedXg ?: 0.0,
+                    xgot = parsedXgot ?: 0.0,
                     normalizedX = normX,
-                    normalizedY = normY
+                    normalizedY = normY,
+                    hasExplicitXg = parsedXg != null,
+                    hasExplicitXgot = parsedXgot != null,
+                    hasExplicitMinute = rawMinute != null
                 )
             )
         }
-        return results.sortedBy { it.minute }
+        return results.sortedWith(compareBy<MatchShotPoint>({ !it.hasExplicitMinute }, { it.minute }))
     }
 
     internal fun buildShotMapForMatch(
@@ -3463,64 +4364,10 @@ class MatchCenterEnricher(
         isPlayedOrLive: Boolean
     ): List<MatchShotPoint> {
         if (sofascoreShotmapJson != null) {
-            val parsed = parseSofascoreShotMapJson(sofascoreShotmapJson.toString())
-            if (parsed.isNotEmpty()) return parsed
+            return parseSofascoreShotMapJson(sofascoreShotmapJson.toString())
         }
-        if (!isPlayedOrLive) return emptyList()
-
-        val fallbackShots = mutableListOf<MatchShotPoint>()
-        val goalEvents = timelineEvents.filter {
-            it.eventType == MatchEventType.GOAL || it.eventType == MatchEventType.PENALTY_GOAL
-        }
-        goalEvents.forEachIndexed { idx, ev ->
-            val isPen = ev.eventType == MatchEventType.PENALTY_GOAL
-            val latOffset = ((idx * 19 + ev.minute * 7) % 44 - 22) / 100f
-            fallbackShots.add(
-                MatchShotPoint(
-                    id = "goal_${ev.minute}_$idx",
-                    minute = ev.minute,
-                    playerName = ev.primaryPlayer,
-                    teamSide = ev.teamSide,
-                    outcome = ShotOutcome.GOAL,
-                    xg = if (isPen) 0.79 else 0.36,
-                    xgot = if (isPen) 0.88 else 0.64,
-                    normalizedX = (0.50f + latOffset).coerceIn(0.22f, 0.78f),
-                    normalizedY = if (isPen) 0.24f else (0.18f + (idx % 3) * 0.08f).coerceIn(0.12f, 0.45f)
-                )
-            )
-        }
-
-        // Also include recorded shots from player statistics when available
-        val allPlayers = (lineups.homeStartingXI.map { it to MatchTeamSide.HOME } +
-            lineups.awayStartingXI.map { it to MatchTeamSide.AWAY })
-        allPlayers.forEachIndexed { idx, (player, side) ->
-            val nonGoalShots = (player.shotsTotal - player.goals).coerceAtLeast(0).coerceAtMost(3)
-            for (sIdx in 0 until nonGoalShots) {
-                val isOnTarget = sIdx < (player.shotsOnTarget - player.goals).coerceAtLeast(0)
-                val shotMin = ((idx * 11 + sIdx * 17 + 12) % 82) + 5
-                val normX = (0.20f + ((idx * 13 + sIdx * 23) % 60) / 100f).coerceIn(0.14f, 0.86f)
-                val normY = (0.16f + ((idx * 7 + sIdx * 19) % 52) / 100f).coerceIn(0.14f, 0.78f)
-                val perShotXg = if (player.expectedGoals > 0.0 && player.shotsTotal > 0) {
-                    (player.expectedGoals / player.shotsTotal).coerceIn(0.04, 0.65)
-                } else {
-                    if (isOnTarget) 0.16 else 0.07
-                }
-                fallbackShots.add(
-                    MatchShotPoint(
-                        id = "p_${player.playerId}_$sIdx",
-                        minute = shotMin,
-                        playerName = player.shortName.ifBlank { player.name },
-                        teamSide = side,
-                        outcome = if (isOnTarget) ShotOutcome.ON_TARGET_SAVED else ShotOutcome.OFF_TARGET,
-                        xg = perShotXg,
-                        xgot = if (isOnTarget) (perShotXg * 1.25).coerceAtMost(0.75) else 0.0,
-                        normalizedX = normX,
-                        normalizedY = normY
-                    )
-                )
-            }
-        }
-        return fallbackShots.sortedBy { it.minute }
+        // Never synthesize artificial shot locations, minutes, outcomes, or xG/xGOT from goals or player totals.
+        return emptyList()
     }
 
     /**
@@ -3571,8 +4418,12 @@ class MatchCenterEnricher(
         }
 
         if (standingsTable.isNotEmpty()) {
-            val homeRow = standingsTable.find { it.isHomeTeam || FootballRepository.areSameClubNames(it.teamName, match.homeTeamName) }
-            val awayRow = standingsTable.find { it.isAwayTeam || FootballRepository.areSameClubNames(it.teamName, match.awayTeamName) }
+            val homeRow = standingsTable.find {
+                it.isHomeTeam || Companion.matchesStandingTeamIdentity(it.teamId, it.teamName, match.homeTeamId, match.homeTeamName)
+            }
+            val awayRow = standingsTable.find {
+                it !== homeRow && (it.isAwayTeam || Companion.matchesStandingTeamIdentity(it.teamId, it.teamName, match.awayTeamId, match.awayTeamName))
+            }
             if (homeRow != null && awayRow != null) {
                 insights.add("Standings Clash: #${homeRow.rank} ${match.homeTeamName} (${homeRow.points} pts) vs #${awayRow.rank} ${match.awayTeamName} (${awayRow.points} pts)")
             }
@@ -3586,6 +4437,13 @@ class MatchCenterEnricher(
         return insights.take(3)
     }
 
+    private data class ParsedStandingsSnapshot(
+        val publishedRows: List<LeagueStandingRow>,
+        val eligibility: StandingsProjectionEligibility,
+        val competitionName: String = "",
+        val groupLabel: String? = null
+    )
+
     private fun buildH2HAndForm(
         match: FootballMatch,
         espnSummaryJson: JSONObject?,
@@ -3594,73 +4452,218 @@ class MatchCenterEnricher(
         var homeForm = emptyList<String>()
         var awayForm = emptyList<String>()
 
-        // Parse real Last-5 Form from ESPN `boxscore.form` if available
-        val espnFormArr = espnSummaryJson?.optJSONObject("boxscore")?.optJSONArray("form")
-        if (espnFormArr != null && espnFormArr.length() >= 2) {
-            fun parseTeamForm(formObj: JSONObject?): List<String> {
-                val events = formObj?.optJSONArray("events") ?: return emptyList()
-                val results = mutableListOf<String>()
-                for (i in 0 until events.length().coerceAtMost(5)) {
-                    val res = events.optJSONObject(i)?.optString("gameResult", "")?.trim()?.uppercase(Locale.ROOT).orEmpty()
-                    if (res in listOf("W", "D", "L")) results.add(res)
-                }
-                return results
+        fun normalizeEventId(raw: String?): String =
+            raw?.trim()?.removePrefix("espn_")?.removePrefix("apif_")?.removePrefix("tsdb_")
+                ?.lowercase(Locale.ROOT).orEmpty()
+
+        val currentMatchNormId = normalizeEventId(match.matchId)
+
+        fun isUnplayedOrCurrentEvent(ev: JSONObject): Boolean {
+            val evId = normalizeEventId(ev.optString("id", ev.optString("eventId", "")))
+            if (evId.isNotBlank() && currentMatchNormId.isNotBlank() && evId == currentMatchNormId) return true
+            if (ev.has("completed") && !ev.isNull("completed") && !ev.optBoolean("completed", true)) return true
+            val state = ev.optString("state", ev.optString("status", "")).trim().lowercase(Locale.ROOT)
+            if (state in setOf("pre", "in", "scheduled", "live", "halftime", "postponed", "cancelled", "canceled", "tbd", "upcoming")) {
+                return true
             }
-            val hParsed = parseTeamForm(espnFormArr.optJSONObject(0))
-            val aParsed = parseTeamForm(espnFormArr.optJSONObject(1))
-            if (hParsed.isNotEmpty()) homeForm = hParsed
-            if (aParsed.isNotEmpty()) awayForm = aParsed
+            val statusObj = ev.optJSONObject("status")
+            val typeObj = statusObj?.optJSONObject("type")
+            if (typeObj != null) {
+                if (typeObj.has("completed") && !typeObj.optBoolean("completed", true)) return true
+                val tState = typeObj.optString("state", "").trim().lowercase(Locale.ROOT)
+                if (tState == "pre" || tState == "in") return true
+            }
+            return false
         }
 
-        // Parse real H2H meetings from ESPN `headToHeadGames` if available
-        val realH2H = mutableListOf<H2HMeetingItem>()
+        // 1. Parse real Last-5 Form from ESPN `boxscore.form` strictly by team identity (never assume index 0/1)
+        val espnFormArr = espnSummaryJson?.optJSONObject("boxscore")?.optJSONArray("form")
+        if (espnFormArr != null && espnFormArr.length() > 0) {
+            fun parseTeamForm(formObj: JSONObject?): List<String> {
+                val events = formObj?.optJSONArray("events") ?: return emptyList()
+                val dated = mutableListOf<Pair<String, String>>()
+                for (i in 0 until events.length()) {
+                    val ev = events.optJSONObject(i) ?: continue
+                    if (isUnplayedOrCurrentEvent(ev)) continue
+                    val res = ev.optString("gameResult", "").trim().uppercase(Locale.ROOT)
+                    if (res !in setOf("W", "D", "L")) continue
+                    val dateKey = ev.optString("gameDate", "").trim()
+                    dated.add(dateKey to res)
+                }
+                if (dated.isEmpty()) return emptyList()
+                val allHaveDates = dated.all { it.first.length >= 10 }
+                val latest5Chronological = if (allHaveDates) {
+                    dated.sortedByDescending { it.first }.take(5).reversed().map { it.second }
+                } else {
+                    dated.take(5).map { it.second }
+                }
+                return latest5Chronological
+            }
+
+            for (i in 0 until espnFormArr.length()) {
+                val formObj = espnFormArr.optJSONObject(i) ?: continue
+                val teamObj = formObj.optJSONObject("team")
+                val tId = teamObj?.optString("id", "").orEmpty().trim()
+                val tName = teamObj?.optString("displayName", teamObj.optString("name", "")).orEmpty().trim()
+                val homeAway = formObj.optString("homeAway", "").trim().lowercase(Locale.ROOT)
+                val isHome = homeAway == "home" || Companion.matchesStandingTeamIdentity(tId, tName, match.homeTeamId, match.homeTeamName)
+                val isAway = !isHome && (homeAway == "away" || Companion.matchesStandingTeamIdentity(tId, tName, match.awayTeamId, match.awayTeamName))
+                if (!isHome && !isAway) continue
+                val parsed = parseTeamForm(formObj)
+                if (isHome && homeForm.isEmpty() && parsed.isNotEmpty()) homeForm = parsed
+                if (isAway && awayForm.isEmpty() && parsed.isNotEmpty()) awayForm = parsed
+            }
+        }
+
+        // 2. Parse & strictly validate real H2H meetings from ESPN `headToHeadGames`
+        data class VerifiedH2HCandidate(
+            val dedupeKey: String,
+            val sortDateKey: String,
+            val originalIndex: Int,
+            val item: H2HMeetingItem
+        )
+
+        val verifiedCandidates = mutableListOf<VerifiedH2HCandidate>()
+        val seenKeys = mutableSetOf<String>()
+        val strictScoreRegex = Regex("""^\s*(\d+)\s*[-:]\s*(\d+)\s*$""")
         val h2hGamesArr = espnSummaryJson?.optJSONArray("headToHeadGames")
+
+        fun extractTeamIdAndName(obj: JSONObject?): Pair<String, String> {
+            if (obj == null) return "" to ""
+            val id = obj.optString("id", "").trim()
+            val name = obj.optString("displayName", "")
+                .ifBlank { obj.optString("name", "") }
+                .ifBlank { obj.optString("shortDisplayName", "") }
+                .trim()
+            return id to name
+        }
+
+        fun parseNonNegativeIntField(obj: JSONObject, key: String): Int? {
+            if (!obj.has(key) || obj.isNull(key)) return null
+            val raw = obj.opt(key)?.toString()?.trim().orEmpty()
+            val parsed = raw.toIntOrNull() ?: return null
+            return if (parsed >= 0) parsed else null
+        }
+
+        var candidateCounter = 0
         if (h2hGamesArr != null && h2hGamesArr.length() > 0) {
-            val eventsArr = h2hGamesArr.optJSONObject(0)?.optJSONArray("events")
-            if (eventsArr != null) {
-                for (i in 0 until eventsArr.length().coerceAtMost(5)) {
+            for (gIdx in 0 until h2hGamesArr.length()) {
+                val groupObj = h2hGamesArr.optJSONObject(gIdx) ?: continue
+                val (groupTeamId, groupTeamName) = extractTeamIdAndName(groupObj.optJSONObject("team"))
+                val eventsArr = groupObj.optJSONArray("events") ?: continue
+                for (i in 0 until eventsArr.length()) {
                     val ev = eventsArr.optJSONObject(i) ?: continue
-                    val scoreStr = ev.optString("score", "")
-                    val hScore = scoreStr.substringBefore("-").trim().toIntOrNull()
-                    val aScore = scoreStr.substringAfter("-").trim().toIntOrNull()
-                    val dateRaw = ev.optString("gameDate", "").take(10)
-                    val compName = ev.optString("leagueName", match.tournamentName).ifBlank { match.tournamentName }
-                    val hTeam = ev.optJSONObject("homeTeam")?.optString("displayName", match.homeTeamName) ?: match.homeTeamName
-                    val aTeam = ev.optJSONObject("awayTeam")?.optString("displayName", match.awayTeamName) ?: match.awayTeamName
-                    if (hScore != null && aScore != null) {
-                        realH2H.add(
-                            H2HMeetingItem(
-                                dateLabel = dateRaw.ifBlank { "Recent" },
+                    if (isUnplayedOrCurrentEvent(ev)) continue
+
+                    // Resolve historical home & away teams strictly (never fabricate from current match)
+                    val explicitHomeObj = ev.optJSONObject("homeTeam")
+                    val explicitAwayObj = ev.optJSONObject("awayTeam")
+                    val (histHomeId, histHomeName, histAwayId, histAwayName) = if (explicitHomeObj != null && explicitAwayObj != null) {
+                        val (hId, hName) = extractTeamIdAndName(explicitHomeObj)
+                        val (aId, aName) = extractTeamIdAndName(explicitAwayObj)
+                        listOf(hId, hName, aId, aName)
+                    } else {
+                        val oppObj = ev.optJSONObject("opponent")
+                        val atVs = ev.optString("atVs", "").trim().lowercase(Locale.ROOT)
+                        if (oppObj != null && groupTeamName.isNotBlank() && (atVs == "vs" || atVs == "@")) {
+                            val (oId, oName) = extractTeamIdAndName(oppObj)
+                            if (atVs == "vs") listOf(groupTeamId, groupTeamName, oId, oName)
+                            else listOf(oId, oName, groupTeamId, groupTeamName)
+                        } else {
+                            continue
+                        }
+                    }
+                    if (histHomeName.isBlank() || histAwayName.isBlank()) continue
+
+                    // Exclude unrelated clubs and self-matches: must be the two clubs from this fixture in either orientation
+                    val histHomeIsCurrentHome = Companion.matchesStandingTeamIdentity(histHomeId, histHomeName, match.homeTeamId, match.homeTeamName)
+                    val histHomeIsCurrentAway = Companion.matchesStandingTeamIdentity(histHomeId, histHomeName, match.awayTeamId, match.awayTeamName)
+                    val histAwayIsCurrentHome = Companion.matchesStandingTeamIdentity(histAwayId, histAwayName, match.homeTeamId, match.homeTeamName)
+                    val histAwayIsCurrentAway = Companion.matchesStandingTeamIdentity(histAwayId, histAwayName, match.awayTeamId, match.awayTeamName)
+                    val validNormalOrientation = histHomeIsCurrentHome && histAwayIsCurrentAway && !histHomeIsCurrentAway
+                    val validReversedOrientation = histHomeIsCurrentAway && histAwayIsCurrentHome && !histHomeIsCurrentHome
+                    if (!validNormalOrientation && !validReversedOrientation) continue
+
+                    // Validate historical scores strictly (non-negative integers only)
+                    val fieldHomeScore = parseNonNegativeIntField(ev, "homeTeamScore")
+                    val fieldAwayScore = parseNonNegativeIntField(ev, "awayTeamScore")
+                    val (hScore, aScore) = if (fieldHomeScore != null && fieldAwayScore != null) {
+                        fieldHomeScore to fieldAwayScore
+                    } else {
+                        val scoreMatch = strictScoreRegex.matchEntire(ev.optString("score", "")) ?: continue
+                        val parsedH = scoreMatch.groupValues[1].toIntOrNull() ?: continue
+                        val parsedA = scoreMatch.groupValues[2].toIntOrNull() ?: continue
+                        if (parsedH < 0 || parsedA < 0) continue
+                        parsedH to parsedA
+                    }
+
+                    val fullDateRaw = ev.optString("gameDate", "").trim()
+                    val dateLabel = fullDateRaw.take(10).takeIf { it.length == 10 && it[4] == '-' && it[7] == '-' }.orEmpty()
+                    val compName = ev.optString("leagueName", ev.optString("competitionName", "")).trim()
+                        .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }.orEmpty()
+
+                    val evId = normalizeEventId(ev.optString("id", ev.optString("eventId", "")))
+                    val semanticKey = "${dateLabel}|${histHomeName.lowercase(Locale.ROOT)}|${histAwayName.lowercase(Locale.ROOT)}|$hScore-$aScore"
+                    val idKey = if (evId.isNotBlank()) "id:$evId" else ""
+                    if ((idKey.isNotBlank() && idKey in seenKeys) || semanticKey in seenKeys) continue
+                    if (idKey.isNotBlank()) seenKeys.add(idKey)
+                    seenKeys.add(semanticKey)
+
+                    verifiedCandidates.add(
+                        VerifiedH2HCandidate(
+                            dedupeKey = semanticKey,
+                            sortDateKey = fullDateRaw.ifBlank { dateLabel },
+                            originalIndex = candidateCounter++,
+                            item = H2HMeetingItem(
+                                dateLabel = dateLabel,
                                 competitionName = compName,
-                                homeTeamName = hTeam,
-                                awayTeamName = aTeam,
+                                homeTeamName = histHomeName,
+                                awayTeamName = histAwayName,
                                 homeScore = hScore,
                                 awayScore = aScore
                             )
                         )
-                    }
+                    )
                 }
             }
         }
 
+        // Sort verified meetings chronologically (latest first) and select up to 5 AFTER validation & deduplication
+        val realH2H = verifiedCandidates
+            .sortedWith(
+                compareByDescending<VerifiedH2HCandidate> { it.sortDateKey.isNotBlank() }
+                    .thenByDescending { it.sortDateKey }
+                    .thenBy { it.originalIndex }
+            )
+            .take(5)
+            .map { it.item }
+
         return Triple(homeForm, awayForm, realH2H)
     }
 
-    private fun matchesStandingTeam(rowTeamName: String, matchTeamName: String): Boolean {
-        val a = rowTeamName.trim().lowercase(Locale.ROOT)
-        val b = matchTeamName.trim().lowercase(Locale.ROOT)
-        if (a.isBlank() || b.isBlank()) return false
-        if (a == b || a.contains(b) || b.contains(a)) return true
-        val firstWordA = a.split(" ").firstOrNull { it.length >= 4 && it !in listOf("club", "real", "sporting") }
-        val firstWordB = b.split(" ").firstOrNull { it.length >= 4 && it !in listOf("club", "real", "sporting") }
-        return firstWordA != null && firstWordA == firstWordB
-    }
+    private fun matchesStandingTeam(
+        rowTeamName: String,
+        matchTeamName: String,
+        rowTeamId: String = "",
+        matchTeamId: String = ""
+    ): Boolean = Companion.matchesStandingTeamIdentity(rowTeamId, rowTeamName, matchTeamId, matchTeamName)
 
     private fun ensureMatchTeamsInStandings(
         rows: MutableList<LeagueStandingRow>,
         @Suppress("UNUSED_PARAMETER") match: FootballMatch
     ): List<LeagueStandingRow> {
-        return rows.sortedBy { it.rank }
+        val seenKeys = mutableSetOf<String>()
+        val deduped = mutableListOf<LeagueStandingRow>()
+        for (row in rows) {
+            val idKey = row.teamId.trim().lowercase(Locale.ROOT)
+            val nameKey = row.teamName.trim().lowercase(Locale.ROOT)
+            if (nameKey.isBlank()) continue
+            val key = if (idKey.isNotBlank()) "id:$idKey" else "name:$nameKey"
+            if (seenKeys.add(key)) {
+                deduped.add(row)
+            }
+        }
+        return deduped
     }
 
     private fun buildLeagueStandings(
@@ -3668,116 +4671,326 @@ class MatchCenterEnricher(
         espnSummaryJson: JSONObject? = null,
         tsdbTableJson: JSONObject? = null,
         @Suppress("UNUSED_PARAMETER") seed: Int
-    ): List<LeagueStandingRow> {
-        // 1. Check if ESPN `/summary` returned real `standings` entries
-        val espnEntries = espnSummaryJson?.optJSONObject("standings")
-            ?.optJSONArray("groups")
-            ?.optJSONObject(0)
-            ?.optJSONObject("standings")
-            ?.optJSONArray("entries")
-        if (espnEntries != null && espnEntries.length() > 0) {
-            val parsedRows = mutableListOf<LeagueStandingRow>()
-            for (i in 0 until espnEntries.length()) {
-                val entry = espnEntries.optJSONObject(i) ?: continue
-                val teamName = entry.optString("team", "").ifBlank {
-                    entry.optJSONObject("team")?.optString("displayName", "").orEmpty()
-                }.trim()
-                if (teamName.isBlank()) continue
-                val badge = entry.optJSONArray("logos")?.optJSONObject(0)?.optString("href", "").orEmpty()
-                val statsArr = entry.optJSONArray("stats") ?: continue
-                var rank = i + 1
-                var played = 0
-                var wins = 0
-                var draws = 0
-                var losses = 0
-                var gdStr = "0"
-                var points = 0
-                for (sIdx in 0 until statsArr.length()) {
-                    val st = statsArr.optJSONObject(sIdx) ?: continue
-                    val name = st.optString("name", "")
-                    val disp = st.optString("displayValue", "0")
-                    val intVal = disp.toIntOrNull() ?: st.optInt("value", 0)
-                    when (name) {
-                        "rank" -> rank = intVal.coerceAtLeast(1)
-                        "gamesPlayed" -> played = intVal
-                        "wins" -> wins = intVal
-                        "ties" -> draws = intVal
-                        "losses" -> losses = intVal
-                        "pointDifferential" -> gdStr = if (intVal > 0 && !disp.startsWith("+")) "+$intVal" else disp
-                        "points" -> points = intVal
+    ): List<LeagueStandingRow> =
+        buildLeagueStandingsSnapshot(match, espnSummaryJson, tsdbTableJson).publishedRows
+
+    private fun buildLeagueStandingsSnapshot(
+        match: FootballMatch,
+        espnSummaryJson: JSONObject? = null,
+        tsdbTableJson: JSONObject? = null
+    ): ParsedStandingsSnapshot {
+        fun resolveEligibilityFromMetadata(
+            metaObjs: List<JSONObject?>
+        ): StandingsProjectionEligibility {
+            if (match.status != MatchStatus.LIVE && match.status != MatchStatus.HALFTIME) {
+                return StandingsProjectionEligibility.ALREADY_INCLUDED_OR_FINAL
+            }
+            if (match.homeScore == null || match.awayScore == null || match.homeScore < 0 || match.awayScore < 0) {
+                return StandingsProjectionEligibility.UNKNOWN
+            }
+            for (obj in metaObjs) {
+                if (obj == null) continue
+                for (incKey in listOf("includesLiveMatches", "includesCurrentFixture", "includesCurrentMatch", "isLive")) {
+                    if (obj.has(incKey) && !obj.isNull(incKey)) {
+                        return if (obj.optBoolean(incKey, false)) {
+                            StandingsProjectionEligibility.ALREADY_INCLUDED_OR_FINAL
+                        } else {
+                            StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE
+                        }
                     }
                 }
-                val isHome = matchesStandingTeam(teamName, match.homeTeamName)
-                val isAway = matchesStandingTeam(teamName, match.awayTeamName)
-
-                parsedRows.add(
-                    LeagueStandingRow(
-                        rank = rank,
-                        teamName = teamName,
-                        teamBadge = badge.ifBlank { if (isHome) match.homeTeamBadge else if (isAway) match.awayTeamBadge else "" },
-                        played = played,
-                        wins = wins,
-                        draws = draws,
-                        losses = losses,
-                        goalDiffFormatted = gdStr,
-                        points = points,
-                        formLast5 = emptyList(),
-                        isHomeTeam = isHome,
-                        isAwayTeam = isAway,
-                        zoneLabel = if (rank <= 4) "Qualification / Champions Zone" else null
-                    )
-                )
+                if (obj.has("excludesLiveMatches") && !obj.isNull("excludesLiveMatches")) {
+                    return if (obj.optBoolean("excludesLiveMatches", false)) {
+                        StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE
+                    } else {
+                        StandingsProjectionEligibility.ALREADY_INCLUDED_OR_FINAL
+                    }
+                }
+                val asOfMs = when {
+                    obj.has("asOfEpochMs") && !obj.isNull("asOfEpochMs") -> obj.optLong("asOfEpochMs", 0L)
+                    obj.has("lastUpdatedEpochMs") && !obj.isNull("lastUpdatedEpochMs") -> obj.optLong("lastUpdatedEpochMs", 0L)
+                    else -> 0L
+                }
+                if (asOfMs > 0L && match.kickoffEpochMs > 0L) {
+                    return if (asOfMs < match.kickoffEpochMs) {
+                        StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE
+                    } else {
+                        StandingsProjectionEligibility.UNKNOWN
+                    }
+                }
             }
-            if (parsedRows.isNotEmpty()) {
-                return ensureMatchTeamsInStandings(parsedRows, match)
+            return StandingsProjectionEligibility.UNKNOWN
+        }
+
+        fun parseStrictIntStat(st: JSONObject): Int? {
+            if (!st.isNull("displayValue")) {
+                val disp = st.optString("displayValue", "").trim()
+                val cleaned = disp.removePrefix("+").replace(",", "").trim()
+                cleaned.toIntOrNull()?.let { return it }
+            }
+            if (st.has("value") && !st.isNull("value")) {
+                val d = st.optDouble("value", Double.NaN)
+                if (d.isFinite()) return kotlin.math.round(d).toInt()
+            }
+            return null
+        }
+
+        // 1. Check if ESPN `/summary` returned real `standings` entries (multi-group aware, nested team object safe)
+        val espnStandingsRoot = espnSummaryJson?.optJSONObject("standings")
+        val espnGroups = espnStandingsRoot?.optJSONArray("groups")
+            ?: espnStandingsRoot?.optJSONArray("children")
+        if (espnGroups != null && espnGroups.length() > 0) {
+            data class CandidateGroup(
+                val rows: List<LeagueStandingRow>,
+                val score: Int,
+                val groupHeader: String?,
+                val groupObj: JSONObject
+            )
+
+            val candidateGroups = mutableListOf<CandidateGroup>()
+            for (gIdx in 0 until espnGroups.length()) {
+                val groupObj = espnGroups.optJSONObject(gIdx) ?: continue
+                val groupHeader = groupObj.optString("header", "")
+                    .ifBlank { groupObj.optString("name", "") }
+                    .ifBlank { groupObj.optString("abbreviation", "") }
+                    .trim()
+                    .takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+                val entries = groupObj.optJSONObject("standings")?.optJSONArray("entries")
+                    ?: groupObj.optJSONArray("entries")
+                    ?: continue
+                if (entries.length() == 0) continue
+
+                val parsedRows = mutableListOf<LeagueStandingRow>()
+                var matchedHome = false
+                var matchedAway = false
+
+                for (i in 0 until entries.length()) {
+                    val entry = entries.optJSONObject(i) ?: continue
+                    // CRITICAL: Check nested JSONObject "team" FIRST so JSONObject.toString() never leaks as teamName
+                    val teamObj = entry.optJSONObject("team")
+                    val teamName: String
+                    val teamId: String
+                    val badge: String
+                    if (teamObj != null) {
+                        teamName = teamObj.optString("displayName", "")
+                            .ifBlank { teamObj.optString("name", "") }
+                            .ifBlank { teamObj.optString("shortDisplayName", "") }
+                            .trim()
+                        teamId = teamObj.optString("id", "").trim()
+                        badge = teamObj.optJSONArray("logos")?.optJSONObject(0)?.optString("href", "").orEmpty()
+                            .ifBlank { entry.optJSONArray("logos")?.optJSONObject(0)?.optString("href", "").orEmpty() }
+                    } else {
+                        val rawTeam = entry.opt("team")
+                        teamName = (rawTeam as? String)?.trim().orEmpty()
+                        teamId = entry.optString("id", entry.optString("teamId", "")).trim()
+                        badge = entry.optJSONArray("logos")?.optJSONObject(0)?.optString("href", "").orEmpty()
+                    }
+                    if (teamName.isBlank() || teamName.startsWith("{")) continue
+
+                    val statsArr = entry.optJSONArray("stats") ?: continue
+                    var rank: Int? = null
+                    var played: Int? = null
+                    var wins: Int? = null
+                    var draws: Int? = null
+                    var losses: Int? = null
+                    var gdInt: Int? = null
+                    var gdRaw: String? = null
+                    var points: Int? = null
+
+                    for (sIdx in 0 until statsArr.length()) {
+                        val st = statsArr.optJSONObject(sIdx) ?: continue
+                        val name = st.optString("name", "").trim()
+                        val intVal = parseStrictIntStat(st)
+                        when (name) {
+                            "rank" -> if (intVal != null && intVal > 0) rank = intVal
+                            "gamesPlayed" -> if (intVal != null && intVal >= 0) played = intVal
+                            "wins" -> if (intVal != null && intVal >= 0) wins = intVal
+                            "ties" -> if (intVal != null && intVal >= 0) draws = intVal
+                            "losses" -> if (intVal != null && intVal >= 0) losses = intVal
+                            "pointDifferential" -> {
+                                gdInt = intVal
+                                val disp = st.optString("displayValue", "").trim()
+                                if (disp.isNotBlank() && !disp.equals("null", ignoreCase = true)) {
+                                    gdRaw = disp
+                                }
+                            }
+                            // Preserve negative points deductions (e.g. -4 pts) as well as genuine 0
+                            "points" -> if (intVal != null) points = intVal
+                        }
+                    }
+
+                    // Skip corrupt or non-standings rows lacking core played/points fields
+                    if (played == null && points == null) continue
+                    val resolvedRank = rank ?: (parsedRows.size + 1)
+                    val resolvedPlayed = played ?: ((wins ?: 0) + (draws ?: 0) + (losses ?: 0))
+                    val resolvedGd = when {
+                        gdInt != null -> if (gdInt > 0) "+$gdInt" else gdInt.toString()
+                        !gdRaw.isNullOrBlank() -> gdRaw!!
+                        else -> "0"
+                    }
+                    val resolvedPoints = points ?: continue
+
+                    val isHome = !matchedHome && matchesStandingTeam(teamName, match.homeTeamName, teamId, match.homeTeamId)
+                    val isAway = !isHome && !matchedAway && matchesStandingTeam(teamName, match.awayTeamName, teamId, match.awayTeamId)
+                    if (isHome) matchedHome = true
+                    if (isAway) matchedAway = true
+
+                    // Never invent top-4 qualification zones; use only explicit provider note description
+                    val realZone = entry.optJSONObject("note")
+                        ?.optString("description", "")
+                        ?.trim()
+                        ?.takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) }
+
+                    parsedRows.add(
+                        LeagueStandingRow(
+                            rank = resolvedRank,
+                            teamName = teamName,
+                            teamBadge = badge.ifBlank { if (isHome) match.homeTeamBadge else if (isAway) match.awayTeamBadge else "" },
+                            played = resolvedPlayed,
+                            wins = wins ?: 0,
+                            draws = draws ?: 0,
+                            losses = losses ?: 0,
+                            goalDiffFormatted = resolvedGd,
+                            points = resolvedPoints,
+                            formLast5 = emptyList(),
+                            isHomeTeam = isHome,
+                            isAwayTeam = isAway,
+                            zoneLabel = realZone,
+                            teamId = teamId
+                        )
+                    )
+                }
+
+                val deduped = ensureMatchTeamsInStandings(parsedRows, match)
+                if (deduped.isNotEmpty()) {
+                    var score = 0
+                    if (matchedHome && matchedAway) score += 100
+                    else if (matchedHome || matchedAway) score += 40
+                    if (!groupHeader.isNullOrBlank()) {
+                        val stage = match.stageOrRound.trim()
+                        if (stage.isNotBlank() && (groupHeader.contains(stage, ignoreCase = true) || stage.contains(groupHeader, ignoreCase = true))) {
+                            score += 20
+                        } else if (match.tournamentName.isNotBlank() && groupHeader.contains(match.tournamentName, ignoreCase = true)) {
+                            score += 10
+                        }
+                    }
+                    candidateGroups.add(CandidateGroup(deduped, score, groupHeader, groupObj))
+                }
+            }
+
+            if (candidateGroups.isNotEmpty()) {
+                val best = candidateGroups.maxByOrNull { it.score }!!
+                // When multiple groups exist and none match either team or competition stage, do not pick an arbitrary wrong group
+                if (candidateGroups.size == 1 || best.score > 0) {
+                    val compTitle = espnStandingsRoot?.optString("header", "").orEmpty().trim()
+                        .ifBlank { match.tournamentName }
+                    val cleanGroupLabel = best.groupHeader?.takeIf {
+                        !it.equals(compTitle, ignoreCase = true) && !it.equals(match.tournamentName, ignoreCase = true)
+                    }
+                    return ParsedStandingsSnapshot(
+                        publishedRows = best.rows,
+                        eligibility = resolveEligibilityFromMetadata(listOf(best.groupObj, espnStandingsRoot)),
+                        competitionName = compTitle,
+                        groupLabel = cleanGroupLabel
+                    )
+                }
             }
         }
 
         // 2. Check if TheSportsDB `lookuptable.php` returned real `table` entries
         val tsdbTableArr = tsdbTableJson?.optJSONArray("table")
         if (tsdbTableArr != null && tsdbTableArr.length() > 0) {
-            val parsedRows = mutableListOf<LeagueStandingRow>()
+            // Partition by optional strGroup when multiple groups exist
+            val groupedRaw = LinkedHashMap<String, MutableList<JSONObject>>()
             for (i in 0 until tsdbTableArr.length()) {
                 val row = tsdbTableArr.optJSONObject(i) ?: continue
-                val rank = row.optString("intRank", "${i + 1}").toIntOrNull() ?: (i + 1)
-                val teamName = row.optString("strTeam", "").trim()
-                if (teamName.isBlank()) continue
-                val badge = row.optString("strTeamBadge", row.optString("strBadge", "")).trim()
-                val played = row.optString("intPlayed", "0").toIntOrNull() ?: 0
-                val wins = row.optString("intWin", "0").toIntOrNull() ?: 0
-                val draws = row.optString("intDraw", "0").toIntOrNull() ?: 0
-                val losses = row.optString("intLoss", "0").toIntOrNull() ?: 0
-                val gd = row.optString("intGoalDifference", "0").toIntOrNull() ?: 0
-                val points = row.optString("intPoints", "0").toIntOrNull() ?: 0
-                val formRaw = row.optString("strForm", "").uppercase(Locale.ROOT).map { it.toString() }.filter { it in listOf("W", "D", "L") }
-                val isHome = matchesStandingTeam(teamName, match.homeTeamName)
-                val isAway = matchesStandingTeam(teamName, match.awayTeamName)
-
-                parsedRows.add(
-                    LeagueStandingRow(
-                        rank = rank,
-                        teamName = teamName,
-                        teamBadge = badge,
-                        played = played,
-                        wins = wins,
-                        draws = draws,
-                        losses = losses,
-                        goalDiffFormatted = if (gd > 0) "+$gd" else gd.toString(),
-                        points = points,
-                        formLast5 = formRaw.take(5),
-                        isHomeTeam = isHome,
-                        isAwayTeam = isAway,
-                        zoneLabel = row.optString("strDescription", "").takeIf { it.isNotBlank() && it != "null" }
-                    )
-                )
+                val grp = row.optString("strGroup", "").trim().takeIf { !it.equals("null", ignoreCase = true) }.orEmpty()
+                groupedRaw.getOrPut(grp) { mutableListOf() }.add(row)
             }
-            if (parsedRows.isNotEmpty()) {
-                return ensureMatchTeamsInStandings(parsedRows, match)
+
+            fun parseTsdbRows(items: List<JSONObject>): Pair<List<LeagueStandingRow>, Int> {
+                val parsedRows = mutableListOf<LeagueStandingRow>()
+                var matchedHome = false
+                var matchedAway = false
+                for (i in items.indices) {
+                    val row = items[i]
+                    val teamName = row.optString("strTeam", "").trim()
+                    if (teamName.isBlank()) continue
+                    val teamId = row.optString("idTeam", "").trim()
+                    val played = row.optString("intPlayed", "").trim().toIntOrNull()
+                    val points = row.optString("intPoints", "").trim().toIntOrNull()
+                    if (played == null && points == null) continue
+                    val rank = row.optString("intRank", "").trim().toIntOrNull()?.takeIf { it > 0 } ?: (parsedRows.size + 1)
+                    val badge = row.optString("strTeamBadge", row.optString("strBadge", "")).trim()
+                    val wins = row.optString("intWin", "0").trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val draws = row.optString("intDraw", "0").trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val losses = row.optString("intLoss", "0").trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                    val gd = row.optString("intGoalDifference", "0").trim().toIntOrNull() ?: 0
+                    val resolvedPoints = points ?: continue
+                    val formRaw = row.optString("strForm", "").uppercase(Locale.ROOT)
+                        .map { it.toString() }
+                        .filter { it in setOf("W", "D", "L") }
+                    val isHome = !matchedHome && matchesStandingTeam(teamName, match.homeTeamName, teamId, match.homeTeamId)
+                    val isAway = !isHome && !matchedAway && matchesStandingTeam(teamName, match.awayTeamName, teamId, match.awayTeamId)
+                    if (isHome) matchedHome = true
+                    if (isAway) matchedAway = true
+
+                    parsedRows.add(
+                        LeagueStandingRow(
+                            rank = rank,
+                            teamName = teamName,
+                            teamBadge = badge.ifBlank { if (isHome) match.homeTeamBadge else if (isAway) match.awayTeamBadge else "" },
+                            played = (played ?: (wins + draws + losses)).coerceAtLeast(0),
+                            wins = wins,
+                            draws = draws,
+                            losses = losses,
+                            goalDiffFormatted = if (gd > 0) "+$gd" else gd.toString(),
+                            points = resolvedPoints,
+                            formLast5 = formRaw.take(5),
+                            isHomeTeam = isHome,
+                            isAwayTeam = isAway,
+                            zoneLabel = row.optString("strDescription", "").trim().takeIf { it.isNotBlank() && !it.equals("null", ignoreCase = true) },
+                            teamId = teamId
+                        )
+                    )
+                }
+                val deduped = ensureMatchTeamsInStandings(parsedRows, match)
+                val score = (if (matchedHome && matchedAway) 100 else if (matchedHome || matchedAway) 40 else 0)
+                return deduped to score
+            }
+
+            var bestRows: List<LeagueStandingRow> = emptyList()
+            var bestScore = -1
+            var bestGroupName: String? = null
+            for ((grpName, grpItems) in groupedRaw) {
+                val (rows, baseScore) = parseTsdbRows(grpItems)
+                if (rows.isEmpty()) continue
+                val stageBonus = if (grpName.isNotBlank() && match.stageOrRound.isNotBlank() &&
+                    (grpName.contains(match.stageOrRound, ignoreCase = true) || match.stageOrRound.contains(grpName, ignoreCase = true))
+                ) 20 else 0
+                val totalScore = baseScore + stageBonus
+                if (totalScore > bestScore) {
+                    bestScore = totalScore
+                    bestRows = rows
+                    bestGroupName = grpName.takeIf { it.isNotBlank() }
+                }
+            }
+            if (bestRows.isNotEmpty() && (groupedRaw.size == 1 || bestScore > 0)) {
+                return ParsedStandingsSnapshot(
+                    publishedRows = bestRows,
+                    eligibility = resolveEligibilityFromMetadata(listOf(tsdbTableJson)),
+                    competitionName = match.tournamentName,
+                    groupLabel = bestGroupName
+                )
             }
         }
 
-        // Return empty list when upstream standings table is unavailable (no fake 12-played / 10-played rows)
-        return emptyList()
+        // Return empty list when upstream standings table is unavailable (no fake rows)
+        return ParsedStandingsSnapshot(
+            publishedRows = emptyList(),
+            eligibility = StandingsProjectionEligibility.UNKNOWN,
+            competitionName = match.tournamentName
+        )
     }
 
     /**
@@ -3925,13 +5138,100 @@ class MatchCenterEnricher(
     companion object {
         const val DOSSIER_CACHE_TTL_MS = 2 * 60 * 60 * 1000L
 
+        internal fun matchesStandingTeamIdentity(
+            rowTeamId: String,
+            rowTeamName: String,
+            matchTeamId: String,
+            matchTeamName: String
+        ): Boolean {
+            fun normalizeTeamId(raw: String): String =
+                raw.trim().removePrefix("espn_").removePrefix("apif_").removePrefix("tsdb_")
+                    .lowercase(Locale.ROOT)
+            val normRowId = normalizeTeamId(rowTeamId)
+            val normMatchId = normalizeTeamId(matchTeamId)
+            if (normRowId.isNotBlank() && normMatchId.isNotBlank() && normRowId == normMatchId) {
+                return true
+            }
+            if (rowTeamName.isBlank() || matchTeamName.isBlank()) return false
+            return FootballRepository.areSameClubNames(rowTeamName, matchTeamName)
+        }
+
+        /**
+         * Single authoritative standings resolution policy shared across Overview, Insights,
+         * PHONE Standings, and TV Standings.
+         * - Preserves immutable published provider standings unchanged.
+         * - Never applies live projection to FINISHED/UPCOMING matches or when inclusion is UNKNOWN/already included.
+         * - Never projects from previously projected rows; always computes once from original publishedRows.
+         */
+        fun resolveStandingsState(
+            publishedRows: List<LeagueStandingRow>,
+            match: FootballMatch,
+            eligibility: StandingsProjectionEligibility,
+            competitionTitle: String = match.tournamentName,
+            groupLabel: String? = null
+        ): ResolvedStandingsState {
+            val cleanPublished = publishedRows.filter { it.rank > 0 && it.teamName.isNotBlank() }
+            if (cleanPublished.isEmpty()) {
+                return ResolvedStandingsState(
+                    publishedRows = emptyList(),
+                    projectedRows = null,
+                    eligibility = eligibility,
+                    competitionTitle = competitionTitle.ifBlank { match.tournamentName },
+                    groupLabel = groupLabel
+                )
+            }
+            val isLiveOrHalf = match.status == MatchStatus.LIVE || match.status == MatchStatus.HALFTIME
+            val hasValidScore = match.homeScore != null && match.awayScore != null && match.homeScore >= 0 && match.awayScore >= 0
+            val alreadyProjected = cleanPublished.any { it.isProjected }
+            val homeIdx = cleanPublished.indexOfFirst {
+                it.isHomeTeam || matchesStandingTeamIdentity(it.teamId, it.teamName, match.homeTeamId, match.homeTeamName)
+            }
+            val awayIdx = cleanPublished.indexOfFirst {
+                val idx = cleanPublished.indexOf(it)
+                idx != homeIdx && (it.isAwayTeam || matchesStandingTeamIdentity(it.teamId, it.teamName, match.awayTeamId, match.awayTeamName))
+            }
+            val eligibleToProject = eligibility == StandingsProjectionEligibility.ELIGIBLE_EXCLUDES_CURRENT_FIXTURE &&
+                isLiveOrHalf &&
+                hasValidScore &&
+                !alreadyProjected &&
+                homeIdx >= 0 &&
+                awayIdx >= 0
+
+            val projected = if (eligibleToProject) {
+                computeLiveInPlayStandings(cleanPublished, match)
+            } else {
+                null
+            }
+            return ResolvedStandingsState(
+                publishedRows = cleanPublished,
+                projectedRows = projected,
+                eligibility = if (eligibleToProject) eligibility else if (!isLiveOrHalf) StandingsProjectionEligibility.ALREADY_INCLUDED_OR_FINAL else eligibility,
+                competitionTitle = competitionTitle.ifBlank { match.tournamentName },
+                groupLabel = groupLabel
+            )
+        }
+
+        fun resolveStandingsState(dossier: MatchFullDossier): ResolvedStandingsState =
+            resolveStandingsState(
+                publishedRows = dossier.standingsTable,
+                match = dossier.match,
+                eligibility = dossier.standingsProjectionEligibility,
+                competitionTitle = dossier.standingsCompetitionName.ifBlank { dossier.match.tournamentName },
+                groupLabel = dossier.standingsGroupLabel
+            )
+
         fun computeLiveInPlayStandings(
             officialStandings: List<LeagueStandingRow>,
             match: FootballMatch
         ): List<LeagueStandingRow> {
             if (officialStandings.isEmpty()) return emptyList()
+            // Guard 1: Never project from already-projected rows (prevents double-counting)
+            if (officialStandings.any { it.isProjected }) return officialStandings
+            // Guard 2: Never apply live projection to FINISHED, UPCOMING, or non-in-play matches
+            if (match.status != MatchStatus.LIVE && match.status != MatchStatus.HALFTIME) return officialStandings
             val hScore = match.homeScore ?: return officialStandings
             val aScore = match.awayScore ?: return officialStandings
+            if (hScore < 0 || aScore < 0) return officialStandings
 
             fun parseGoalDiff(gd: String): Int =
                 gd.replace("+", "").trim().toIntOrNull() ?: 0
@@ -3939,11 +5239,18 @@ class MatchCenterEnricher(
             fun formatGoalDiff(gd: Int): String =
                 if (gd > 0) "+$gd" else gd.toString()
 
-            val adjusted = officialStandings.map { row ->
-                val matchesHome = row.isHomeTeam || FootballRepository.areSameClubNames(row.teamName, match.homeTeamName)
-                val matchesAway = row.isAwayTeam || FootballRepository.areSameClubNames(row.teamName, match.awayTeamName)
-                when {
-                    matchesHome -> {
+            val homeIdx = officialStandings.indexOfFirst {
+                it.isHomeTeam || matchesStandingTeamIdentity(it.teamId, it.teamName, match.homeTeamId, match.homeTeamName)
+            }
+            val awayIdx = officialStandings.indexOfFirst { row ->
+                val idx = officialStandings.indexOf(row)
+                idx != homeIdx && (row.isAwayTeam || matchesStandingTeamIdentity(row.teamId, row.teamName, match.awayTeamId, match.awayTeamName))
+            }
+            if (homeIdx < 0 && awayIdx < 0) return officialStandings
+
+            val adjusted = officialStandings.mapIndexed { idx, row ->
+                when (idx) {
+                    homeIdx -> {
                         val winInc = if (hScore > aScore) 1 else 0
                         val drawInc = if (hScore == aScore) 1 else 0
                         val lossInc = if (hScore < aScore) 1 else 0
@@ -3960,10 +5267,11 @@ class MatchCenterEnricher(
                             losses = row.losses + lossInc,
                             goalDiffFormatted = formatGoalDiff(newGd),
                             points = row.points + ptsInc,
-                            isHomeTeam = true
+                            isHomeTeam = true,
+                            isProjected = true
                         )
                     }
-                    matchesAway -> {
+                    awayIdx -> {
                         val winInc = if (aScore > hScore) 1 else 0
                         val drawInc = if (aScore == hScore) 1 else 0
                         val lossInc = if (aScore < hScore) 1 else 0
@@ -3980,10 +5288,11 @@ class MatchCenterEnricher(
                             losses = row.losses + lossInc,
                             goalDiffFormatted = formatGoalDiff(newGd),
                             points = row.points + ptsInc,
-                            isAwayTeam = true
+                            isAwayTeam = true,
+                            isProjected = true
                         )
                     }
-                    else -> row
+                    else -> row.copy(isProjected = true)
                 }
             }
 
@@ -3999,7 +5308,8 @@ class MatchCenterEnricher(
                 val delta = row.rank - newRank
                 row.copy(
                     rank = newRank,
-                    liveRankDelta = delta
+                    liveRankDelta = delta,
+                    isProjected = true
                 )
             }
         }

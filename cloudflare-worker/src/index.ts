@@ -54,6 +54,7 @@ const KV_LIVE_FRESHNESS_MS = 10 * 60 * 1000; // 10 minutes
 const KV_HEALTH_WRITE_MIN_INTERVAL_MS = 10 * 60 * 1000; // <= 144 writes/day
 const KV_IDLE_LIVE_WRITE_MIN_INTERVAL_MS = 4 * 60 * 1000; // keeps total KV writes well under 1K/day free tier
 const API_FOOTBALL_DAILY_QUOTA_CAP = 85; // safely under 100/day free-tier limit
+const STALE_LIVE_MAX_AGE_MS = 210 * 60 * 1000; // 3.5 hours guard against stuck live feeds
 
 const FOOTBALL_DATA_CODE_TO_TOURNAMENT: Record<string, string> = {
   CL: "uefa_cl",
@@ -695,10 +696,24 @@ async function fetchLiveFromEspnFallback(): Promise<{
         const state = String(statusType?.state ?? "").toLowerCase();
         const name = String(statusType?.name ?? "").toUpperCase();
         const shortDetail = String(statusType?.shortDetail ?? "").trim();
+        const shortUpper = shortDetail.toUpperCase();
         const displayClock = String(statusObj?.displayClock ?? "").trim();
 
-        // Only emit in-progress or halftime matches in /v1/live
-        if (state !== "in" && !name.includes("HALFTIME") && shortDetail.toUpperCase() !== "HT") {
+        const isHalftime = name.includes("HALFTIME") || shortUpper === "HT";
+        const isFinished =
+          state === "post" ||
+          Boolean(statusType?.completed) ||
+          name.includes("FINAL") ||
+          name.includes("FULL_TIME");
+        const isPostponed = name.includes("POSTPONED") || shortUpper === "PPD";
+        const isCancelled =
+          name.includes("CANCELED") ||
+          name.includes("CANCELLED") ||
+          shortUpper === "CANC";
+        const isInPlay = state === "in" || isHalftime;
+
+        // Emit active live/halftime, finished, postponed, or cancelled matches; skip pre-match/UPCOMING
+        if (!isInPlay && !isFinished && !isPostponed && !isCancelled) {
           continue;
         }
 
@@ -719,9 +734,31 @@ async function fetchLiveFromEspnFallback(): Promise<{
 
         const parsedDate = Date.parse(String(c0?.date ?? ev?.date ?? ""));
         const kickoffEpochMs = Number.isFinite(parsedDate) ? parsedDate : 0;
-        const isHalftime = name.includes("HALFTIME") || shortDetail.toUpperCase() === "HT";
         const parsedHome = Number.parseInt(String(homeEntry?.score ?? ""), 10);
         const parsedAway = Number.parseInt(String(awayEntry?.score ?? ""), 10);
+
+        let canonicalStatus: CanonicalLiveMatch["status"];
+        let badge: string;
+        if (isPostponed) {
+          canonicalStatus = "POSTPONED";
+          badge = "PPD";
+        } else if (isCancelled) {
+          canonicalStatus = "CANCELLED";
+          badge = "CANC";
+        } else if (isFinished) {
+          canonicalStatus = "FINISHED";
+          badge = shortUpper.includes("PEN")
+            ? "PEN"
+            : shortUpper.includes("AET")
+              ? "AET"
+              : "FT";
+        } else if (isHalftime) {
+          canonicalStatus = "HALFTIME";
+          badge = "HT";
+        } else {
+          canonicalStatus = "LIVE";
+          badge = displayClock || shortDetail || "LIVE";
+        }
 
         liveMatches.push({
           canonicalId: buildCanonicalId(comp.tournamentId, kickoffEpochMs, homeName, awayName),
@@ -729,8 +766,8 @@ async function fetchLiveFromEspnFallback(): Promise<{
           tournamentName: comp.tournamentName,
           tournamentRegion: comp.tournamentRegion,
           kickoffEpochMs,
-          status: isHalftime ? "HALFTIME" : "LIVE",
-          liveMinuteOrBadge: isHalftime ? "HT" : displayClock || shortDetail || "LIVE",
+          status: canonicalStatus,
+          liveMinuteOrBadge: badge,
           homeTeamId: String(homeTeam?.id ?? ""),
           homeTeamName: homeName,
           homeTeamBadge: String(homeTeam?.logo ?? ""),
@@ -806,8 +843,9 @@ async function fetchLiveFromFootballData(
   apiKey: string
 ): Promise<{ ok: boolean; rateLimited: boolean; matches: CanonicalLiveMatch[] }> {
   try {
+    const todayUtc = getUtcDateKey();
     const resp = await fetch(
-      "https://api.football-data.org/v4/matches?status=IN_PLAY,PAUSED",
+      `https://api.football-data.org/v4/matches?status=IN_PLAY,PAUSED,FINISHED,POSTPONED&dateFrom=${todayUtc}&dateTo=${todayUtc}`,
       {
         headers: {
           "X-Auth-Token": apiKey,
@@ -842,9 +880,24 @@ async function fetchLiveFromFootballData(
       const parsedDate = Date.parse(String(item?.utcDate ?? ""));
       const kickoffEpochMs = Number.isFinite(parsedDate) ? parsedDate : 0;
       const rawStatus = String(item?.status ?? "").toUpperCase();
-      const isHalftime = rawStatus === "PAUSED";
       const fullTime = item?.score?.fullTime ?? {};
       const minute = typeof item?.minute === "number" && item.minute > 0 ? `${item.minute}'` : "";
+
+      let status: CanonicalLiveMatch["status"];
+      let liveMinuteOrBadge: string;
+      if (rawStatus === "FINISHED") {
+        status = "FINISHED";
+        liveMinuteOrBadge = "FT";
+      } else if (rawStatus === "POSTPONED") {
+        status = "POSTPONED";
+        liveMinuteOrBadge = "PPD";
+      } else if (rawStatus === "PAUSED") {
+        status = "HALFTIME";
+        liveMinuteOrBadge = "HT";
+      } else {
+        status = "LIVE";
+        liveMinuteOrBadge = minute || "LIVE";
+      }
 
       matches.push({
         canonicalId: buildCanonicalId(comp.tournamentId, kickoffEpochMs, homeName, awayName),
@@ -852,8 +905,8 @@ async function fetchLiveFromFootballData(
         tournamentName: comp.tournamentName,
         tournamentRegion: comp.tournamentRegion,
         kickoffEpochMs,
-        status: isHalftime ? "HALFTIME" : "LIVE",
-        liveMinuteOrBadge: isHalftime ? "HT" : minute || "LIVE",
+        status,
+        liveMinuteOrBadge,
         homeTeamId: String(item?.homeTeam?.id ?? ""),
         homeTeamName: homeName,
         homeTeamBadge: String(item?.homeTeam?.crest ?? ""),
@@ -871,6 +924,66 @@ async function fetchLiveFromFootballData(
   } catch {
     return { ok: false, rateLimited: false, matches: [] };
   }
+}
+
+function isStaleLiveMatch(m: CanonicalLiveMatch, nowMs: number): boolean {
+  return (
+    (m.status === "LIVE" || m.status === "HALFTIME") &&
+    m.kickoffEpochMs > 0 &&
+    nowMs - m.kickoffEpochMs > STALE_LIVE_MAX_AGE_MS &&
+    !/\b(ET|PEN)\b/i.test(m.liveMinuteOrBadge)
+  );
+}
+
+function mergeProviderMatchNonRegressing(
+  existing: CanonicalLiveMatch,
+  incoming: CanonicalLiveMatch,
+  preferIncomingLiveState: boolean
+): CanonicalLiveMatch {
+  // Never let LIVE/HALFTIME/UPCOMING regress an existing FINISHED match
+  if (existing.status === "FINISHED" && incoming.status !== "FINISHED") {
+    return {
+      ...existing,
+      apiFootballFixtureId: existing.apiFootballFixtureId || incoming.apiFootballFixtureId,
+      espnEventId: existing.espnEventId || incoming.espnEventId,
+      homeTeamBadge: existing.homeTeamBadge || incoming.homeTeamBadge,
+      awayTeamBadge: existing.awayTeamBadge || incoming.awayTeamBadge,
+    };
+  }
+
+  // Always promote existing to FINISHED if the incoming provider reports FINISHED
+  if (incoming.status === "FINISHED" && existing.status !== "FINISHED") {
+    return {
+      ...existing,
+      status: "FINISHED",
+      liveMinuteOrBadge: incoming.liveMinuteOrBadge || "FT",
+      homeScore: incoming.homeScore ?? existing.homeScore,
+      awayScore: incoming.awayScore ?? existing.awayScore,
+      apiFootballFixtureId: incoming.apiFootballFixtureId || existing.apiFootballFixtureId,
+      espnEventId: existing.espnEventId || incoming.espnEventId,
+      homeTeamBadge: existing.homeTeamBadge || incoming.homeTeamBadge,
+      awayTeamBadge: existing.awayTeamBadge || incoming.awayTeamBadge,
+    };
+  }
+
+  if (preferIncomingLiveState) {
+    return {
+      ...incoming,
+      espnEventId: existing.espnEventId || incoming.espnEventId,
+      homeTeamBadge: incoming.homeTeamBadge || existing.homeTeamBadge,
+      awayTeamBadge: incoming.awayTeamBadge || existing.awayTeamBadge,
+    };
+  }
+
+  return {
+    ...existing,
+    homeScore: incoming.homeScore ?? existing.homeScore,
+    awayScore: incoming.awayScore ?? existing.awayScore,
+    liveMinuteOrBadge:
+      existing.liveMinuteOrBadge && existing.liveMinuteOrBadge !== "LIVE"
+        ? existing.liveMinuteOrBadge
+        : incoming.liveMinuteOrBadge,
+  };
 }
 
 async function aggregateMultiProviderLiveMatches(
@@ -893,6 +1006,7 @@ async function aggregateMultiProviderLiveMatches(
     matchCount: espnResult.matches.length,
   };
   for (const m of espnResult.matches) {
+    if (isStaleLiveMatch(m, nowMs)) continue;
     merged.set(m.canonicalId, m);
   }
 
@@ -907,19 +1021,12 @@ async function aggregateMultiProviderLiveMatches(
       rateLimited: fdResult.rateLimited,
     };
     for (const m of fdResult.matches) {
+      if (isStaleLiveMatch(m, nowMs)) continue;
       const existing = merged.get(m.canonicalId);
       if (!existing) {
         merged.set(m.canonicalId, m);
       } else {
-        merged.set(m.canonicalId, {
-          ...existing,
-          homeScore: m.homeScore ?? existing.homeScore,
-          awayScore: m.awayScore ?? existing.awayScore,
-          liveMinuteOrBadge:
-            existing.liveMinuteOrBadge && existing.liveMinuteOrBadge !== "LIVE"
-              ? existing.liveMinuteOrBadge
-              : m.liveMinuteOrBadge,
-        });
+        merged.set(m.canonicalId, mergeProviderMatchNonRegressing(existing, m, false));
       }
     }
   } else {
@@ -947,16 +1054,12 @@ async function aggregateMultiProviderLiveMatches(
         rateLimited: apiResult.rateLimited,
       };
       for (const m of apiResult.matches) {
+        if (isStaleLiveMatch(m, nowMs)) continue;
         const existing = merged.get(m.canonicalId);
         if (!existing) {
           merged.set(m.canonicalId, m);
         } else {
-          merged.set(m.canonicalId, {
-            ...m,
-            espnEventId: existing.espnEventId || m.espnEventId,
-            homeTeamBadge: m.homeTeamBadge || existing.homeTeamBadge,
-            awayTeamBadge: m.awayTeamBadge || existing.awayTeamBadge,
-          });
+          merged.set(m.canonicalId, mergeProviderMatchNonRegressing(existing, m, true));
         }
       }
     }
@@ -1042,10 +1145,16 @@ async function runScheduledAggregation(
   const prevLiveAgeMs = existingLive
     ? nowMs - (existingLive.generatedAtEpochMs || 0)
     : Number.POSITIVE_INFINITY;
+  const hasActiveLiveMatches = finalMatches.some(
+    (m) => m.status === "LIVE" || m.status === "HALFTIME"
+  );
+  const activeLiveMatchCount = finalMatches.filter(
+    (m) => m.status === "LIVE" || m.status === "HALFTIME"
+  ).length;
   const shouldWriteLive =
     !existingLive ||
     existingLive.etag !== liveEtag ||
-    finalMatches.length > 0 ||
+    hasActiveLiveMatches ||
     prevLiveAgeMs >= KV_IDLE_LIVE_WRITE_MIN_INTERVAL_MS;
 
   if (shouldWriteLive) {
@@ -1065,7 +1174,7 @@ async function runScheduledAggregation(
   const healthBodySeed = JSON.stringify({
     providerStatus: agg.providerStatus,
     stale: finalStale,
-    liveMatchCount: finalMatches.length,
+    liveMatchCount: activeLiveMatchCount,
     apiFootballUsed: agg.quotaBudget.apiFootballUsed,
   });
   const healthEtag = await computeWeakEtag(healthBodySeed);
@@ -1090,7 +1199,7 @@ async function runScheduledAggregation(
       },
       providerStatus: agg.providerStatus,
       quotaBudget: agg.quotaBudget,
-      liveMatchCount: finalMatches.length,
+      liveMatchCount: activeLiveMatchCount,
       stale: finalStale,
     };
     await env.KICKOFF_KV.put(KV_HEALTH_KEY, JSON.stringify(healthPayload));

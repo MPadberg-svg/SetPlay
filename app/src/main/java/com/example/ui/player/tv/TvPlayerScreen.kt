@@ -77,8 +77,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -87,6 +89,7 @@ import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -100,6 +103,7 @@ import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
 import com.example.data.repository.FootballMatch
 import com.example.player.core.EpisodeResolver
+import com.example.player.core.SubtitleAppearancePreset
 import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.player.AspectRatioMode
@@ -107,10 +111,12 @@ import com.example.ui.player.BufferProfile
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.PlayerViewModel
 import com.example.ui.player.ResolvedChannelSource
+import com.example.ui.player.TvCinemaPlaybackSettingsSection
 import com.example.ui.player.buildResolvedChannelSources
 import com.example.ui.player.common.cleanChannelDisplayName
 import com.example.ui.player.common.cleanEpisodeDisplayTitle
 import com.example.ui.player.formatTime
+import com.example.ui.player.toCaptionStyleCompat
 import com.example.ui.theme.AmberGold
 import com.example.ui.theme.Champagne
 import com.example.ui.theme.LiveRed
@@ -435,6 +441,7 @@ fun TvPlayerScreen(
                     subtitleView?.setFractionalTextSize(
                         androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
                     )
+                    subtitleView?.setStyle(uiState.subtitleAppearancePreset.toCaptionStyleCompat())
                 }
             },
             update = { pv ->
@@ -450,6 +457,7 @@ fun TvPlayerScreen(
                 pv.subtitleView?.setFractionalTextSize(
                     androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
                 )
+                pv.subtitleView?.setStyle(uiState.subtitleAppearancePreset.toCaptionStyleCompat())
             },
             onRelease = { pv ->
                 pv.player = null
@@ -471,8 +479,9 @@ fun TvPlayerScreen(
         // 3. Online Subtitle Cue Overlay (Movies & Series)
         val activeCue = uiState.currentSubtitleText
         if (!uiState.isLive && !activeCue.isNullOrBlank()) {
+            val subtitlePreset = uiState.subtitleAppearancePreset
             Surface(
-                color = Color.Black.copy(alpha = 0.72f),
+                color = Color(subtitlePreset.backgroundColorArgb),
                 shape = RoundedCornerShape(10.dp),
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -481,10 +490,17 @@ fun TvPlayerScreen(
             ) {
                 Text(
                     text = activeCue,
-                    color = Color.White,
+                    color = Color(subtitlePreset.textColorArgb),
                     fontSize = (22f * uiState.subtitleScaleFactor).sp,
                     lineHeight = (28f * uiState.subtitleScaleFactor).sp,
                     fontWeight = FontWeight.SemiBold,
+                    style = TextStyle(
+                        shadow = Shadow(
+                            color = Color(subtitlePreset.edgeColorArgb),
+                            offset = Offset(0f, 1.5f),
+                            blurRadius = if (subtitlePreset == SubtitleAppearancePreset.HIGH_CONTRAST) 2f else 5f
+                        )
+                    ),
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                 )
             }
@@ -1253,6 +1269,7 @@ fun TvPlayerScreen(
             onAdjustSyncOffset = { delta -> viewModel.adjustSubtitleSyncOffset(delta) },
             onResetSyncOffset = { viewModel.resetSubtitleSyncOffset() },
             onSelectScaleFactor = { scale -> viewModel.setSubtitleScaleFactor(scale) },
+            onSelectAppearancePreset = { preset -> viewModel.selectSubtitleAppearancePreset(preset) },
             onSearchCustom = { query, season, episode ->
                 viewModel.searchOnlineSubtitles(query, season, episode)
             }
@@ -1440,6 +1457,14 @@ fun TvPlayerScreen(
                 label = "Aspect Ratio: ${formatTvAspectRatioLabel(uiState.aspectRatioMode)}",
                 selected = false,
                 onClick = { viewModel.toggleAspectRatio() }
+            )
+            HorizontalDivider(color = Color.White.copy(alpha = 0.12f))
+            TvCinemaPlaybackSettingsSection(
+                audioSyncOffsetMs = uiState.audioSyncOffsetMs,
+                tvAutoFrameRateEnabled = uiState.tvAutoFrameRateEnabled,
+                onAdjustAudioSyncOffset = { deltaMs -> viewModel.adjustAudioSyncOffsetMs(deltaMs) },
+                onResetAudioSyncOffset = { viewModel.resetAudioSyncOffset() },
+                onToggleTvAutoFrameRate = { enabled -> viewModel.setTvAutoFrameRateEnabled(enabled) }
             )
         }
     }

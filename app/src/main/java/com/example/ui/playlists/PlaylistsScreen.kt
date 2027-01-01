@@ -1,5 +1,6 @@
 package com.example.ui.playlists
 
+import android.content.ActivityNotFoundException
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -72,6 +73,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -102,6 +104,10 @@ import com.example.data.repository.IptvRepository
 import com.example.data.source.IptvCapabilities
 import com.example.data.source.IptvSourcePolicy
 import com.example.data.source.IptvSourceType
+import com.example.data.sync.VaultBackupCrypto
+import com.example.data.sync.VaultBackupManager
+import com.example.data.sync.VaultBackupState
+import com.example.data.sync.VaultRestoreMode
 import com.example.ui.components.SetPlayOutlinedTextField
 import com.example.ui.components.TvModalHost
 import com.example.ui.components.TvRightSideDrawer
@@ -220,6 +226,7 @@ fun PlaylistsScreen(
     val activeAccountInfoStream by viewModel.activeAccountInfoStream.collectAsStateWithLifecycle()
     val syncProgress by viewModel.syncProgress.collectAsStateWithLifecycle()
     val connectionTestState by viewModel.connectionTestState.collectAsStateWithLifecycle()
+    val vaultBackupState by viewModel.vaultBackupState.collectAsStateWithLifecycle()
     val preferredVodLanguage by IptvRepository.preferredVodLanguageFlow.collectAsStateWithLifecycle()
 
     val playerPrefs = remember(context) {
@@ -241,6 +248,63 @@ fun PlaylistsScreen(
     var showAddDialog by remember { mutableStateOf(false) }
     var editingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
     var deletingPlaylist by remember { mutableStateOf<PlaylistEntity?>(null) }
+
+    var pendingExportPassphrase by remember { mutableStateOf<String?>(null) }
+    var pendingImportUri by remember { mutableStateOf<Uri?>(null) }
+    var showExportPassphraseDialog by remember { mutableStateOf(false) }
+    var vaultBackupPickerError by remember { mutableStateOf<String?>(null) }
+
+    val exportVaultLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/octet-stream")
+    ) { uri ->
+        val passphrase = pendingExportPassphrase
+        pendingExportPassphrase = null
+        if (uri != null && !passphrase.isNullOrEmpty()) {
+            vaultBackupPickerError = null
+            viewModel.exportEncryptedVaultToUri(uri, passphrase)
+        }
+    }
+
+    val importVaultLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vaultBackupPickerError = null
+            pendingImportUri = uri
+        }
+    }
+
+    val launchSafeImportPicker: () -> Unit = {
+        vaultBackupPickerError = null
+        viewModel.resetVaultBackupState()
+        runCatching {
+            importVaultLauncher.launch(arrayOf("*/*"))
+        }.onFailure { err ->
+            vaultBackupPickerError = if (err is ActivityNotFoundException) {
+                "No file picker available on this TV. Use Phone ↔ TV Sync v3 to transfer your vault."
+            } else {
+                err.message?.takeIf { it.isNotBlank() }
+                    ?: "No file picker available on this TV. Use Phone ↔ TV Sync v3 to transfer your vault."
+            }
+        }
+    }
+
+    val launchSafeExportPicker: (String) -> Unit = { passphrase ->
+        vaultBackupPickerError = null
+        viewModel.resetVaultBackupState()
+        pendingExportPassphrase = passphrase
+        runCatching {
+            exportVaultLauncher.launch(VaultBackupManager.defaultBackupFileName())
+        }.onFailure { err ->
+            pendingExportPassphrase = null
+            vaultBackupPickerError = if (err is ActivityNotFoundException) {
+                "No file picker available on this TV. Use Phone ↔ TV Sync v3 to transfer your vault."
+            } else {
+                err.message?.takeIf { it.isNotBlank() }
+                    ?: "No file picker available on this TV. Use Phone ↔ TV Sync v3 to transfer your vault."
+            }
+        }
+    }
 
     Box(
         modifier = modifier
@@ -484,6 +548,18 @@ fun PlaylistsScreen(
                 },
                 onClearConnectionTest = {
                     viewModel.clearConnectionTestState()
+                },
+                vaultBackupState = vaultBackupState,
+                vaultBackupPickerError = vaultBackupPickerError,
+                onStartExportVault = {
+                    vaultBackupPickerError = null
+                    viewModel.resetVaultBackupState()
+                    showExportPassphraseDialog = true
+                },
+                onStartImportVault = launchSafeImportPicker,
+                onDismissVaultBackupStatus = {
+                    vaultBackupPickerError = null
+                    viewModel.resetVaultBackupState()
                 }
             )
         } else {
@@ -606,6 +682,25 @@ fun PlaylistsScreen(
                         onToggleBackgroundLiveAudio = { enabled ->
                             PlayerTrackManager.setBackgroundLiveAudioEnabled(playerPrefs, enabled)
                             backgroundLiveAudioEnabled = enabled
+                        }
+                    )
+                }
+
+                // 3.7 Encrypted Vault Backup & Restore (Phone + Android TV, zero-permission SAF)
+                item(key = "vault_backup_card") {
+                    VaultBackupCard(
+                        state = vaultBackupState,
+                        pickerError = vaultBackupPickerError,
+                        isTvEdition = isTvEdition,
+                        onExportClick = {
+                            vaultBackupPickerError = null
+                            viewModel.resetVaultBackupState()
+                            showExportPassphraseDialog = true
+                        },
+                        onImportClick = launchSafeImportPicker,
+                        onDismissStatus = {
+                            vaultBackupPickerError = null
+                            viewModel.resetVaultBackupState()
                         }
                     )
                 }
@@ -749,6 +844,32 @@ fun PlaylistsScreen(
             onDismiss = {
                 viewModel.clearConnectionTestState()
                 editingPlaylist = null
+            }
+        )
+    }
+
+    // Encrypted Vault Export Passphrase Modal
+    if (showExportPassphraseDialog) {
+        VaultBackupPassphraseDialog(
+            isExport = true,
+            isTvEdition = isTvEdition,
+            onDismiss = { showExportPassphraseDialog = false },
+            onConfirm = { passphrase, _ ->
+                showExportPassphraseDialog = false
+                launchSafeExportPicker(passphrase)
+            }
+        )
+    }
+
+    // Encrypted Vault Import Passphrase & Restore Mode Modal
+    pendingImportUri?.let { importUri ->
+        VaultBackupPassphraseDialog(
+            isExport = false,
+            isTvEdition = isTvEdition,
+            onDismiss = { pendingImportUri = null },
+            onConfirm = { passphrase, restoreMode ->
+                pendingImportUri = null
+                viewModel.importEncryptedVaultFromUri(importUri, passphrase, restoreMode)
             }
         )
     }
@@ -1491,7 +1612,12 @@ fun EmptyAccountOnboardingView(
     onSelectBufferProfile: (BufferProfile) -> Unit = {},
     onOpenTvBufferDrawer: () -> Unit = {},
     backgroundLiveAudioEnabled: Boolean = false,
-    onToggleBackgroundLiveAudio: (Boolean) -> Unit = {}
+    onToggleBackgroundLiveAudio: (Boolean) -> Unit = {},
+    vaultBackupState: VaultBackupState = VaultBackupState.Idle,
+    vaultBackupPickerError: String? = null,
+    onStartExportVault: () -> Unit = {},
+    onStartImportVault: () -> Unit = {},
+    onDismissVaultBackupStatus: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedFormat by remember { mutableStateOf(IptvSourceType.XTREAM) }
@@ -1842,6 +1968,18 @@ fun EmptyAccountOnboardingView(
                 onOpenTvBufferDrawer = onOpenTvBufferDrawer,
                 backgroundLiveAudioEnabled = backgroundLiveAudioEnabled,
                 onToggleBackgroundLiveAudio = onToggleBackgroundLiveAudio
+            )
+        }
+
+        item(key = "vault_backup_card") {
+            Spacer(modifier = Modifier.height(14.dp))
+            VaultBackupCard(
+                state = vaultBackupState,
+                pickerError = vaultBackupPickerError,
+                isTvEdition = isTvEdition,
+                onExportClick = onStartExportVault,
+                onImportClick = onStartImportVault,
+                onDismissStatus = onDismissVaultBackupStatus
             )
         }
 
@@ -3197,5 +3335,651 @@ internal fun PlaybackBufferProfileDrawerOptions(
         }
     }
 }
+
+@Composable
+private fun VaultBackupCard(
+    state: VaultBackupState,
+    pickerError: String?,
+    isTvEdition: Boolean,
+    onExportClick: () -> Unit,
+    onImportClick: () -> Unit,
+    onDismissStatus: () -> Unit
+) {
+    val isBusy = state is VaultBackupState.Busy
+    Card(
+        colors = CardDefaults.cardColors(containerColor = CinemaSurface),
+        shape = RoundedCornerShape(16.dp),
+        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.28f)),
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("vault_backup_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(NeonCyan.copy(alpha = 0.14f))
+                        .border(1.dp, NeonCyan.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Lock,
+                        contentDescription = "Encrypted Vault Backup",
+                        tint = NeonCyan,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Encrypted Vault Backup & Restore",
+                        color = TextPrimary,
+                        fontSize = if (isTvEdition) 16.sp else 15.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Export or restore your sources, favorites, watch progress & clubs as an AES-256 .setplay file.",
+                        color = TextSecondary,
+                        fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp,
+                        lineHeight = if (isTvEdition) 20.sp else 17.sp
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (isTvEdition) {
+                    Surface(
+                        color = if (isBusy) CinemaSurfaceElevated else NeonCyan,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = { if (!isBusy) onExportClick() }
+                            )
+                            .testTag("vault_backup_export_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Lock,
+                                contentDescription = null,
+                                tint = if (isBusy) TextMuted else Color.Black,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Export Backup",
+                                color = if (isBusy) TextMuted else Color.Black,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.ExtraBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Surface(
+                        color = CinemaSurfaceElevated,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.55f)),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .tvFocusableAction(
+                                accentColor = AmberGold,
+                                shape = RoundedCornerShape(12.dp),
+                                onClick = { if (!isBusy) onImportClick() }
+                            )
+                            .testTag("vault_backup_import_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = if (isBusy) TextMuted else NeonCyan,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Import Backup",
+                                color = if (isBusy) TextMuted else TextPrimary,
+                                fontSize = TV_MIN_BODY_SP.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    Button(
+                        onClick = onExportClick,
+                        enabled = !isBusy,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = NeonCyan,
+                            contentColor = Color.Black
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("vault_backup_export_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Lock,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Export Backup",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = onImportClick,
+                        enabled = !isBusy,
+                        border = BorderStroke(1.dp, NeonCyan.copy(alpha = 0.60f)),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .heightIn(min = 48.dp)
+                            .testTag("vault_backup_import_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.FolderOpen,
+                            contentDescription = null,
+                            tint = NeonCyan,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "Import Backup",
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            // Inline status / summary feedback banner
+            if (!pickerError.isNullOrBlank()) {
+                VaultBackupStatusBanner(
+                    isSuccess = false,
+                    title = pickerError,
+                    detail = null,
+                    isTvEdition = isTvEdition,
+                    onDismiss = onDismissStatus
+                )
+            } else {
+                when (state) {
+                    is VaultBackupState.Idle -> Unit
+                    is VaultBackupState.Busy -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(CinemaSurfaceElevated)
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            CircularProgressIndicator(
+                                color = NeonCyan,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = state.label,
+                                color = TextPrimary,
+                                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    is VaultBackupState.Success -> {
+                        val s = state.summary
+                        val breakdown = "${s.sourcesCount} sources • ${s.favoritesCount} favorites • " +
+                            "${s.watchProgressCount} resume points • ${s.favoriteTeamsCount} clubs"
+                        VaultBackupStatusBanner(
+                            isSuccess = true,
+                            title = state.message,
+                            detail = breakdown,
+                            isTvEdition = isTvEdition,
+                            onDismiss = onDismissStatus
+                        )
+                    }
+                    is VaultBackupState.Error -> {
+                        VaultBackupStatusBanner(
+                            isSuccess = false,
+                            title = state.message,
+                            detail = null,
+                            isTvEdition = isTvEdition,
+                            onDismiss = onDismissStatus
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VaultBackupStatusBanner(
+    isSuccess: Boolean,
+    title: String,
+    detail: String?,
+    isTvEdition: Boolean,
+    onDismiss: () -> Unit
+) {
+    val accent = if (isSuccess) CatchupGreen else LiveRed
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(accent.copy(alpha = 0.14f))
+            .border(1.dp, accent.copy(alpha = 0.42f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            imageVector = if (isSuccess) Icons.Default.CheckCircle else Icons.Default.ErrorOutline,
+            contentDescription = if (isSuccess) "Backup succeeded" else "Backup error",
+            tint = accent,
+            modifier = Modifier.size(18.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 12.5.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            if (!detail.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(2.dp))
+                Text(
+                    text = detail,
+                    color = TextSecondary,
+                    fontSize = if (isTvEdition) 13.sp else 11.5.sp
+                )
+            }
+        }
+        TextButton(
+            onClick = onDismiss,
+            modifier = Modifier.minimumInteractiveComponentSize()
+        ) {
+            Text(
+                text = "Dismiss",
+                color = accent,
+                fontSize = if (isTvEdition) 13.sp else 12.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
+@Composable
+private fun VaultBackupPassphraseDialog(
+    isExport: Boolean,
+    isTvEdition: Boolean,
+    onDismiss: () -> Unit,
+    onConfirm: (passphrase: String, restoreMode: VaultRestoreMode) -> Unit
+) {
+    var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
+    var restoreMode by remember { mutableStateOf(VaultRestoreMode.MERGE) }
+
+    val minLen = VaultBackupCrypto.MIN_PASSPHRASE_LENGTH
+    val validationError = when {
+        isExport && passphrase.isNotEmpty() && passphrase.length < minLen ->
+            "Passphrase must be at least $minLen characters."
+        isExport && confirmPassphrase.isNotEmpty() && passphrase != confirmPassphrase ->
+            "Passphrases do not match."
+        else -> null
+    }
+    val canSubmit = if (isExport) {
+        passphrase.length >= minLen && passphrase == confirmPassphrase
+    } else {
+        passphrase.isNotEmpty()
+    }
+
+    val title = if (isExport) "Protect Your Vault Backup" else "Unlock Vault Backup"
+    val subtitle = if (isExport) {
+        "Choose a passphrase to encrypt your .setplay file with AES-256."
+    } else {
+        "Enter the passphrase used when this .setplay backup was created."
+    }
+    val primaryActionLabel = if (isExport) "Choose Save Location" else "Restore Vault"
+
+    val dialogBody: @Composable () -> Unit = {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("vault_backup_passphrase_dialog"),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(
+                text = subtitle,
+                color = TextSecondary,
+                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 13.sp,
+                lineHeight = if (isTvEdition) 20.sp else 18.sp
+            )
+
+            OutlinedTextField(
+                value = passphrase,
+                onValueChange = { passphrase = it },
+                label = { Text("Passphrase (min $minLen chars)") },
+                singleLine = true,
+                visualTransformation = if (showPassphrase) {
+                    VisualTransformation.None
+                } else {
+                    PasswordVisualTransformation()
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = if (isExport) ImeAction.Next else ImeAction.Done
+                ),
+                trailingIcon = {
+                    IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                        Icon(
+                            imageVector = if (showPassphrase) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                            contentDescription = if (showPassphrase) "Hide passphrase" else "Show passphrase",
+                            tint = TextSecondary
+                        )
+                    }
+                },
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = NeonCyan,
+                    unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                    focusedTextColor = TextPrimary,
+                    unfocusedTextColor = TextPrimary,
+                    focusedLabelColor = NeonCyan,
+                    unfocusedLabelColor = TextSecondary
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("vault_backup_passphrase_input")
+            )
+
+            if (isExport) {
+                OutlinedTextField(
+                    value = confirmPassphrase,
+                    onValueChange = { confirmPassphrase = it },
+                    label = { Text("Confirm Passphrase") },
+                    singleLine = true,
+                    visualTransformation = if (showPassphrase) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Password,
+                        imeAction = ImeAction.Done
+                    ),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NeonCyan,
+                        unfocusedBorderColor = Color.White.copy(alpha = 0.25f),
+                        focusedTextColor = TextPrimary,
+                        unfocusedTextColor = TextPrimary,
+                        focusedLabelColor = NeonCyan,
+                        unfocusedLabelColor = TextSecondary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("vault_backup_confirm_input")
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Restore Mode",
+                        color = TextPrimary,
+                        fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        VaultRestoreModeChip(
+                            label = "Merge",
+                            selected = restoreMode == VaultRestoreMode.MERGE,
+                            accent = NeonCyan,
+                            isTvEdition = isTvEdition,
+                            onClick = { restoreMode = VaultRestoreMode.MERGE },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("vault_restore_mode_merge_chip")
+                        )
+                        VaultRestoreModeChip(
+                            label = "Replace",
+                            selected = restoreMode == VaultRestoreMode.REPLACE,
+                            accent = LiveRed,
+                            isTvEdition = isTvEdition,
+                            onClick = { restoreMode = VaultRestoreMode.REPLACE },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("vault_restore_mode_replace_chip")
+                        )
+                    }
+                    if (restoreMode == VaultRestoreMode.REPLACE) {
+                        Text(
+                            text = "Warning: Replace clears existing XTREAM/M3U URL sources and followed clubs before restoring this backup.",
+                            color = AmberGold,
+                            fontSize = if (isTvEdition) 13.sp else 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    } else {
+                        Text(
+                            text = "Merge keeps your existing sources, favorites, and clubs while adding everything from the backup.",
+                            color = TextMuted,
+                            fontSize = if (isTvEdition) 13.sp else 11.5.sp,
+                            lineHeight = 16.sp
+                        )
+                    }
+                }
+            }
+
+            if (validationError != null) {
+                Text(
+                    text = validationError,
+                    color = LiveRed,
+                    fontSize = if (isTvEdition) 13.sp else 12.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        }
+    }
+
+    if (isTvEdition) {
+        val cancelFocusRequester = remember { FocusRequester() }
+        TvModalHost(
+            visible = true,
+            title = title,
+            subtitle = if (isExport) "Encrypted .setplay Export" else "Encrypted .setplay Restore",
+            maxWidthDp = 560.dp,
+            allowVerticalScroll = true,
+            initialFocusRequester = cancelFocusRequester,
+            modalTestTag = "tv_vault_backup_modal",
+            onDismiss = onDismiss
+        ) {
+            dialogBody()
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    color = CinemaSurfaceElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.22f)),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .focusRequester(cancelFocusRequester)
+                        .tvFocusableAction(
+                            accentColor = AmberGold,
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = onDismiss
+                        )
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    ) {
+                        Text(
+                            text = "Cancel",
+                            color = TextPrimary,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                Surface(
+                    color = if (canSubmit) NeonCyan else CinemaSurfaceElevated,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .height(48.dp)
+                        .tvFocusableAction(
+                            accentColor = AmberGold,
+                            shape = RoundedCornerShape(12.dp),
+                            onClick = { if (canSubmit) onConfirm(passphrase, restoreMode) }
+                        )
+                        .testTag("vault_backup_confirm_btn")
+                ) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier.padding(horizontal = 20.dp)
+                    ) {
+                        Text(
+                            text = primaryActionLabel,
+                            color = if (canSubmit) Color.Black else TextMuted,
+                            fontSize = TV_MIN_BODY_SP.sp,
+                            fontWeight = FontWeight.ExtraBold
+                        )
+                    }
+                }
+            }
+        }
+    } else {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            containerColor = CinemaSurface,
+            title = {
+                Text(
+                    text = title,
+                    color = TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = dialogBody,
+            confirmButton = {
+                Button(
+                    onClick = { onConfirm(passphrase, restoreMode) },
+                    enabled = canSubmit,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = NeonCyan,
+                        contentColor = Color.Black
+                    ),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("vault_backup_confirm_btn")
+                ) {
+                    Text(primaryActionLabel, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.minimumInteractiveComponentSize()
+                ) {
+                    Text("Cancel", color = TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun VaultRestoreModeChip(
+    label: String,
+    selected: Boolean,
+    accent: Color,
+    isTvEdition: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(10.dp)
+    val baseModifier = modifier
+        .heightIn(min = 48.dp)
+        .clip(shape)
+        .then(
+            if (isTvEdition) {
+                Modifier.tvFocusableAction(
+                    accentColor = AmberGold,
+                    shape = shape,
+                    onClick = onClick
+                )
+            } else {
+                Modifier.clickable(onClick = onClick)
+            }
+        )
+
+    Surface(
+        color = if (selected) accent.copy(alpha = 0.18f) else CinemaSurfaceElevated,
+        shape = shape,
+        border = BorderStroke(
+            width = if (selected) 1.5.dp else 1.dp,
+            color = if (selected) accent else Color.White.copy(alpha = 0.18f)
+        ),
+        modifier = baseModifier
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (selected) accent else TextSecondary,
+                fontSize = if (isTvEdition) TV_MIN_BODY_SP.sp else 13.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+    }
+}
+
 
 

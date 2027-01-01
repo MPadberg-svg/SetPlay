@@ -9,6 +9,26 @@ import androidx.media3.common.Tracks
 import com.example.ui.player.BufferProfile
 import com.example.ui.player.TrackItem
 import java.util.Locale
+import kotlin.math.round
+
+enum class SubtitleAppearancePreset(
+    val id: String,
+    val label: String,
+    val textColorArgb: Int,
+    val backgroundColorArgb: Int,
+    val edgeColorArgb: Int
+) {
+    CLASSIC("classic", "Classic", 0xFFFFFFFF.toInt(), 0x00000000, 0xFF000000.toInt()),
+    CINEMA_YELLOW("cinema_yellow", "Cinema Yellow", 0xFFFFE066.toInt(), 0x00000000, 0xFF000000.toInt()),
+    HIGH_CONTRAST("high_contrast", "High Contrast", 0xFFFFFFFF.toInt(), 0xCC000000.toInt(), 0xFF000000.toInt());
+
+    companion object {
+        fun fromId(id: String?): SubtitleAppearancePreset {
+            val normalized = id?.trim()?.lowercase(Locale.ROOT)
+            return entries.firstOrNull { it.id == normalized } ?: CLASSIC
+        }
+    }
+}
 
 data class TrackPreferences(
     val preferredAudioLanguage: String? = null,
@@ -58,10 +78,16 @@ object PlayerTrackManager {
     const val KEY_LIVE_BUFFER_PROFILE = "live_buffer_profile"
     const val KEY_BACKGROUND_LIVE_AUDIO_ENABLED = "background_live_audio_enabled"
     const val KEY_SUBTITLE_SCALE_FACTOR = "subtitle_scale_factor"
+    const val KEY_SUBTITLE_APPEARANCE_PRESET = "subtitle_appearance_preset"
+    const val KEY_TV_AUTO_FRAME_RATE_ENABLED = "tv_auto_frame_rate_enabled"
 
     const val DEFAULT_SUBTITLE_SCALE = 1.0f
     const val MIN_SUBTITLE_SCALE = 0.75f
     const val MAX_SUBTITLE_SCALE = 1.75f
+
+    const val AUDIO_SYNC_OFFSET_MIN_MS = -500
+    const val AUDIO_SYNC_OFFSET_MAX_MS = 500
+    const val AUDIO_SYNC_OFFSET_STEP_MS = 50
 
     const val UNKNOWN_LANGUAGE_LABEL = "Unknown language"
 
@@ -179,6 +205,39 @@ object PlayerTrackManager {
         val clamped = scale.coerceIn(MIN_SUBTITLE_SCALE, MAX_SUBTITLE_SCALE)
         playerPrefs.edit().putFloat(KEY_SUBTITLE_SCALE_FACTOR, clamped).apply()
         return clamped
+    }
+
+    fun clampAudioSyncOffsetMs(offsetMs: Int): Int {
+        val clamped = offsetMs.coerceIn(AUDIO_SYNC_OFFSET_MIN_MS, AUDIO_SYNC_OFFSET_MAX_MS)
+        val steps = round(clamped.toDouble() / AUDIO_SYNC_OFFSET_STEP_MS.toDouble()).toInt()
+        return (steps * AUDIO_SYNC_OFFSET_STEP_MS).coerceIn(AUDIO_SYNC_OFFSET_MIN_MS, AUDIO_SYNC_OFFSET_MAX_MS)
+    }
+
+    fun formatAudioSyncOffsetLabel(offsetMs: Int): String = when {
+        offsetMs > 0 -> "+$offsetMs ms"
+        offsetMs < 0 -> "$offsetMs ms"
+        else -> "0 ms"
+    }
+
+    fun readSubtitleAppearancePreset(prefs: SharedPreferences): SubtitleAppearancePreset {
+        return SubtitleAppearancePreset.fromId(prefs.getString(KEY_SUBTITLE_APPEARANCE_PRESET, null))
+    }
+
+    fun saveSubtitleAppearancePreset(
+        prefs: SharedPreferences,
+        preset: SubtitleAppearancePreset
+    ): SubtitleAppearancePreset {
+        prefs.edit().putString(KEY_SUBTITLE_APPEARANCE_PRESET, preset.id).apply()
+        return preset
+    }
+
+    fun readTvAutoFrameRateEnabled(prefs: SharedPreferences): Boolean {
+        return prefs.getBoolean(KEY_TV_AUTO_FRAME_RATE_ENABLED, false)
+    }
+
+    fun saveTvAutoFrameRateEnabled(prefs: SharedPreferences, enabled: Boolean): Boolean {
+        prefs.edit().putBoolean(KEY_TV_AUTO_FRAME_RATE_ENABLED, enabled).apply()
+        return enabled
     }
 
     /**

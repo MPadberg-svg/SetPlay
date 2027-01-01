@@ -51,6 +51,7 @@ import com.example.player.core.PlaybackRecoveryAction
 import com.example.player.core.PlaybackService
 import com.example.player.core.PlayerTrackManager
 import com.example.player.core.StreamUrlBuilder
+import com.example.player.core.SubtitleAppearancePreset
 import com.example.ui.player.phone.GestureZones
 import com.example.ui.player.phone.HoldSpeedGestureController
 import com.example.util.BouquetArchetype
@@ -386,6 +387,9 @@ data class PlayerUiState(
     val resolvedMediaQuery: ResolvedMediaQuery? = null,
     val subtitleSyncOffsetMs: Long = 0L,
     val subtitleScaleFactor: Float = 1.0f,
+    val subtitleAppearancePreset: SubtitleAppearancePreset = SubtitleAppearancePreset.CLASSIC,
+    val audioSyncOffsetMs: Int = 0,
+    val tvAutoFrameRateEnabled: Boolean = false,
     val showSubtitleLanguagePrompt: Boolean = false,
     val subtitlePromptRemainingSeconds: Int = 12,
     val preferredAudioLanguageCode: String? = null,
@@ -1041,13 +1045,20 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         val persistedPrefs = PlayerTrackManager.readTrackPreferences(playerPrefs, subtitlePrefs)
         val persistedBuffer = PlayerTrackManager.readBufferProfile(playerPrefs)
         val persistedSubtitleScale = PlayerTrackManager.readSubtitleScaleFactor(playerPrefs)
+        val persistedSubtitlePreset = PlayerTrackManager.readSubtitleAppearancePreset(playerPrefs)
+        val persistedTvAfr = PlayerTrackManager.readTvAutoFrameRateEnabled(playerPrefs)
         _uiState.value = _uiState.value.copy(
             preferredAudioLanguageCode = persistedPrefs.preferredAudioLanguage,
             lastSelectedSubtitleLanguageCode = persistedPrefs.preferredSubtitleLanguage,
             subtitlesEnabled = persistedPrefs.subtitlesEnabled,
             bufferProfile = persistedBuffer,
-            subtitleScaleFactor = persistedSubtitleScale
+            subtitleScaleFactor = persistedSubtitleScale,
+            subtitleAppearancePreset = persistedSubtitlePreset,
+            tvAutoFrameRateEnabled = persistedTvAfr
         )
+        if (EditionResolver.resolveEdition(getApplication()) == SetPlayEdition.TV) {
+            PlaybackEngine.setTvAutoFrameRateEnabled(persistedTvAfr)
+        }
         syncInitialSystemVolume()
     }
 
@@ -1161,6 +1172,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             durationMs = resolvedDurationMs,
             bufferedPositionMs = 0L
         )
+        PlaybackEngine.setAudioSyncOffsetMs(0)
         _uiState.value = _uiState.value.copy(
             currentStream = effectiveStream,
             previousStream = previous,
@@ -1210,6 +1222,7 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
             onlineSubtitleStatusMessage = null,
             resolvedMediaQuery = null,
             subtitleSyncOffsetMs = 0L,
+            audioSyncOffsetMs = 0,
             showSubtitleLanguagePrompt = !isLiveStream,
             subtitlePromptRemainingSeconds = SUBTITLE_PROMPT_AUTO_HIDE_SECONDS,
             preferredAudioLanguageCode = persistedTrackPrefs.preferredAudioLanguage,
@@ -2151,6 +2164,28 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
 
     fun resetSubtitleScaleFactor() {
         setSubtitleScaleFactor(PlayerTrackManager.DEFAULT_SUBTITLE_SCALE)
+    }
+
+    fun selectSubtitleAppearancePreset(preset: SubtitleAppearancePreset) {
+        val saved = PlayerTrackManager.saveSubtitleAppearancePreset(playerPrefs, preset)
+        _uiState.value = _uiState.value.copy(subtitleAppearancePreset = saved)
+    }
+
+    fun adjustAudioSyncOffsetMs(deltaMs: Int) {
+        val target = PlayerTrackManager.clampAudioSyncOffsetMs(_uiState.value.audioSyncOffsetMs + deltaMs)
+        _uiState.value = _uiState.value.copy(audioSyncOffsetMs = target)
+        PlaybackEngine.setAudioSyncOffsetMs(target)
+    }
+
+    fun resetAudioSyncOffset() {
+        _uiState.value = _uiState.value.copy(audioSyncOffsetMs = 0)
+        PlaybackEngine.setAudioSyncOffsetMs(0)
+    }
+
+    fun setTvAutoFrameRateEnabled(enabled: Boolean) {
+        val saved = PlayerTrackManager.saveTvAutoFrameRateEnabled(playerPrefs, enabled)
+        _uiState.value = _uiState.value.copy(tvAutoFrameRateEnabled = saved)
+        PlaybackEngine.setTvAutoFrameRateEnabled(saved)
     }
 
     /**

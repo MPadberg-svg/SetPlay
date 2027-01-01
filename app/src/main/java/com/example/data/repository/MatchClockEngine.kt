@@ -288,6 +288,24 @@ object MatchClockEngine {
             }
         }
 
+        // Stale-live guard: when upstream reports LIVE without an explicit minute digit and kickoff
+        // was over 3.5 hours ago, never fabricate a 1st-half 15' clock.
+        if (match.status == MatchStatus.LIVE &&
+            match.kickoffEpochMs > 0L &&
+            (nowEpochMs - match.kickoffEpochMs) > 210L * 60_000L
+        ) {
+            return MatchClockAnchor(
+                matchId = match.matchId,
+                phase = MatchPeriodPhase.SECOND_HALF_STOPPAGE,
+                periodStartEpochMs = nowEpochMs - 60_000L,
+                verifiedMinuteAtSync = 90,
+                verifiedAtEpochMs = nowEpochMs,
+                officialAddedMinutes = 1,
+                providerName = resolvedProvider,
+                providerAuthorityRank = authorityRank
+            )
+        }
+
         // Fallback when upstream says LIVE / 1H / 2H without an explicit minute integer:
         // Anchor against kickoffEpochMs if known and realistic, without inventing HT or FT transitions.
         val isExplicit2H = upperBadge.contains("2H")

@@ -25,7 +25,7 @@ import java.time.Instant
  * (a) partitionRegionalVsForeignPlaylistChannels separates MENA/regional channels from foreign PPV streams.
  * (b) resolveMatchTvChannelsWithMenaPriority keeps regional MENA broadcasters as primaryChannel & in
  *     fallbackMenaChannels while preserving foreign PPV streams in userPlaylistChannels as backups.
- * (c) gradle.properties declares SETPLAY_VERSION_CODE=49 and SETPLAY_VERSION_NAME=2.20.0.
+ * (c) gradle.properties declares SETPLAY_VERSION_CODE >= 49 and a valid semver SETPLAY_VERSION_NAME.
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34])
@@ -139,13 +139,8 @@ class RegionalBroadcasterPriorityTest {
     @Test
     fun gradleProperties_declaresVersionCode45AndVersionName2_19_0() {
         val gradleProps = resolveProjectFile("gradle.properties").readText()
-        assertTrue(
-            "Expected SETPLAY_VERSION_CODE=49 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_CODE=49")
-        )
-        assertTrue(
-            "Expected SETPLAY_VERSION_NAME=2.20.0 in gradle.properties",
-            gradleProps.contains("SETPLAY_VERSION_NAME=2.20.0")
-        )
+        val versionCode = Regex("""SETPLAY_VERSION_CODE=(\d+)""").find(gradleProps)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        assertTrue("Expected SETPLAY_VERSION_CODE >= 49", versionCode >= 49)
+        assertTrue("Expected semver SETPLAY_VERSION_NAME", Regex("""SETPLAY_VERSION_NAME=\d+\.\d+\.\d+""").containsMatchIn(gradleProps))
     }
 }

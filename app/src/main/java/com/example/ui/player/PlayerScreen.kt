@@ -159,7 +159,10 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
+import com.example.player.core.PlayerTrackManager
+import com.example.player.core.SubtitleAppearancePreset
 import coil.compose.AsyncImage
 import com.example.data.model.PlaylistEntity
 import com.example.data.model.StreamEntity
@@ -195,7 +198,9 @@ import com.example.ui.theme.AmberGold
 import com.example.ui.theme.DarkGraphite
 import com.example.ui.theme.LiveRed
 import com.example.ui.theme.PaleGold
+import com.example.ui.theme.TV_MIN_BODY_SP
 import com.example.ui.theme.TabularNumeralTextStyle
+import com.example.ui.theme.tvFocusableAction
 import com.example.ui.components.FramelessChannelLogo
 import com.example.ui.viewmodel.LiveGoalAlertEvent
 import com.example.util.BouquetArchetype
@@ -487,6 +492,7 @@ fun PlayerScreen(
                     subtitleView?.setFractionalTextSize(
                         androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
                     )
+                    subtitleView?.setStyle(uiState.subtitleAppearancePreset.toCaptionStyleCompat())
                 }
             },
             update = { playerView ->
@@ -500,6 +506,7 @@ fun PlayerScreen(
                 playerView.subtitleView?.setFractionalTextSize(
                     androidx.media3.ui.SubtitleView.DEFAULT_TEXT_SIZE_FRACTION * uiState.subtitleScaleFactor
                 )
+                playerView.subtitleView?.setStyle(uiState.subtitleAppearancePreset.toCaptionStyleCompat())
             },
             onRelease = { playerView ->
                 playerView.player = null
@@ -756,22 +763,23 @@ fun PlayerScreen(
                     .padding(start = 24.dp, end = subtitleEndPad, bottom = effectiveSubtitleBottomPad)
                     .testTag("player_active_subtitle_overlay")
             ) {
+                val preset = uiState.subtitleAppearancePreset
                 Surface(
-                    color = Color(0xB3000000),
+                    color = Color(preset.backgroundColorArgb),
                     shape = RoundedCornerShape(6.dp)
                 ) {
                     Text(
                         text = uiState.currentSubtitleText!!,
-                        color = Color.White,
+                        color = Color(preset.textColorArgb),
                         fontSize = (19f * uiState.subtitleScaleFactor).sp,
                         lineHeight = (25f * uiState.subtitleScaleFactor).sp,
                         fontWeight = FontWeight.Medium,
                         textAlign = TextAlign.Center,
                         style = TextStyle(
                             shadow = Shadow(
-                                color = Color.Black,
+                                color = Color(preset.edgeColorArgb),
                                 offset = Offset(0f, 1.5f),
-                                blurRadius = 4f
+                                blurRadius = if (preset == SubtitleAppearancePreset.HIGH_CONTRAST) 2f else 5f
                             )
                         ),
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
@@ -1826,6 +1834,9 @@ fun PlayerScreen(
                         },
                         onSelectScaleFactor = { scale ->
                             viewModel.setSubtitleScaleFactor(scale)
+                        },
+                        onSelectAppearancePreset = { preset ->
+                            viewModel.selectSubtitleAppearancePreset(preset)
                         }
                     )
                 }
@@ -2102,6 +2113,13 @@ fun PlayerScreen(
                         onActivateTouchLock = {
                             activePhonePanel = PhonePanel.NONE
                             viewModel.toggleTouchLock()
+                        },
+                        audioSyncOffsetMs = uiState.audioSyncOffsetMs,
+                        onAdjustAudioSyncOffset = { deltaMs ->
+                            viewModel.adjustAudioSyncOffsetMs(deltaMs)
+                        },
+                        onResetAudioSyncOffset = {
+                            viewModel.resetAudioSyncOffset()
                         }
                     )
                 }
@@ -3288,6 +3306,181 @@ private fun PhoneChannelSourceRow(
         }
     }
 }
+
+@OptIn(UnstableApi::class)
+internal fun SubtitleAppearancePreset.toCaptionStyleCompat(): CaptionStyleCompat {
+    val edgeType = if (this == SubtitleAppearancePreset.HIGH_CONTRAST) {
+        CaptionStyleCompat.EDGE_TYPE_NONE
+    } else {
+        CaptionStyleCompat.EDGE_TYPE_OUTLINE
+    }
+    return CaptionStyleCompat(
+        textColorArgb,
+        backgroundColorArgb,
+        android.graphics.Color.TRANSPARENT,
+        edgeType,
+        edgeColorArgb,
+        null
+    )
+}
+
+/**
+ * D-Pad focusable Android TV Cinema Playback Settings controls for Audio Sync Offset
+ * (`-500ms..+500ms` in `50ms` steps) and Auto Frame Rate (`Match Content Frame Rate`).
+ */
+@Composable
+fun TvCinemaPlaybackSettingsSection(
+    audioSyncOffsetMs: Int,
+    tvAutoFrameRateEnabled: Boolean,
+    onAdjustAudioSyncOffset: (Int) -> Unit,
+    onResetAudioSyncOffset: () -> Unit,
+    onToggleTvAutoFrameRate: (Boolean) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        // Audio Sync Offset Stepper (D-Pad focusable)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .testTag("tv_audio_sync_controls"),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Audio Sync",
+                color = PaleGold,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = FontWeight.Bold
+            )
+            val isNonZero = audioSyncOffsetMs != 0
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TvCinemaActionChip(
+                    label = "-50ms",
+                    selected = false,
+                    onClick = { onAdjustAudioSyncOffset(-PlayerTrackManager.AUDIO_SYNC_OFFSET_STEP_MS) },
+                    modifier = Modifier.weight(1f)
+                )
+                TvCinemaActionChip(
+                    label = PlayerTrackManager.formatAudioSyncOffsetLabel(audioSyncOffsetMs),
+                    selected = isNonZero,
+                    onClick = { if (isNonZero) onResetAudioSyncOffset() },
+                    modifier = Modifier.weight(1.1f)
+                )
+                TvCinemaActionChip(
+                    label = "+50ms",
+                    selected = false,
+                    onClick = { onAdjustAudioSyncOffset(PlayerTrackManager.AUDIO_SYNC_OFFSET_STEP_MS) },
+                    modifier = Modifier.weight(1f)
+                )
+                if (isNonZero) {
+                    TvCinemaActionChip(
+                        label = "Reset",
+                        selected = false,
+                        onClick = onResetAudioSyncOffset,
+                        modifier = Modifier.weight(0.9f)
+                    )
+                }
+            }
+        }
+
+        // Android TV Auto Frame Rate (AFR) Toggle (D-Pad focusable)
+        Surface(
+            color = if (tvAutoFrameRateEnabled) AmberGold.copy(alpha = 0.16f) else PlayerSheetCardBg,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (tvAutoFrameRateEnabled) AmberGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 48.dp)
+                .tvFocusableAction(
+                    accentColor = AmberGold,
+                    shape = RoundedCornerShape(12.dp),
+                    onClick = { onToggleTvAutoFrameRate(!tvAutoFrameRateEnabled) }
+                )
+                .testTag("tv_afr_toggle")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Match Content Frame Rate",
+                        color = PlayerTextPrimary,
+                        fontSize = TV_MIN_BODY_SP.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (tvAutoFrameRateEnabled) {
+                            "Enabled (seamless TV refresh rate matching)"
+                        } else {
+                            "Off (default TV refresh rate)"
+                        },
+                        color = PlayerTextSecondary,
+                        fontSize = 13.sp
+                    )
+                }
+                Text(
+                    text = if (tvAutoFrameRateEnabled) "ON" else "OFF",
+                    color = if (tvAutoFrameRateEnabled) AmberGold else PlayerTextSecondary,
+                    fontSize = TV_MIN_BODY_SP.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TvCinemaActionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val shape = RoundedCornerShape(10.dp)
+    Surface(
+        color = if (selected) AmberGold.copy(alpha = 0.22f) else PlayerSheetCardBg,
+        shape = shape,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (selected) AmberGold else Color.White.copy(alpha = 0.16f)
+        ),
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .tvFocusableAction(
+                accentColor = AmberGold,
+                shape = shape,
+                onClick = onClick
+            )
+    ) {
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+        ) {
+            Text(
+                text = label,
+                color = if (selected) AmberGold else PlayerTextPrimary,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 
 
 

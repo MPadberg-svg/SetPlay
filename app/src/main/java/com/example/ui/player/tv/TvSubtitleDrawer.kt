@@ -38,6 +38,7 @@ import androidx.compose.ui.unit.sp
 import com.example.data.remote.WyzieSubtitleOption
 import com.example.data.remote.WyzieSubtitleService
 import com.example.player.core.PlayerTrackManager
+import com.example.player.core.SubtitleAppearancePreset
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.player.PlayerUiState
 import com.example.ui.player.TrackItem
@@ -118,6 +119,7 @@ fun TvSubtitleDrawer(
     onAdjustSyncOffset: (Long) -> Unit,
     onResetSyncOffset: () -> Unit,
     onSelectScaleFactor: (Float) -> Unit,
+    onSelectAppearancePreset: (SubtitleAppearancePreset) -> Unit = {},
     onSearchCustom: ((String, Int?, Int?) -> Unit)? = null
 ) {
     val isSeries = uiState.currentStream?.streamType.equals("series", ignoreCase = true)
@@ -489,6 +491,30 @@ fun TvSubtitleDrawer(
                     },
                     modifier = Modifier.testTag("tv_subtitle_size_increase")
                 )
+            }
+
+            Text(
+                text = "Style",
+                color = PaleGold,
+                fontSize = TV_MIN_BODY_SP.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("subtitle_preset_row")
+            ) {
+                SubtitleAppearancePreset.entries.forEach { preset ->
+                    TvSubtitleCompactActionPill(
+                        label = preset.label,
+                        selected = uiState.subtitleAppearancePreset == preset,
+                        onClick = { onSelectAppearancePreset(preset) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("tv_subtitle_preset_${preset.id}")
+                    )
+                }
             }
 
             Text(

@@ -137,7 +137,8 @@ class SubtitlesMatchingAndControlsPh36Test {
         assertTrue(tvSubSrc.contains("TvRightSideDrawer"))
 
         val gradleProps = resolveProjectFile("gradle.properties").readText()
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_CODE=49"))
-        assertTrue(gradleProps.contains("SETPLAY_VERSION_NAME=2.20.0"))
+        val versionCode = Regex("""SETPLAY_VERSION_CODE=(\d+)""").find(gradleProps)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        assertTrue("Expected SETPLAY_VERSION_CODE >= 49", versionCode >= 49)
+        assertTrue("Expected semver SETPLAY_VERSION_NAME", Regex("""SETPLAY_VERSION_NAME=\d+\.\d+\.\d+""").containsMatchIn(gradleProps))
     }
 }

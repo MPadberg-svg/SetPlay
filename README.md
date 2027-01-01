@@ -8,7 +8,7 @@ Engineered for **250K+ Xtream & M3U catalogs**, real-time **KickOff match intell
 
 <p>
   <a href="https://github.com/MPadberg-svg/SetPlay/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.20.0-FFB800?style=for-the-badge&logo=github&logoColor=black" alt="Release v2.20.0" />
+    <img src="https://img.shields.io/badge/Release-v2.21.0-FFB800?style=for-the-badge&logo=github&logoColor=black" alt="Release v2.21.0" />
   </a>
   <a href="https://github.com/MPadberg-svg/SetPlay/actions/workflows/android-apk-release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MPadberg-svg/SetPlay/android-apk-release.yml?style=for-the-badge&label=Dual-APK%20CI&logo=githubactions&logoColor=white" alt="Dual-APK CI" />
@@ -28,7 +28,7 @@ Engineered for **250K+ Xtream & M3U catalogs**, real-time **KickOff match intell
   <img src="https://img.shields.io/badge/Room-2.6.1%20(Schema%20v15)-3DDC84?logo=android&logoColor=black" alt="Room v15" />
   <img src="https://img.shields.io/badge/WorkManager-2.10.0-4285F4?logo=android&logoColor=white" alt="WorkManager 2.10.0" />
   <img src="https://img.shields.io/badge/Android%20SDK-Min%2024%20%7C%20Target%2035-34A853?logo=android&logoColor=white" alt="Android SDK 24-35" />
-  <img src="https://img.shields.io/badge/Unit%20%26%20Robolectric-100%20Test%20Suites-00C853?logo=junit5&logoColor=white" alt="100 Test Suites" />
+  <img src="https://img.shields.io/badge/Unit%20%26%20Robolectric-105%20Test%20Suites-00C853?logo=junit5&logoColor=white" alt="105 Test Suites" />
 </p>
 
 <p>
@@ -127,16 +127,20 @@ SetPlay compiles from a single Kotlin codebase into two purpose-built APKs selec
 - **Unified Source Adapters (`IptvSourceAdapter`):** First-class support for **Xtream Codes API**, **M3U / M3U8 URLs** (including `.m3u.gz` and `Windows-1256` / `ISO-8859-1` charsets), and **Local SAF M3U Files** with disk-spooled NDJSON streaming (`m3u_spool_*.ndjson`) for flat-memory ingestion.
 - **3-Level Cinema Organization:** Automatic Union-Find multi-version title deduplication (`TitleIdentityEngine`), franchise/collection grouping, and zero-cost Inverted Cloud Ranking (`docs/popularity_index.json` + `docs/collections_index.json`).
 - **Watch History & Multi-Version Identity:** Real playback duration persistence, `>= 92%` auto-complete, compact version/language/quality badges on Continue Watching cards, and atomic history removal without losing favorites or catalog items.
+- **Encrypted `.setplay` Vault Backup & Restore:** Zero-cloud, passphrase-protected PBKDF2 + AES-GCM portable backups of IPTV playlists, favorites, preferences, and KickOff teams across Phone and Android TV.
+- **In-App GitHub Release Update Checker:** Edition-aware (`SetPlay-Phone.apk` / `SetPlay-TV.apk`) release checks with changelog previews and zero-permission update handoff.
 
 ### ⚽ KickOff Live Football Intelligence
 
 - **Regional Broadcaster Priority:** Country-zone-aware channel ranking (`UserZoneRegistry`), bracketed ISO-date stale PPV rejection, and clear visual separation between confirmed regional feeds, typical competition rights, and non-regional playlist backups.
 - **Hybrid Edge + Static Schedule Window:** Powered by a lightweight Cloudflare Worker edge proxy (`cloudflare-worker/`) and GitHub Actions scheduled snapshots (`docs/kickoff/schedule_window.json`) with DST-safe timezone conversion (`KickoffTimeEngine`).
+- **Real-Time Finished-Match Reconciliation & Live Clock Guard:** Reconciles completed fixtures from live feeds so finished matches never revert to `UPCOMING`, while capping stale live clocks (`STALE_LIVE_MAX_AGE_MS`) against stuck match feeds.
 
 ### 🎞️ Media3 1.8.0 Cinema Player
 
 - **Hold-and-Slide Speed Boost (Phone VOD):** Long-press the right side of Movies or Series to temporarily boost playback (`2.0×` default), slide horizontally across `1.25×–3.0×` in `0.25×` tactile detents, and release to restore your exact base speed — gated against Live TV and Android `WindowInsets.systemGestures`.
-- **Smart Online Subtitles Overhaul:** Episode-locked Wyzie/SubDL search with IPTV prefix/release parsing (`extractMediaHints`), multi-signal confidence ranking, persisted `75%–175%` font scaling wired to both Media3 `SubtitleView` and Compose overlays, and IME-safe search panels.
+- **Smart Online Subtitles & Appearance Presets:** Episode-locked Wyzie/SubDL search with IPTV prefix/release parsing (`extractMediaHints`), multi-signal confidence ranking, persisted `75%–175%` font scaling, and Classic / Cinema Yellow / High-Contrast presets wired to both Media3 `SubtitleView` and Compose overlays on Phone and TV.
+- **Cinema Playback Polish (Audio-Sync & TV Auto Frame Rate):** Real-time `-500ms` to `+500ms` Audio-Sync Offset (`AudioSyncDelayProcessor`) and seamless Android TV Auto Frame Rate matching (`VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS`).
 
 ---
 
@@ -198,7 +202,7 @@ SetPlay/
 - Android SDK (`compileSdk 35`, `minSdk 24`, `targetSdk 35`)
 
 ```bash
-# Run the full 100-suite JUnit + Robolectric test harness
+# Run the full 105-suite JUnit + Robolectric test harness
 ./gradlew :app:testDebugUnitTest
 
 # Build SetPlay Phone & Tablet edition (default)
@@ -214,7 +218,7 @@ SetPlay/
 <summary><b>GitHub Actions CI/CD & Versioning</b></summary>
 
 - **Monotonic Release Versioning:** Controlled in `gradle.properties` via `SETPLAY_VERSION_CODE` and `SETPLAY_VERSION_NAME`.
-- **`android-apk-release.yml`:** Runs preflight validation, compiles and executes all 100 unit/Robolectric test suites, and assembles signed `SetPlay-Phone.apk` and `SetPlay-TV.apk` artifacts.
+- **`android-apk-release.yml`:** Runs preflight validation, compiles and executes all 105 unit/Robolectric test suites, and assembles signed `SetPlay-Phone.apk` and `SetPlay-TV.apk` artifacts.
 - **`update-popularity-index.yml` & `update-kickoff-index.yml`:** Automated daily workflows keeping `docs/popularity_index.json`, `docs/collections_index.json`, and `docs/kickoff/schedule_window.json` fresh at $0/month.
 
 </details>

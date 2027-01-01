@@ -45,9 +45,13 @@ env:
 
 jobs:
   preflight-and-test:
-    name: Preflight Validation & Unit Tests
+    name: Preflight Validation & Unit Tests (${{ matrix.edition }})
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        edition: [PHONE, TV]
 
     steps:
       - name: Checkout Repository
@@ -120,14 +124,15 @@ jobs:
           sed -i 's/^[[:space:]]*//g' .env
           echo "✅ Generated .env with 7 non-empty entries."
 
-      - name: Verify BuildConfig & Run Unit Tests
+      - name: Verify BuildConfig & Run Unit Tests (${{ matrix.edition }})
         run: |
           set -euo pipefail
           chmod +x ./gradlew
 
-          echo ">>> Generating BuildConfig without stale cache..."
+          echo ">>> Generating BuildConfig for ${{ matrix.edition }} without stale cache..."
           ./gradlew :app:generateDebugBuildConfig \
             --no-daemon --no-configuration-cache --no-build-cache \
+            -PSETPLAY_TARGET=${{ matrix.edition }} \
             -PSETPLAY_KICKOFF_EDGE_URL="${{ vars.SETPLAY_KICKOFF_EDGE_URL }}"
 
           BUILD_CONFIG_FILE="$(find app/build/generated/source/buildConfig/debug -name BuildConfig.java -print -quit)"
@@ -136,19 +141,20 @@ jobs:
             exit 1
           fi
           echo ">>> Inspecting generated BuildConfig at ${BUILD_CONFIG_FILE}..."
-          if ! grep -q 'DEVICE_EDITION' "$BUILD_CONFIG_FILE"; then
-            echo "❌ ERROR: Generated BuildConfig.java (${BUILD_CONFIG_FILE}) is missing DEVICE_EDITION."
+          if ! grep -Eq 'DEVICE_EDITION[[:space:]]*=[[:space:]]*"'"${{ matrix.edition }}"'"' "$BUILD_CONFIG_FILE"; then
+            echo "❌ ERROR: Generated BuildConfig.java (${BUILD_CONFIG_FILE}) does not match expected DEVICE_EDITION=${{ matrix.edition }}."
             exit 1
           fi
           if ! grep -q 'KICKOFF_EDGE_BASE_URL' "$BUILD_CONFIG_FILE"; then
             echo "❌ ERROR: Generated BuildConfig.java (${BUILD_CONFIG_FILE}) is missing KICKOFF_EDGE_BASE_URL."
             exit 1
           fi
-          echo "✅ Verified BuildConfig.java contains DEVICE_EDITION and KICKOFF_EDGE_BASE_URL."
+          echo "✅ Verified BuildConfig.java contains DEVICE_EDITION=\"${{ matrix.edition }}\" and KICKOFF_EDGE_BASE_URL."
 
-          echo ">>> Running Unit & Robolectric Tests (:app:testDebugUnitTest)..."
+          echo ">>> Running Unit & Robolectric Tests (:app:testDebugUnitTest) for ${{ matrix.edition }}..."
           ./gradlew :app:testDebugUnitTest \
             --no-daemon --no-configuration-cache --stacktrace \
+            -PSETPLAY_TARGET=${{ matrix.edition }} \
             -PSETPLAY_KICKOFF_EDGE_URL="${{ vars.SETPLAY_KICKOFF_EDGE_URL }}"
 
   build-apks:
