@@ -185,10 +185,12 @@ fun TvPlayerScreen(
     val view = LocalView.current
     DisposableEffect(view) {
         val prevKeepScreenOn = view.keepScreenOn
-        view.keepScreenOn = true
         onDispose {
             view.keepScreenOn = prevKeepScreenOn
         }
+    }
+    LaunchedEffect(view, uiState.isPlaying, uiState.isBuffering) {
+        view.keepScreenOn = uiState.isPlaying || uiState.isBuffering
     }
 
     var activeDrawer by remember { mutableStateOf(TvDrawerKind.NONE) }
@@ -433,7 +435,7 @@ fun TvPlayerScreen(
                 PlayerView(ctx).apply {
                     player = viewModel.player
                     useController = false
-                    keepScreenOn = true
+                    keepScreenOn = uiState.isPlaying || uiState.isBuffering
                     layoutParams = FrameLayout.LayoutParams(
                         ViewGroup.LayoutParams.MATCH_PARENT,
                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -448,6 +450,7 @@ fun TvPlayerScreen(
                 if (pv.player !== viewModel.player) {
                     pv.player = viewModel.player
                 }
+                pv.keepScreenOn = uiState.isPlaying || uiState.isBuffering
                 pv.resizeMode = when (uiState.aspectRatioMode) {
                     AspectRatioMode.FIT -> AspectRatioFrameLayout.RESIZE_MODE_FIT
                     AspectRatioMode.FILL -> AspectRatioFrameLayout.RESIZE_MODE_FILL

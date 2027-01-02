@@ -12,6 +12,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class PhoneGestureZonesTest {
 
@@ -184,5 +185,79 @@ class PhoneGestureZonesTest {
         // Extreme tall 1:4 (0.25 < 1/2.39) -> clamped to >= 1/2.39
         val (tallNum, tallDen) = PipController.computeClampedAspectRatioPair(500, 2000)
         assertTrue((tallNum.toDouble() / tallDen.toDouble()) >= PipController.MIN_PIP_ASPECT_RATIO - 1e-4)
+    }
+
+    private fun resolveRepoFile(relativePath: String): File {
+        val candidates = listOf(File(relativePath), File("..", relativePath))
+        return candidates.firstOrNull { it.exists() }
+            ?: error("Could not locate $relativePath from ${File(".").absolutePath}")
+    }
+
+    @Test
+    fun doubleTapSeekDirectionHandlesPortraitRotatedLandscapeBoundariesAndNonPositiveWidth() {
+        // Portrait (1080px): left half rewinds, right half forwards
+        assertEquals(-1, GestureZones.resolveDoubleTapSeekDirection(tapX = 300f, containerWidthPx = 1080f))
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 800f, containerWidthPx = 1080f))
+
+        // Rotated landscape (2220px): tap at 700px (past portrait midpoint 540px, still in landscape left half) rewinds
+        assertEquals(-1, GestureZones.resolveDoubleTapSeekDirection(tapX = 700f, containerWidthPx = 2220f))
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 1600f, containerWidthPx = 2220f))
+
+        // Exact midpoint boundary & non-positive width fallback
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 540f, containerWidthPx = 1080f))
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 1110f, containerWidthPx = 2220f))
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 100f, containerWidthPx = 0f))
+        assertEquals(+1, GestureZones.resolveDoubleTapSeekDirection(tapX = 100f, containerWidthPx = -500f))
+    }
+
+    @Test
+    fun playerStabilityContracts_rotationSafeQuietSeekKeepScreenOnAndPcmFloatAreWired() {
+        val playerScreenSrc = resolveRepoFile("app/src/main/java/com/example/ui/player/PlayerScreen.kt").readText()
+        assertTrue(
+            "PlayerScreen.kt must delegate double-tap direction to GestureZones.resolveDoubleTapSeekDirection",
+            playerScreenSrc.contains("GestureZones.resolveDoubleTapSeekDirection")
+        )
+        assertTrue(
+            "PlayerScreen.kt must track live screenWidth via currentScreenWidth",
+            playerScreenSrc.contains("currentScreenWidth")
+        )
+        assertTrue(
+            "PlayerScreen.kt double-tap must call seekRelative with revealControls = false",
+            playerScreenSrc.contains("revealControls = false")
+        )
+        assertFalse(
+            "PlayerScreen.kt must not capture stale offset.x < screenWidth / 2f inside pointerInput",
+            playerScreenSrc.contains("offset.x < screenWidth / 2f")
+        )
+        assertTrue(
+            "PlayerScreen.kt must bind view.keepScreenOn to playing or buffering state",
+            playerScreenSrc.contains("view.keepScreenOn = uiState.isPlaying || uiState.isBuffering")
+        )
+
+        val tvPlayerSrc = resolveRepoFile("app/src/main/java/com/example/ui/player/tv/TvPlayerScreen.kt").readText()
+        assertTrue(
+            "TvPlayerScreen.kt must bind view.keepScreenOn to playing or buffering state",
+            tvPlayerSrc.contains("view.keepScreenOn = uiState.isPlaying || uiState.isBuffering")
+        )
+        assertTrue(
+            "TvPlayerScreen.kt must bind PlayerView keepScreenOn to playing or buffering state",
+            tvPlayerSrc.contains("keepScreenOn = uiState.isPlaying || uiState.isBuffering")
+        )
+
+        val viewModelSrc = resolveRepoFile("app/src/main/java/com/example/ui/player/PlayerViewModel.kt").readText()
+        assertTrue(
+            "PlayerViewModel.seekRelative must accept optional revealControls: Boolean = true",
+            viewModelSrc.contains("fun seekRelative(seconds: Long, revealControls: Boolean = true)")
+        )
+        assertTrue(
+            "PlayerViewModel.seekRelative must upper-clamp target against durationMs",
+            viewModelSrc.contains("rawTarget.coerceAtMost(durationMs)")
+        )
+
+        val engineSrc = resolveRepoFile("app/src/main/java/com/example/player/core/PlaybackEngine.kt").readText()
+        assertTrue(
+            "AudioSyncDelayProcessor must accept C.ENCODING_PCM_FLOAT",
+            engineSrc.contains("C.ENCODING_PCM_FLOAT")
+        )
     }
 }

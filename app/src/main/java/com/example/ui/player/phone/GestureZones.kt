@@ -253,6 +253,14 @@ object GestureZones {
         }
         return (touchX / containerWidthPx) >= minFraction
     }
+
+    /**
+     * Resolves double-tap seek direction (`-1` for left/rewind, `+1` for right/forward)
+     * against the live container width so orientation changes never invert left-half taps.
+     */
+    fun resolveDoubleTapSeekDirection(tapX: Float, containerWidthPx: Float): Int {
+        return if (containerWidthPx > 0f && tapX < (containerWidthPx / 2f)) -1 else +1
+    }
 }
 
 /**

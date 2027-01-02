@@ -280,7 +280,9 @@ internal class AudioSyncDelayProcessor : BaseAudioProcessor() {
     }
 
     override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT ||
+        val supportedEncoding = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT
+        if (!supportedEncoding ||
             inputAudioFormat.sampleRate <= 0 ||
             inputAudioFormat.channelCount <= 0
         ) {
@@ -293,7 +295,8 @@ internal class AudioSyncDelayProcessor : BaseAudioProcessor() {
         val remainingInput = inputBuffer.remaining()
         if (remainingInput <= 0) return
 
-        val bytesPerFrame = (inputAudioFormat.channelCount * 2).coerceAtLeast(2)
+        val bytesPerSample = if (inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT) 4 else 2
+        val bytesPerFrame = (inputAudioFormat.channelCount * bytesPerSample).coerceAtLeast(bytesPerSample)
         val bytesPerMs = ((inputAudioFormat.sampleRate.toLong() * bytesPerFrame) / 1000L).toInt()
             .coerceAtLeast(bytesPerFrame)
 

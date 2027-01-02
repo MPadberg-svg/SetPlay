@@ -172,6 +172,7 @@ import androidx.compose.ui.platform.LocalDensity
 import com.example.ui.components.TvRightSideDrawer
 import com.example.ui.player.common.buildChannelPanelItems
 import com.example.ui.player.phone.DoubleTapSeekAccumulator
+import com.example.ui.player.phone.GestureZones
 import com.example.ui.player.phone.MinimalSunHudIcon
 import com.example.ui.player.phone.MinimalVolumeHudIcon
 import com.example.ui.player.phone.PhoneBackAction
@@ -288,7 +289,6 @@ fun PlayerScreen(
             0
         }
 
-        view.keepScreenOn = true
         viewModel.applyPlayerOrientationPolicy(activity)
         if (window != null) {
             WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -315,6 +315,10 @@ fun PlayerScreen(
             insetsController?.show(WindowInsetsCompat.Type.systemBars())
             viewModel.resetScreenOrientationToPortrait(activity)
         }
+    }
+
+    LaunchedEffect(view, uiState.isPlaying, uiState.isBuffering) {
+        view.keepScreenOn = uiState.isPlaying || uiState.isBuffering
     }
 
     LaunchedEffect(
@@ -527,6 +531,7 @@ fun PlayerScreen(
         val currentIsTouchLocked by rememberUpdatedState(uiState.isTouchLocked)
         val currentIsChannelZapperOpen by rememberUpdatedState(uiState.isChannelZapperOpen)
         val currentIsHoldSpeedBoostActive by rememberUpdatedState(uiState.isHoldSpeedBoostActive)
+        val currentScreenWidth by rememberUpdatedState(screenWidth)
         val densityObj = LocalDensity.current
         val densityValue = densityObj.density
         val layoutDirection = LocalLayoutDirection.current
@@ -599,12 +604,13 @@ fun PlayerScreen(
                                 return@detectTapGestures
                             }
                             if (!currentIsLive) {
-                                val sign = if (offset.x < screenWidth / 2f) -1 else +1
+                                val liveWidth = size.width.toFloat().takeIf { it > 1f } ?: currentScreenWidth
+                                val sign = GestureZones.resolveDoubleTapSeekDirection(offset.x, liveWidth)
                                 val cumulativeSec = doubleTapAccumulator.onSeekTap(
                                     directionSign = sign,
                                     nowMs = System.currentTimeMillis()
                                 )
-                                viewModel.seekRelative(if (sign < 0) -10L else 10L)
+                                viewModel.seekRelative(if (sign < 0) -10L else 10L, revealControls = false)
                                 doubleTapAccumulatedSec = kotlin.math.abs(cumulativeSec.toInt()).coerceAtLeast(10)
                                 doubleTapRippleSide = sign
                                 doubleTapRippleTick++

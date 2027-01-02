@@ -8,7 +8,7 @@ Engineered for **250K+ Xtream & M3U catalogs**, real-time **KickOff match intell
 
 <p>
   <a href="https://github.com/MPadberg-svg/SetPlay/releases/latest">
-    <img src="https://img.shields.io/badge/Release-v2.21.0-FFB800?style=for-the-badge&logo=github&logoColor=black" alt="Release v2.21.0" />
+    <img src="https://img.shields.io/badge/Release-v2.22.0-FFB800?style=for-the-badge&logo=github&logoColor=black" alt="Release v2.22.0" />
   </a>
   <a href="https://github.com/MPadberg-svg/SetPlay/actions/workflows/android-apk-release.yml">
     <img src="https://img.shields.io/github/actions/workflow/status/MPadberg-svg/SetPlay/android-apk-release.yml?style=for-the-badge&label=Dual-APK%20CI&logo=githubactions&logoColor=white" alt="Dual-APK CI" />
@@ -28,7 +28,7 @@ Engineered for **250K+ Xtream & M3U catalogs**, real-time **KickOff match intell
   <img src="https://img.shields.io/badge/Room-2.6.1%20(Schema%20v15)-3DDC84?logo=android&logoColor=black" alt="Room v15" />
   <img src="https://img.shields.io/badge/WorkManager-2.10.0-4285F4?logo=android&logoColor=white" alt="WorkManager 2.10.0" />
   <img src="https://img.shields.io/badge/Android%20SDK-Min%2024%20%7C%20Target%2035-34A853?logo=android&logoColor=white" alt="Android SDK 24-35" />
-  <img src="https://img.shields.io/badge/Unit%20%26%20Robolectric-105%20Test%20Suites-00C853?logo=junit5&logoColor=white" alt="105 Test Suites" />
+  <img src="https://img.shields.io/badge/Unit%20%26%20Robolectric-120%20Test%20Suites-00C853?logo=junit5&logoColor=white" alt="120 Test Suites" />
 </p>
 
 <p>
@@ -135,12 +135,14 @@ SetPlay compiles from a single Kotlin codebase into two purpose-built APKs selec
 - **Regional Broadcaster Priority:** Country-zone-aware channel ranking (`UserZoneRegistry`), bracketed ISO-date stale PPV rejection, and clear visual separation between confirmed regional feeds, typical competition rights, and non-regional playlist backups.
 - **Hybrid Edge + Static Schedule Window:** Powered by a lightweight Cloudflare Worker edge proxy (`cloudflare-worker/`) and GitHub Actions scheduled snapshots (`docs/kickoff/schedule_window.json`) with DST-safe timezone conversion (`KickoffTimeEngine`).
 - **Real-Time Finished-Match Reconciliation & Live Clock Guard:** Reconciles completed fixtures from live feeds so finished matches never revert to `UPCOMING`, while capping stale live clocks (`STALE_LIVE_MAX_AGE_MS`) against stuck match feeds.
+- **5-Tab Match Center, Spoiler Protection & Dedicated Stream Pickers (PH-51):** Modular Phone Match Center (Overview, adaptive pitch Lineups, truthful Stats & shot maps, live/published Standings & H2H, TV Guide) with session-only spoiler masking across cards, tabs, and goal alerts, plus dedicated Phone and Android TV broadcaster-to-IPTV stream pickers.
 
 ### 🎞️ Media3 1.8.0 Cinema Player
 
 - **Hold-and-Slide Speed Boost (Phone VOD):** Long-press the right side of Movies or Series to temporarily boost playback (`2.0×` default), slide horizontally across `1.25×–3.0×` in `0.25×` tactile detents, and release to restore your exact base speed — gated against Live TV and Android `WindowInsets.systemGestures`.
 - **Smart Online Subtitles & Appearance Presets:** Episode-locked Wyzie/SubDL search with IPTV prefix/release parsing (`extractMediaHints`), multi-signal confidence ranking, persisted `75%–175%` font scaling, and Classic / Cinema Yellow / High-Contrast presets wired to both Media3 `SubtitleView` and Compose overlays on Phone and TV.
-- **Cinema Playback Polish (Audio-Sync & TV Auto Frame Rate):** Real-time `-500ms` to `+500ms` Audio-Sync Offset (`AudioSyncDelayProcessor`) and seamless Android TV Auto Frame Rate matching (`VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS`).
+- **Cinema Playback Polish (Audio-Sync & TV Auto Frame Rate):** Real-time `-500ms` to `+500ms` Audio-Sync Offset (`AudioSyncDelayProcessor`, supporting both `PCM_16BIT` and `PCM_FLOAT` output) and seamless Android TV Auto Frame Rate matching (`VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS`).
+- **Player Stability Hardening (PH-52):** Rotation-safe double-tap rewind (`GestureZones.resolveDoubleTapSeekDirection`), duration-clamped quiet touch seeking without flashing the full HUD, pause-aware `keepScreenOn` across Phone and Android TV to prevent OLED burn-in and battery drain, and 32-bit float PCM audio-sync support.
 
 ---
 
@@ -202,7 +204,7 @@ SetPlay/
 - Android SDK (`compileSdk 35`, `minSdk 24`, `targetSdk 35`)
 
 ```bash
-# Run the full 105-suite JUnit + Robolectric test harness
+# Run the full 120-suite JUnit + Robolectric test harness
 ./gradlew :app:testDebugUnitTest
 
 # Build SetPlay Phone & Tablet edition (default)
@@ -218,7 +220,7 @@ SetPlay/
 <summary><b>GitHub Actions CI/CD & Versioning</b></summary>
 
 - **Monotonic Release Versioning:** Controlled in `gradle.properties` via `SETPLAY_VERSION_CODE` and `SETPLAY_VERSION_NAME`.
-- **`android-apk-release.yml`:** Runs preflight validation, compiles and executes all 105 unit/Robolectric test suites, and assembles signed `SetPlay-Phone.apk` and `SetPlay-TV.apk` artifacts.
+- **`android-apk-release.yml`:** Runs preflight validation, compiles and executes all 120 unit/Robolectric test suites, and assembles signed `SetPlay-Phone.apk` and `SetPlay-TV.apk` artifacts.
 - **`update-popularity-index.yml` & `update-kickoff-index.yml`:** Automated daily workflows keeping `docs/popularity_index.json`, `docs/collections_index.json`, and `docs/kickoff/schedule_window.json` fresh at $0/month.
 
 </details>

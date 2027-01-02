@@ -1755,12 +1755,19 @@ class PlayerViewModel(application: Application) : AndroidViewModel(application) 
         showControls()
     }
 
-    fun seekRelative(seconds: Long) {
+    fun seekRelative(seconds: Long, revealControls: Boolean = true) {
         if (_uiState.value.isLive) return
-        val target = (player.currentPosition + seconds * 1000).coerceAtLeast(0)
+        val durationMs = player.duration.takeIf { it > 0L }
+            ?: _playbackProgress.value.durationMs.takeIf { it > 0L }
+            ?: _uiState.value.durationMs
+        val rawTarget = (player.currentPosition + seconds * 1000L).coerceAtLeast(0L)
+        val target = if (durationMs > 0L) rawTarget.coerceAtMost(durationMs) else rawTarget
         player.seekTo(target)
         _playbackProgress.value = _playbackProgress.value.copy(currentPositionMs = target)
-        showControls()
+        _uiState.value = _uiState.value.copy(currentPositionMs = target)
+        if (revealControls) {
+            showControls()
+        }
     }
 
     fun seekToPosition(positionMs: Long) {
