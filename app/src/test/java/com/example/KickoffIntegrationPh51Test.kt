@@ -41,7 +41,6 @@ import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.viewmodel.MainViewModel
 import com.example.util.EditionResolver
 import com.example.util.SetPlayEdition
-import okhttp3.OkHttpClient
 import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -54,6 +53,7 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.shadows.ShadowLooper
+import okhttp3.OkHttpClient
 import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
@@ -330,12 +330,12 @@ class KickoffIntegrationPh51Test {
 
             composeRule.waitForIdle()
             assertEquals(0, composeRule.onAllNodesWithText("3", substring = false).fetchSemanticsNodes().size)
-            val tvDesc = composeRule.onNodeWithTag("match_score_stage_m_hide").fetchSemanticsNode()
+            val tvDesc = composeRule.onNodeWithTag("match_card_m_hide").fetchSemanticsNode()
                 .config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(" ").orEmpty()
             assertTrue("TV hidden card semantics must announce hidden score", tvDesc.contains("Score hidden"))
             assertFalse("TV hidden card semantics must not leak score", tvDesc.contains("3 - 2"))
             composeRule.onNodeWithTag("match_card_m_zero").assertIsDisplayed()
-            assertTrue(composeRule.onAllNodesWithText("0", substring = false).fetchSemanticsNodes().size >= 2)
+            assertTrue(composeRule.onAllNodesWithText("0 - 0", substring = false).fetchSemanticsNodes().isNotEmpty())
         } finally {
             EditionResolver.runtimeEditionOverride = previous
         }

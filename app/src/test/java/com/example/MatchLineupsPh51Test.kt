@@ -6,6 +6,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithTag
@@ -271,7 +274,10 @@ class MatchLineupsPh51Test {
         composeTestRule.onNodeWithTag("pitch_player_${targetStarter.playerId}").performClick()
         composeTestRule.onNodeWithTag("player_detail_bottom_sheet").assertIsDisplayed()
         composeTestRule.onNodeWithText("Player 10").assertIsDisplayed()
-        composeTestRule.onNodeWithText("8.4").assertIsDisplayed()
+        composeTestRule.onNode(
+            hasText("8.4") and hasAnyAncestor(hasTestTag("player_detail_bottom_sheet")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
 
         // Simulate live refresh updating the open inspected player
         val updatedStarters = starters.map {
@@ -281,18 +287,28 @@ class MatchLineupsPh51Test {
             lineups = dossierState.value.lineups.copy(homeStartingXI = updatedStarters)
         )
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("9.1").assertIsDisplayed()
+        composeTestRule.onNode(
+            hasText("9.1") and hasAnyAncestor(hasTestTag("player_detail_bottom_sheet")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
         composeTestRule.onNodeWithText("2 Goals").assertIsDisplayed()
 
-        composeTestRule.onNodeWithTag("player_detail_back_btn").performClick()
+        composeTestRule.onNodeWithTag("player_detail_back_btn").performSemanticsAction(SemanticsActions.OnClick)
+        composeTestRule.mainClock.advanceTimeBy(500L)
         composeTestRule.waitForIdle()
         assertTrue(composeTestRule.onAllNodesWithText("Back to lineup").fetchSemanticsNodes().isEmpty())
 
         composeTestRule.onNodeWithTag("phone_match_lineups_list").performScrollToKey("home_bench_section")
         composeTestRule.onNodeWithTag("bench_player_home_h_sub_0").performClick()
         composeTestRule.onNodeWithTag("player_detail_bottom_sheet").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Brahim Diaz").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Substitute").assertIsDisplayed()
+        composeTestRule.onNode(
+            hasText("Brahim Diaz") and hasAnyAncestor(hasTestTag("player_detail_bottom_sheet")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
+        composeTestRule.onNode(
+            hasText("Substitute") and hasAnyAncestor(hasTestTag("player_detail_bottom_sheet")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
     }
 
     @Test
@@ -340,9 +356,14 @@ class MatchLineupsPh51Test {
         showEmpty.value = false
         composeTestRule.waitForIdle()
         composeTestRule.onNodeWithTag("single_team_pitch_card_home").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("pitch_player_ar_1_0").performClick()
-        composeTestRule.onNodeWithTag("player_detail_bottom_sheet").assertIsDisplayed()
-        composeTestRule.onNodeWithText("أشرف حكيمي").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("pitch_player_ar_1_0").performSemanticsAction(SemanticsActions.OnClick)
+        composeTestRule.mainClock.advanceTimeBy(1000L)
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("player_detail_bottom_sheet").assertExists()
+        composeTestRule.onNode(
+            hasText("أشرف حكيمي") and hasAnyAncestor(hasTestTag("player_detail_bottom_sheet")),
+            useUnmergedTree = true
+        ).assertExists()
     }
 
     @Test

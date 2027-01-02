@@ -227,8 +227,12 @@ class MatchStandingsPh51Test {
             LeagueStandingRow(2, "Arsenal", "", 10, 6, 1, 3, "+4", 19, emptyList(), teamId = "ars")
         )
         val projected = MatchCenterEnricher.computeLiveInPlayStandings(table, manCityMatch)
-        assertEquals(20, projected.first { it.teamName == "Manchester United" }.points)
-        assertTrue(projected.first { it.teamName == "Manchester United" }.isProjected)
+        val manUtd = projected.first { it.teamName == "Manchester United" }
+        assertEquals(20, manUtd.points)
+        assertEquals(10, manUtd.played)
+        assertEquals(0, manUtd.liveRankDelta)
+        assertFalse(manUtd.isHomeTeam)
+        assertFalse(manUtd.isAwayTeam)
     }
 
     @Test
@@ -303,7 +307,7 @@ class MatchStandingsPh51Test {
         composeTestRule.onNodeWithTag("phone_standings_segment_h2h").performClick()
         composeTestRule.onNodeWithTag("phone_standings_segment_h2h").assertIsSelected()
         composeTestRule.onNodeWithTag("phone_h2h_summary_card").assertIsDisplayed()
-        composeTestRule.onNodeWithTag("phone_h2h_distribution_bar").assertIsDisplayed()
+        composeTestRule.onNodeWithTag("phone_h2h_distribution_bar", useUnmergedTree = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag("phone_h2h_form_card").assertIsDisplayed()
         composeTestRule.onNodeWithText("Oldest → Latest").assertIsDisplayed()
     }

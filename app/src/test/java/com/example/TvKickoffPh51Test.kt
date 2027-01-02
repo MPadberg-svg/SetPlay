@@ -261,9 +261,9 @@ class TvKickoffPh51Test {
         assertEquals(0, composeRule.onAllNodesWithText("3 - 1").fetchSemanticsNodes().size)
         assertEquals(0, composeRule.onAllNodesWithText("2 - 0").fetchSemanticsNodes().size)
 
-        val finDesc = composeRule.onNodeWithTag("match_score_stage_fin_priv")
+        val finDesc = composeRule.onNodeWithTag("match_score_stage_fin_priv", useUnmergedTree = true)
             .fetchSemanticsNode().config[SemanticsProperties.ContentDescription].joinToString(" ")
-        val liveDesc = composeRule.onNodeWithTag("match_score_stage_live_priv")
+        val liveDesc = composeRule.onNodeWithTag("match_score_stage_live_priv", useUnmergedTree = true)
             .fetchSemanticsNode().config[SemanticsProperties.ContentDescription].joinToString(" ")
         assertTrue(finDesc.contains("Full time, score hidden"))
         assertTrue(liveDesc.contains("Live match, score hidden"))

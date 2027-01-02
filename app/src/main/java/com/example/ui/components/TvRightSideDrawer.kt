@@ -154,8 +154,8 @@ fun TvRightSideDrawer(
                 .fillMaxHeight()
                 .focusGroup()
                 .focusProperties {
-                    left = FocusRequester.Cancel
-                    right = FocusRequester.Cancel
+                    @OptIn(ExperimentalComposeUiApi::class)
+                    exit = { FocusRequester.Cancel }
                 }
                 .onKeyEvent { keyEvent ->
                     if (keyEvent.type != KeyEventType.KeyDown) {
@@ -166,12 +166,6 @@ fun TvRightSideDrawer(
                                 onDismiss()
                                 true
                             }
-                            // Swallow directional events that reach the drawer boundary
-                            // so focus cannot leak behind the scrim onto background screens.
-                            Key.DirectionLeft,
-                            Key.DirectionRight,
-                            Key.DirectionUp,
-                            Key.DirectionDown -> true
                             else -> false
                         }
                     }

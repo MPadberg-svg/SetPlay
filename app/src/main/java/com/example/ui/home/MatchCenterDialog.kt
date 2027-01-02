@@ -77,6 +77,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -213,10 +214,12 @@ fun MatchCenterFullDialog(
     )
     val isLive = match.status == MatchStatus.LIVE || match.status == MatchStatus.HALFTIME
 
+    val callerDensity = LocalDensity.current
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        CompositionLocalProvider(LocalDensity provides callerDensity) {
         Surface(
             color = KickoffPitchBlack,
             shape = RoundedCornerShape(24.dp),
@@ -262,6 +265,7 @@ fun MatchCenterFullDialog(
                     use24HourFormat = use24HourFormat
                 )
             }
+        }
         }
     }
 }

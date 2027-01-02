@@ -314,16 +314,7 @@ class KickoffStabilityAndParityPh51Test {
             // 2. External playlist switch during suspended lookup dismisses matcher & prevents stale playback
             activePl = playlist(2L)
             vm.onObservedActivePlaylistIdChanged(2L)
-            pendingLookup.complete(
-                MenaChannelMatchResult(
-                    favoriteMatches = listOf(stream(10L, 1L, isFavorite = true)),
-                    livePlaylistCandidates = emptyList(),
-                    resolvedChannelLabel = "beIN Sports 1 HD",
-                    resolvedProviderName = "beIN",
-                    usedMenaFallbackProvider = false,
-                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
-                )
-            )
+            pendingLookup.complete(MenaChannelMatchResult(listOf(stream(10L, 1L, isFavorite = true)), emptyList(), "beIN Sports 1 HD", "beIN", false, listOf("beIN Sports 1 HD")))
             ShadowLooper.idleMainLooper()
             assertNull(vm.beinChannelMatcherState.value)
             assertTrue(played.isEmpty())
@@ -331,14 +322,7 @@ class KickoffStabilityAndParityPh51Test {
             // 3. External deletion during suspended Favorite persistence cancels & prevents playback
             val candidate = stream(20L, 2L, isFavorite = false)
             vm.matcherLookupExecutorOverride = { _, _, _ ->
-                MenaChannelMatchResult(
-                    favoriteMatches = emptyList(),
-                    livePlaylistCandidates = listOf(candidate),
-                    resolvedChannelLabel = "beIN Sports 1 HD",
-                    resolvedProviderName = "beIN",
-                    usedMenaFallbackProvider = false,
-                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
-                )
+                MenaChannelMatchResult(emptyList(), listOf(candidate), "beIN Sports 1 HD", "beIN", false, listOf("beIN Sports 1 HD"))
             }
             val pendingSave = CompletableDeferred<Unit>()
             vm.matcherPersistFavoriteOverride = { _, _ -> pendingSave.await() }
@@ -362,14 +346,7 @@ class KickoffStabilityAndParityPh51Test {
             // 5. Rapid playlist switch never cancels a newer valid request already opened for playlist 3
             activePl = playlist(3L)
             vm.matcherLookupExecutorOverride = { _, _, _ ->
-                MenaChannelMatchResult(
-                    favoriteMatches = emptyList(),
-                    livePlaylistCandidates = listOf(stream(30L, 3L)),
-                    resolvedChannelLabel = "beIN Sports 1 HD",
-                    resolvedProviderName = "beIN",
-                    usedMenaFallbackProvider = false,
-                    availableMenaChannelOptions = listOf("beIN Sports 1 HD")
-                )
+                MenaChannelMatchResult(emptyList(), listOf(stream(30L, 3L)), "beIN Sports 1 HD", "beIN", false, listOf("beIN Sports 1 HD"))
             }
             vm.onWatchMatchOnBeinClicked(match, "beIN Sports 1 HD") { played.add(it) }
             ShadowLooper.idleMainLooper()

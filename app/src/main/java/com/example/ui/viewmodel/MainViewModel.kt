@@ -139,7 +139,8 @@ data class BeinChannelMatcherState(
     val hasActivePlaylist: Boolean = true,
     val lookupErrorMessage: String? = null,
     val savingStreamId: Long? = null,
-    val saveErrorMessage: String? = null
+    val saveErrorMessage: String? = null,
+    val requestSessionId: Long = 0L
 )
 
 data class LiveGoalAlertEvent(
@@ -1978,7 +1979,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 hasActivePlaylist = false,
                 lookupErrorMessage = null,
                 savingStreamId = null,
-                saveErrorMessage = null
+                saveErrorMessage = null,
+                requestSessionId = requestGen
             )
             return
         }
@@ -1993,7 +1995,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hasActivePlaylist = true,
             lookupErrorMessage = null,
             savingStreamId = null,
-            saveErrorMessage = null
+            saveErrorMessage = null,
+            requestSessionId = requestGen
         )
 
         matcherLookupJob = viewModelScope.launch {
@@ -2056,7 +2059,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     hasActivePlaylist = true,
                     lookupErrorMessage = null,
                     savingStreamId = null,
-                    saveErrorMessage = null
+                    saveErrorMessage = null,
+                    requestSessionId = requestGen
                 )
             }
         }
@@ -2175,7 +2179,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     hasActivePlaylist = true,
                     lookupErrorMessage = null,
                     savingStreamId = null,
-                    saveErrorMessage = null
+                    saveErrorMessage = null,
+                    requestSessionId = requestGen
                 )
             }
         }

@@ -153,6 +153,8 @@ class KickoffBroadcastGuidePh51Test {
             assertEquals(0, composeTestRule.onAllNodes(hasText("Watch Live Stream")).fetchSemanticsNodes().size)
 
             // Card 0 (SSC Extra 1): single click target, >= 48dp height, stacked action below confidence, no overlap
+            composeTestRule.onNodeWithTag("phone_tv_guide_list").performScrollToKey("SSC Extra 1")
+            composeTestRule.waitForIdle()
             val cardNode = composeTestRule.onNodeWithTag("phone_tv_guide_channel_card_0").fetchSemanticsNode()
             val unmergedCard = composeTestRule.onNodeWithTag("phone_tv_guide_channel_card_0", useUnmergedTree = true).fetchSemanticsNode()
             assertTrue("Card height must be >= 48dp", cardNode.boundsInRoot.height / composeTestRule.density.density >= 48f)

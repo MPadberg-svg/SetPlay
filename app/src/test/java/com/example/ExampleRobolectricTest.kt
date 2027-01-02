@@ -10067,6 +10067,7 @@ class TvSyncDeviceSeparationComposeTest {
     }
 
     @Test
+    @org.robolectric.annotation.Config(sdk = [34], qualifiers = "w412dp-h915dp-port")
     fun v23_matchCenterDossierPolishAndStateAwareCta() {
         // 1. Verify timeline subtitle cleaning strips redundant player names
         assertEquals(
@@ -10243,17 +10244,23 @@ class TvSyncDeviceSeparationComposeTest {
         assertEquals("Away xGOT must never mirror Home xGOT", 0.0, independentMetrics.awayXgot, 0.001)
 
         // 4. Verify FINISHED MatchCenterFullDialog renders low-emphasis "Channels" ghost pill instead of "WATCH"
-        composeTestRule.setContent {
-            com.example.ui.home.MatchCenterFullDialog(
-                dossier = emptyShotDossier,
-                onDismiss = {},
-                onWatchOnMenaChannel = {}
-            )
+        val previousEdition = com.example.util.EditionResolver.runtimeEditionOverride
+        com.example.util.EditionResolver.runtimeEditionOverride = com.example.util.SetPlayEdition.PHONE
+        try {
+            composeTestRule.setContent {
+                com.example.ui.home.MatchCenterFullDialog(
+                    dossier = emptyShotDossier,
+                    onDismiss = {},
+                    onWatchOnMenaChannel = {}
+                )
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("match_center_header_watch_btn")).assertExists()
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("Channels")).assertExists()
+            composeTestRule.onNode(androidx.compose.ui.test.hasText("WATCH LIVE")).assertDoesNotExist()
+        } finally {
+            com.example.util.EditionResolver.runtimeEditionOverride = previousEdition
         }
-        composeTestRule.waitForIdle()
-        composeTestRule.onNode(androidx.compose.ui.test.hasTestTag("match_center_header_watch_btn")).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasText("Channels")).assertExists()
-        composeTestRule.onNode(androidx.compose.ui.test.hasText("WATCH LIVE")).assertDoesNotExist()
     }
 
     @Test

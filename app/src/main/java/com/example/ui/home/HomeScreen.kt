@@ -1289,7 +1289,9 @@ internal fun KickoffLiveGoalAlertBanner(
             } else {
                 IconButton(
                     onClick = onDismiss,
-                    modifier = Modifier.testTag("kickoff_live_goal_alert_dismiss_btn")
+                    modifier = Modifier
+                        .size(48.dp)
+                        .testTag("kickoff_live_goal_alert_dismiss_btn")
                 ) {
                     Icon(
                         imageVector = Icons.Default.Close,
@@ -3706,7 +3708,9 @@ internal fun PinnedMatchesStickyRail(
                         // 1. Independent >=48.dp Unpin button (sibling, never nested inside card click)
                         IconButton(
                             onClick = { onUnpinMatch(match.matchId) },
-                            modifier = Modifier.testTag("pinned_unpin_btn_${match.matchId}")
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("pinned_unpin_btn_${match.matchId}")
                         ) {
                             Icon(
                                 imageVector = Icons.Default.PushPin,
@@ -3854,24 +3858,14 @@ internal fun FlashscoreTournamentHeader(
         animationSpec = tween(durationMillis = 200),
         label = "chevron_rotation_$tournamentId"
     )
-    val headerShape = RoundedCornerShape(
-        topStart = 14.dp,
-        topEnd = 14.dp,
-        bottomStart = if (isCollapsed) 14.dp else 6.dp,
-        bottomEnd = if (isCollapsed) 14.dp else 6.dp
-    )
+    // Uniform corner radius avoids a Compose 1.7 clip/Surface hit-test rejection with asymmetric RoundedCornerShape
+    val headerShape = RoundedCornerShape(14.dp)
     val regionSubtitle = remember(regionName) {
         regionName.trim().ifBlank { "INTERNATIONAL" }.uppercase(Locale.US)
     }
     val fontScale = LocalDensity.current.fontScale
 
-    Surface(
-        color = KickoffTurfSurface,
-        shape = headerShape,
-        border = BorderStroke(
-            width = 0.9.dp,
-            color = if (liveCount > 0) KickoffLiveCrimson.copy(alpha = 0.55f) else KickoffEmeraldBorder.copy(alpha = 0.72f)
-        ),
+    Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(
@@ -3880,15 +3874,25 @@ internal fun FlashscoreTournamentHeader(
                 top = if (isFirstSection) 8.dp else 18.dp,
                 bottom = if (isCollapsed) 6.dp else 4.dp
             )
-            .semantics { heading() }
-            .clip(headerShape)
-            .tvFocusableControl(
-                accentColor = KickoffFloodlightVolt,
-                shape = headerShape,
-                onClick = onToggleCollapse
-            )
-            .testTag("tournament_header_$tournamentId")
     ) {
+        Surface(
+            color = KickoffTurfSurface,
+            shape = headerShape,
+            border = BorderStroke(
+                width = 0.9.dp,
+                color = if (liveCount > 0) KickoffLiveCrimson.copy(alpha = 0.55f) else KickoffEmeraldBorder.copy(alpha = 0.72f)
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .semantics { heading() }
+                .clip(headerShape)
+                .tvFocusableControl(
+                    accentColor = KickoffFloodlightVolt,
+                    shape = headerShape,
+                    onClick = onToggleCollapse
+                )
+                .testTag("tournament_header_$tournamentId")
+        ) {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4031,11 +4035,16 @@ internal fun FlashscoreTournamentHeader(
                             renderCountPill()
                         }
 
-                        IconButton(
-                            onClick = onTogglePin,
+                        Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .size(48.dp)
+                                .clip(CircleShape)
+                                .clickable(
+                                    role = androidx.compose.ui.semantics.Role.Button,
+                                    onClick = onTogglePin
+                                )
                                 .testTag("pin_tournament_$tournamentId")
                         ) {
                             Icon(
@@ -4076,6 +4085,7 @@ internal fun FlashscoreTournamentHeader(
                 }
             }
         }
+    }
     }
 }
 
@@ -6330,6 +6340,13 @@ internal fun TvWidescreenMatchGridCard(
                 onClick = onWatchClick,
                 onLongPress = onOpenChannelPicker
             )
+            .semantics {
+                contentDescription = KickoffScoreVisibilityPolicy.buildAccessibleMatchSummary(
+                    match = match,
+                    hideLiveAndFinalScores = hideScores,
+                    formattedKickoffTime = kickoffFormatted
+                )
+            }
             .testTag("match_card_${match.matchId}")
     ) {
         Column(

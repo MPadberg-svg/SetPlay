@@ -126,6 +126,7 @@ class KickoffDashboardPh51Test {
     }
 
     @Test
+    @Config(sdk = [33], qualifiers = "w320dp-h900dp-port-xhdpi")
     fun dateStripAndTournamentHeaderAdaptAcross320dpAnd13xFontScaleWith48dpTargets() {
         val sample = fixture(id = "ds_1")
         val matchesByDay = mapOf(MatchDayTab.TODAY to listOf(sample, sample.copy(matchId = "ds_2")))
@@ -183,6 +184,7 @@ class KickoffDashboardPh51Test {
     }
 
     @Test
+    @Config(sdk = [33], qualifiers = "w420dp-h1200dp-port")
     fun standardAndCompactModesRenderSingleScoreAt320dpAnd420dpAnd2xFontScale() {
         val finished = fixture(
             id = "modes_ft",

@@ -197,6 +197,7 @@ internal fun TvKickoffStreamPicker(
 
     // Synchronous local guard preventing duplicate rapid-OK dispatch before ViewModel recomposes.
     var localDispatchLocked by remember(
+        state.requestSessionId,
         state.match.matchId,
         state.resolvedChannelLabel,
         state.isLoading,

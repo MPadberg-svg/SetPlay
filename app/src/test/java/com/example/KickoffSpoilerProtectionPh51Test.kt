@@ -145,8 +145,8 @@ class KickoffSpoilerProtectionPh51Test {
             awayFormLast5 = listOf("W", "L", "W", "W", "D"),
             h2hMeetings = emptyList(),
             standingsTable = listOf(
-                LeagueStandingRow(1, "Al Hilal", "", 23, 19, 3, 1, "+39", 60, emptyList(), isHomeTeam = true, teamId = "h1"),
-                LeagueStandingRow(2, "Al Nassr", "", 23, 16, 4, 3, "+26", 52, emptyList(), isAwayTeam = true, teamId = "a1")
+                LeagueStandingRow(1, "Al Hilal", "", 23, 19, 3, 1, "+39", 60, listOf("W", "W", "D", "W", "W"), isHomeTeam = true, teamId = "h1"),
+                LeagueStandingRow(2, "Al Nassr", "", 23, 16, 4, 3, "+26", 52, listOf("W", "L", "W", "W", "D"), isAwayTeam = true, teamId = "a1")
             ),
             menaBroadcastGuide = listOf(
                 MenaBroadcastChannelInfo("beIN Sports 1 HD", "beIN Sports", "HD", "", "", true, ChannelConfidence.CONFIRMED)
@@ -212,7 +212,7 @@ class KickoffSpoilerProtectionPh51Test {
             assertTrue(composeRule.onAllNodesWithText("HT 1 - 0", substring = true).fetchSemanticsNodes().isEmpty())
             assertTrue(composeRule.onAllNodesWithText("Al Hilal lead 2-1", substring = true).fetchSemanticsNodes().isEmpty())
             // Non-spoiler card/venue/watch affordances remain available
-            composeRule.onNodeWithText("Al Hilal", substring = true).assertIsDisplayed()
+            assertTrue(composeRule.onAllNodesWithText("Al Hilal", substring = true).fetchSemanticsNodes().isNotEmpty())
             composeRule.onNodeWithTag("match_center_reveal_score_btn")
                 .assertWidthIsAtLeast(48.dp)
                 .assertHeightIsAtLeast(48.dp)

@@ -2387,7 +2387,7 @@ class MatchCenterEnricher(
         slots: List<FormationSlotSpec>,
         entries: List<RawPlayerEntry>,
         lines: List<Int>
-    ): List<RawPlayerEntry> {
+    ): List<RawPlayerEntry?> {
         if (slots.isEmpty()) return emptyList()
         val slotCount = slots.size
         val assigned = arrayOfNulls<RawPlayerEntry>(slotCount)
@@ -2527,9 +2527,9 @@ class MatchCenterEnricher(
             }
         }
 
-        // Fill any remaining unassigned slots safely with remaining entries or positional placeholder
+        // Fill any remaining unassigned slots safely with remaining real entries; never fabricate placeholder players
         var fallbackCursor = 0
-        val result = mutableListOf<RawPlayerEntry>()
+        val result = mutableListOf<RawPlayerEntry?>()
         for (sIdx in 0 until slotCount) {
             val existing = assigned[sIdx]
             if (existing != null) {
@@ -2542,13 +2542,7 @@ class MatchCenterEnricher(
                     usedEntry[fallbackCursor] = true
                     result.add(entries[fallbackCursor])
                 } else {
-                    result.add(
-                        RawPlayerEntry(
-                            name = slots[sIdx].posCode,
-                            jersey = sIdx + 1,
-                            positionAbbr = slots[sIdx].posCode
-                        )
-                    )
+                    result.add(null)
                 }
             }
         }
@@ -2635,7 +2629,7 @@ class MatchCenterEnricher(
 
         for (slotIdx in slots.indices) {
             val slot = slots[slotIdx]
-            val entry = orderedEntries[slotIdx]
+            val entry = orderedEntries[slotIdx] ?: continue
 
             // Preserve genuine goals and assists independently (never suppress assists when team has no recorded player goals)
             val playerGoals = if (!isPlayedOrLive) 0 else entry.goals
