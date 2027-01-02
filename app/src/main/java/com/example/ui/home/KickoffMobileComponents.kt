@@ -86,7 +86,6 @@ import com.example.ui.theme.KickoffTrophyGold
 import com.example.ui.theme.KickoffTurfSurface
 import com.example.ui.theme.LocalReducedMotion
 import com.example.ui.theme.TabularNumeralTextStyle
-import java.time.ZoneId
 import java.util.Locale
 
 /**

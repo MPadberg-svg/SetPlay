@@ -6736,7 +6736,7 @@ class FootballRepository(
             rawIsoOrDate: String,
             expectedIsoDate: String?,
             rawFallbackDate: String = "",
-            timeZoneId: String = java.time.ZoneId.systemDefault().id,
+            timeZoneId: String = TimeZone.getDefault().id,
             manualOffsetMinutes: Int = 0
         ): Boolean {
             val expected = expectedIsoDate?.trim().orEmpty()

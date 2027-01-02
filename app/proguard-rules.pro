@@ -42,4 +42,8 @@
 -keep class androidx.media3.exoplayer.hls.** { *; }
 -keep class androidx.media3.datasource.okhttp.** { *; }
 -dontwarn org.bouncycastle.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn com.caverock.androidsvg.**
 -dontwarn javax.annotation.**

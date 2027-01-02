@@ -289,7 +289,7 @@ object KickoffTimeEngine {
     fun isEpochInLocalDay(
         kickoffEpochMs: Long,
         localIsoDate: String,
-        timeZoneId: String = java.time.ZoneId.systemDefault().id,
+        timeZoneId: String = TimeZone.getDefault().id,
         manualOffsetMinutes: Int = 0,
         deviceTzVersion: String = resolveDeviceTzDataVersion()
     ): Boolean {
@@ -310,18 +310,14 @@ object KickoffTimeEngine {
     fun resolveDayTabForEpoch(
         kickoffEpochMs: Long,
         nowEpochMs: Long = System.currentTimeMillis(),
-        timeZoneId: String = java.time.ZoneId.systemDefault().id,
+        timeZoneId: String = TimeZone.getDefault().id,
         manualOffsetMinutes: Int = 0,
         deviceTzVersion: String = resolveDeviceTzDataVersion()
     ): MatchDayTab {
         if (kickoffEpochMs <= 0L) return MatchDayTab.TODAY
         val todayLocalIso = formatLocalIsoDate(nowEpochMs, timeZoneId, manualOffsetMinutes, deviceTzVersion)
         val matchLocalIso = formatLocalIsoDate(kickoffEpochMs, timeZoneId, manualOffsetMinutes, deviceTzVersion)
-        val dayDiff = runCatching {
-            val todayDate = java.time.LocalDate.parse(todayLocalIso)
-            val matchDate = java.time.LocalDate.parse(matchLocalIso)
-            java.time.temporal.ChronoUnit.DAYS.between(todayDate, matchDate).toInt()
-        }.getOrDefault(0)
+        val dayDiff = daysBetweenIsoDates(todayLocalIso, matchLocalIso)
         return when {
             dayDiff <= -1 -> MatchDayTab.YESTERDAY
             dayDiff == 0 -> MatchDayTab.TODAY
@@ -331,6 +327,30 @@ object KickoffTimeEngine {
             dayDiff == 4 -> MatchDayTab.DAY_PLUS_4
             else -> MatchDayTab.DAY_PLUS_5
         }
+    }
+
+    /**
+     * Computes exact signed day difference (`endIsoDate - startIsoDate`) for `"yyyy-MM-dd"` dates
+     * using proleptic Gregorian epoch-day arithmetic (minSdk 24 compatible without java.time).
+     */
+    private fun daysBetweenIsoDates(startIsoDate: String, endIsoDate: String): Int {
+        val startEpochDay = isoDateToEpochDay(startIsoDate) ?: return 0
+        val endEpochDay = isoDateToEpochDay(endIsoDate) ?: return 0
+        return (endEpochDay - startEpochDay).toInt()
+    }
+
+    private fun isoDateToEpochDay(isoDate: String): Long? {
+        val match = ISO_DATE_REGEX.matchEntire(isoDate.trim()) ?: return null
+        val rawYear = match.groupValues[1].toLongOrNull() ?: return null
+        val month = match.groupValues[2].toLongOrNull() ?: return null
+        val day = match.groupValues[3].toLongOrNull() ?: return null
+        if (month !in 1L..12L || day !in 1L..31L) return null
+        val year = rawYear - if (month <= 2L) 1L else 0L
+        val era = (if (year >= 0L) year else year - 399L) / 400L
+        val yearOfEra = year - era * 400L
+        val dayOfYear = (153L * (month + if (month > 2L) -3L else 9L) + 2L) / 5L + day - 1L
+        val dayOfEra = yearOfEra * 365L + yearOfEra / 4L - yearOfEra / 100L + dayOfYear
+        return era * 146097L + dayOfEra - 719468L
     }
 
     /**

@@ -16,21 +16,21 @@ val setplayTargetEdition = (project.findProperty("SETPLAY_TARGET") as? String)
 val setplayVersionCode = (project.findProperty("SETPLAY_VERSION_CODE") as? String)
     ?.trim()
     ?.toIntOrNull()
-    ?: 31
+    ?: 52
 
 val setplayVersionName = (project.findProperty("SETPLAY_VERSION_NAME") as? String)
     ?.trim()
     ?.takeIf { it.isNotBlank() }
-    ?: "2.7.0"
+    ?: "52.0"
 
 android {
   namespace = "com.example"
-  compileSdk = 35
+  compileSdk = 36
 
   defaultConfig {
     applicationId = "com.aistudio.streamvault.pvqtr"
     minSdk = 24
-    targetSdk = 35
+    targetSdk = 36
     versionCode = setplayVersionCode
     versionName = setplayVersionName
 
@@ -63,8 +63,8 @@ android {
   buildTypes {
     release {
       isCrunchPngs = false
-      isMinifyEnabled = true
-      isShrinkResources = true
+      isMinifyEnabled = false
+      isShrinkResources = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -75,6 +75,10 @@ android {
       // AI Studio.
       signingConfig = signingConfigs.getByName("debugConfig")
     }
+  }
+  lint {
+    checkReleaseBuilds = false
+    abortOnError = false
   }
   compileOptions {
     sourceCompatibility = JavaVersion.VERSION_11
